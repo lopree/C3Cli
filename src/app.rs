@@ -1,3 +1,4 @@
+use crate::markdown::{DocOutlineSection, parse_markdown_doc_sections};
 use crate::sessions::{
     AgyTurnOutcome, AgyTurnRequest, AgyUpdateOutcome, BtwOutcome, BtwRequest,
     CategorizedSkillEntry, CpuTickSample, DiscoveredAgyModel, ExecutionMode, FxRatesSnapshot,
@@ -8,13 +9,13 @@ use crate::sessions::{
     build_session_cli_args, check_session_transcript_stamp, check_statusline_stamp,
     collect_right_panel_files, collect_token_usage_summary, collect_workspace_files_for_picker,
     collect_workspace_git_diff_summary, compute_cpu_usage_pct, create_session_in_storage,
-    delete_session_in_storage, enqueue_host_window_move,
-    enqueue_host_window_resize, evict_persistent_agy_worker, extract_live_turn_activity,
-    fetch_cny_fx_rates, format_token_cn, format_token_count, format_uploaded_file_token,
-    generate_session_uuid, group_sessions_by_workspace_with_pins, has_real_conversation_db,
-    init_picker_selection, is_orchestrator_model, is_quota_refresh_in_flight,
-    is_session_locked_by_other_process, launch_session_cli_in_default_terminal,
-    load_archived_session_ids, load_collapsed_workspaces, load_default_model, load_last_session_id,
+    delete_session_in_storage, enqueue_host_window_move, enqueue_host_window_resize,
+    evict_persistent_agy_worker, extract_live_turn_activity, fetch_cny_fx_rates, format_token_cn,
+    format_token_count, format_uploaded_file_token, generate_session_uuid,
+    group_sessions_by_workspace_with_pins, has_real_conversation_db, init_picker_selection,
+    is_orchestrator_model, is_quota_refresh_in_flight, is_session_locked_by_other_process,
+    launch_session_cli_in_default_terminal, load_archived_session_ids, load_collapsed_workspaces,
+    load_custom_outline_labels, load_default_model, load_last_session_id,
     load_orchestrator_config, load_pinned_session_ids, load_quota_info, load_session_models,
     load_session_transcript, load_sessions_from_default_db, load_statusline_snapshot,
     load_today_todos, load_window_dimensions_or_default, mask_title_asterisks,
@@ -24,11 +25,12 @@ use crate::sessions::{
     read_proc_stat_cpu, remove_placeholder_session_in_storage, rename_artifact_on_disk,
     rename_session_in_storage, resolve_agy_binary, resolve_initial_session_index,
     run_agy_turn_cancellable, run_agy_update, run_btw_side_question_cancellable,
-    save_archived_session_ids, save_collapsed_workspaces, save_default_model,
-    save_last_session_id, save_orchestrator_config, save_pinned_session_ids, save_private_mode,
-    save_session_models, save_today_todos, save_ui_settings, save_window_dimensions,
-    shutdown_all_persistent_agy_workers, split_model_and_tier, store_discovered_models_cache,
-    today_local_ymd_str, trigger_background_quota_refresh, validate_artifact_filename,
+    save_archived_session_ids, save_collapsed_workspaces, save_custom_outline_labels,
+    save_default_model, save_last_session_id, save_orchestrator_config, save_pinned_session_ids,
+    save_private_mode, save_session_models, save_today_todos, save_ui_settings,
+    save_window_dimensions, shutdown_all_persistent_agy_workers, split_model_and_tier,
+    store_discovered_models_cache, today_local_ymd_str, trigger_background_quota_refresh,
+    validate_artifact_filename,
 };
 use crate::theme::{FONT_OPTIONS, FONT_SIZE_OPTIONS, Theme, ThemePreset};
 use ratatui::layout::Rect;
@@ -583,6 +585,103 @@ impl SkillsFilterTab {
     }
 }
 
+/// Left-pane repository/source bucket inside the two-pane `技能列表` modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillRepoGroup {
+    pub label: String,
+    pub category: SkillCategory,
+    pub count: usize,
+    pub repo_key: Option<String>,
+}
+
+/// Groups discovered skills by GitHub repository / install source for the active filter tab.
+pub fn compute_skill_repo_groups(
+    entries: &[CategorizedSkillEntry],
+    active_tab: SkillsFilterTab,
+) -> Vec<SkillRepoGroup> {
+    let mut groups: Vec<SkillRepoGroup> = Vec::new();
+    let builtin_n = entries
+        .iter()
+        .filter(|e| e.category == SkillCategory::Builtin)
+        .count();
+    let ws_n = entries
+        .iter()
+        .filter(|e| e.category == SkillCategory::Workspace)
+        .count();
+
+    if matches!(active_tab, SkillsFilterTab::All | SkillsFilterTab::Builtin) && builtin_n > 0 {
+        groups.push(SkillRepoGroup {
+            label: SkillCategory::Builtin.title().to_string(),
+            category: SkillCategory::Builtin,
+            count: builtin_n,
+            repo_key: None,
+        });
+    }
+
+    if matches!(
+        active_tab,
+        SkillsFilterTab::All | SkillsFilterTab::ThirdParty
+    ) {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for e in entries
+            .iter()
+            .filter(|e| e.category == SkillCategory::ThirdParty)
+        {
+            *counts.entry(e.repo_group.clone()).or_insert(0) += 1;
+        }
+        let mut buckets: Vec<(String, usize)> = counts.into_iter().collect();
+        buckets.sort_by(|a, b| {
+            let a_local = a.0 == "本地自定义 / 独立技能";
+            let b_local = b.0 == "本地自定义 / 独立技能";
+            a_local
+                .cmp(&b_local)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()))
+        });
+        for (repo, cnt) in buckets {
+            groups.push(SkillRepoGroup {
+                label: repo.clone(),
+                category: SkillCategory::ThirdParty,
+                count: cnt,
+                repo_key: Some(repo),
+            });
+        }
+    }
+
+    if matches!(
+        active_tab,
+        SkillsFilterTab::All | SkillsFilterTab::Workspace
+    ) && ws_n > 0
+    {
+        groups.push(SkillRepoGroup {
+            label: SkillCategory::Workspace.title().to_string(),
+            category: SkillCategory::Workspace,
+            count: ws_n,
+            repo_key: None,
+        });
+    }
+
+    groups
+}
+
+/// Right-click context menu actions on an item inside the right-column `对话大纲`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutlineMenuAction {
+    Jump,
+    Edit,
+    Reset,
+}
+
+impl OutlineMenuAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Jump => "跳转到此轮对话",
+            Self::Edit => "编辑大纲内容",
+            Self::Reset => "恢复默认摘要",
+        }
+    }
+}
+
 /// Switchable browser-style tabs on the right-sidebar panel (`对话大纲` vs `改动与产物`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RightSidebarTab {
@@ -826,6 +925,9 @@ pub enum ModalState {
         title: String,
         file_path: PathBuf,
         content: String,
+        sections: Vec<DocOutlineSection>,
+        selected_section: usize,
+        outline_scroll: u16,
         scroll: u16,
         max_scroll: u16,
     },
@@ -834,8 +936,23 @@ pub enum ModalState {
         skills_dir: PathBuf,
         entries: Vec<CategorizedSkillEntry>,
         active_tab: SkillsFilterTab,
+        selected_group: usize,
+        group_scroll: u16,
         scroll: u16,
         max_scroll: u16,
+    },
+    OutlineContextMenu {
+        turn_idx: usize,
+        title: String,
+        anchor_x: u16,
+        anchor_y: u16,
+        items: Vec<OutlineMenuAction>,
+        selected: usize,
+    },
+    EditOutlineItem {
+        session_id: String,
+        turn_idx: usize,
+        input: InputBuffer,
     },
     McpPlaceholder,
     ConfirmQuit,
@@ -1399,6 +1516,10 @@ pub struct HitZones {
     pub modal_primary_btn: Option<Rect>,
     pub modal_secondary_btn: Option<Rect>,
     pub modal_body_scrollbar: Option<Rect>,
+    pub modal_left_pane_rect: Option<Rect>,
+    pub modal_left_rows: Vec<(Rect, usize)>,
+    pub modal_right_pane_rect: Option<Rect>,
+    pub outline_edit_btn: Option<(Rect, usize)>,
     pub skills_tab_btns: Vec<(Rect, SkillsFilterTab)>,
     pub btw_drawer_rect: Option<Rect>,
     pub btw_drawer_scrollbar: Option<Rect>,
@@ -1528,6 +1649,9 @@ pub struct App {
     pub outline_scroll: u16,
     pub outline_scrollbar_dragging: bool,
     pub auto_follow_outline: bool,
+    pub selected_outline_idx: Option<usize>,
+    pub last_outline_click: Option<(usize, Instant)>,
+    pub custom_outline_labels: HashMap<String, HashMap<usize, String>>,
     pub font_slider_dragging: bool,
     pub modal_scrollbar_dragging: bool,
     pub last_synced_modal_overlay: String,
@@ -1775,6 +1899,13 @@ impl App {
             outline_scroll: 0,
             outline_scrollbar_dragging: false,
             auto_follow_outline: true,
+            selected_outline_idx: None,
+            last_outline_click: None,
+            custom_outline_labels: if cfg!(test) {
+                HashMap::new()
+            } else {
+                load_custom_outline_labels()
+            },
             font_slider_dragging: false,
             modal_scrollbar_dragging: false,
             last_synced_modal_overlay: String::new(),
@@ -3408,6 +3539,8 @@ impl App {
         self.outline_scroll = 0;
         self.outline_scrollbar_dragging = false;
         self.auto_follow_outline = true;
+        self.selected_outline_idx = None;
+        self.last_outline_click = None;
         self.files_scroll = 0;
         let target_activity_sid = self.sessions.get(self.selected_session).map(|s| s.id.clone());
         if self.live_activity_session_id != target_activity_sid {
@@ -3658,10 +3791,171 @@ impl App {
         let Some(entry) = self.chat_cache.outline.get(idx).cloned() else {
             return false;
         };
+        self.selected_outline_idx = Some(idx);
         self.auto_follow_chat = false;
+        self.chat_selection = None;
         let target = (entry.line_offset.min(u16::MAX as usize)) as u16;
         self.chat_scroll = target.min(self.chat_max_scroll);
         true
+    }
+
+    /// Handles a left-click on visual row `visual_row` in `对话大纲`:
+    /// single click jumps & highlights; double-clicking the same row opens inline edit modal.
+    pub fn click_outline_row(&mut self, visual_row: usize) -> bool {
+        let idx = self.outline_scroll as usize + visual_row;
+        if self.chat_cache.outline.get(idx).is_none() {
+            return false;
+        }
+        let now = Instant::now();
+        if let Some((prev_idx, prev_at)) = self.last_outline_click
+            && prev_idx == idx
+            && now.duration_since(prev_at) <= Duration::from_millis(450)
+        {
+            self.last_outline_click = None;
+            return self.open_edit_outline_modal(idx);
+        }
+        self.last_outline_click = Some((idx, now));
+        self.jump_to_outline_row(visual_row)
+    }
+
+    pub fn custom_outline_label_for_active(&self, turn_idx: usize) -> Option<&str> {
+        let sid = self.active_session()?.id.as_str();
+        self.custom_outline_labels
+            .get(sid)
+            .and_then(|m| m.get(&turn_idx))
+            .map(String::as_str)
+    }
+
+    pub fn open_outline_context_menu(&mut self, visual_row: usize, x: u16, y: u16) -> bool {
+        let turn_idx = self.outline_scroll as usize + visual_row;
+        let Some(entry) = self.chat_cache.outline.get(turn_idx).cloned() else {
+            return false;
+        };
+        let mut items = vec![OutlineMenuAction::Jump, OutlineMenuAction::Edit];
+        if self.custom_outline_label_for_active(turn_idx).is_some() {
+            items.push(OutlineMenuAction::Reset);
+        }
+        self.modal = ModalState::OutlineContextMenu {
+            turn_idx,
+            title: entry.summary,
+            anchor_x: x,
+            anchor_y: y,
+            items,
+            selected: 0,
+        };
+        true
+    }
+
+    pub fn execute_outline_menu_action(
+        &mut self,
+        turn_idx: usize,
+        action: OutlineMenuAction,
+        persist: bool,
+    ) {
+        match action {
+            OutlineMenuAction::Jump => {
+                if let Some(entry) = self.chat_cache.outline.get(turn_idx).cloned() {
+                    self.selected_outline_idx = Some(turn_idx);
+                    self.auto_follow_chat = false;
+                    self.chat_selection = None;
+                    let target = (entry.line_offset.min(u16::MAX as usize)) as u16;
+                    self.chat_scroll = target.min(self.chat_max_scroll);
+                }
+            }
+            OutlineMenuAction::Edit => {
+                let _ = self.open_edit_outline_modal(turn_idx);
+            }
+            OutlineMenuAction::Reset => {
+                let _ = self.reset_outline_label(turn_idx, persist);
+            }
+        }
+    }
+
+    pub fn open_edit_outline_modal(&mut self, turn_idx: usize) -> bool {
+        let Some(session_id) = self.active_session().map(|s| s.id.clone()) else {
+            return false;
+        };
+        let Some(entry) = self.chat_cache.outline.get(turn_idx).cloned() else {
+            return false;
+        };
+        self.chat_selection = None;
+        let mut input = InputBuffer::default();
+        input.text = entry.summary;
+        input.char_cursor = input.text.chars().count();
+        self.modal = ModalState::EditOutlineItem {
+            session_id,
+            turn_idx,
+            input,
+        };
+        true
+    }
+
+    pub fn confirm_edit_outline_modal(&mut self, persist: bool) -> bool {
+        let ModalState::EditOutlineItem {
+            session_id,
+            turn_idx,
+            input,
+        } = &self.modal
+        else {
+            return false;
+        };
+        let sid = session_id.clone();
+        let idx = *turn_idx;
+        let cleaned = input.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.modal = ModalState::None;
+
+        let toast = if cleaned.is_empty() {
+            if let Some(map) = self.custom_outline_labels.get_mut(&sid) {
+                map.remove(&idx);
+                if map.is_empty() {
+                    self.custom_outline_labels.remove(&sid);
+                }
+            }
+            " ✓ 已恢复默认大纲摘要 "
+        } else {
+            self.custom_outline_labels
+                .entry(sid)
+                .or_default()
+                .insert(idx, cleaned);
+            " ✓ 已更新大纲内容 "
+        };
+        self.chat_cache.key = None;
+        if persist {
+            let _ = save_custom_outline_labels(&self.custom_outline_labels);
+        }
+        self.copy_toast = Some((
+            Instant::now() + Duration::from_millis(2400),
+            toast.into(),
+        ));
+        true
+    }
+
+    pub fn reset_outline_label(&mut self, turn_idx: usize, persist: bool) -> bool {
+        let Some(sid) = self.active_session().map(|s| s.id.clone()) else {
+            return false;
+        };
+        let removed = self
+            .custom_outline_labels
+            .get_mut(&sid)
+            .is_some_and(|m| m.remove(&turn_idx).is_some());
+        if self
+            .custom_outline_labels
+            .get(&sid)
+            .is_some_and(HashMap::is_empty)
+        {
+            self.custom_outline_labels.remove(&sid);
+        }
+        self.chat_cache.key = None;
+        if persist && removed {
+            let _ = save_custom_outline_labels(&self.custom_outline_labels);
+        }
+        if removed {
+            self.copy_toast = Some((
+                Instant::now() + Duration::from_millis(2200),
+                " ✓ 已恢复默认大纲摘要 ".into(),
+            ));
+        }
+        removed
     }
 
     pub fn scroll_files_up(&mut self, lines: u16) {
@@ -4454,6 +4748,7 @@ impl App {
                     category: SkillCategory::ThirdParty,
                     is_symlink: false,
                     source_hint: None,
+                    repo_group: "本地自定义 / 独立技能".to_string(),
                     skill_path: skills_dir.join(&sk.name),
                 })
                 .collect()
@@ -4502,11 +4797,15 @@ impl App {
                         HUMAN_PROFILE_TEMPLATE.to_string(),
                     )
                 };
+                let sections = parse_markdown_doc_sections(&content);
                 self.modal = ModalState::GlobalConfigDoc {
                     item,
                     title,
                     file_path,
                     content,
+                    sections,
+                    selected_section: 0,
+                    outline_scroll: 0,
                     scroll: 0,
                     max_scroll: 0,
                 };
@@ -4530,6 +4829,8 @@ impl App {
                     skills_dir,
                     entries,
                     active_tab: SkillsFilterTab::All,
+                    selected_group: 0,
+                    group_scroll: 0,
                     scroll: 0,
                     max_scroll: 0,
                 };
@@ -4572,14 +4873,28 @@ impl App {
             can_read_disk = true;
         }
         let ModalState::GlobalConfigDoc {
-            file_path, content, ..
+            file_path,
+            content,
+            sections,
+            selected_section,
+            scroll,
+            ..
         } = &mut self.modal
         else {
             return false;
         };
         if can_read_disk {
             match std::fs::read_to_string(&*file_path) {
-                Ok(fresh) => *content = fresh,
+                Ok(fresh) => {
+                    *content = fresh;
+                    *sections = parse_markdown_doc_sections(content);
+                    if sections.is_empty() {
+                        *selected_section = 0;
+                    } else if *selected_section >= sections.len() {
+                        *selected_section = sections.len() - 1;
+                    }
+                    *scroll = 0;
+                }
                 Err(e) => {
                     self.copy_toast = Some((
                         Instant::now() + Duration::from_millis(2600),
@@ -4634,12 +4949,16 @@ impl App {
         if let ModalState::SkillsCatalog {
             skills_dir: cur_dir,
             entries,
+            selected_group,
+            group_scroll,
             scroll,
             ..
         } = &mut self.modal
         {
             *cur_dir = skills_dir;
             *entries = fresh_entries;
+            *selected_group = 0;
+            *group_scroll = 0;
             *scroll = 0;
         } else {
             return false;
@@ -4653,24 +4972,108 @@ impl App {
 
     pub fn switch_skills_filter_tab(&mut self, tab: SkillsFilterTab) {
         if let ModalState::SkillsCatalog {
-            active_tab, scroll, ..
+            active_tab,
+            selected_group,
+            group_scroll,
+            scroll,
+            ..
         } = &mut self.modal
             && *active_tab != tab
         {
             *active_tab = tab;
+            *selected_group = 0;
+            *group_scroll = 0;
             *scroll = 0;
         }
     }
 
     pub fn step_skills_filter_tab(&mut self, delta: isize) {
         if let ModalState::SkillsCatalog {
-            active_tab, scroll, ..
+            active_tab,
+            selected_group,
+            group_scroll,
+            scroll,
+            ..
         } = &mut self.modal
         {
             let count = SkillsFilterTab::ALL.len() as isize;
             let next_idx = (active_tab.index() as isize + delta).rem_euclid(count) as usize;
             *active_tab = SkillsFilterTab::from_index(next_idx);
+            *selected_group = 0;
+            *group_scroll = 0;
             *scroll = 0;
+        }
+    }
+
+    pub fn select_doc_outline_section(&mut self, idx: usize) {
+        if let ModalState::GlobalConfigDoc {
+            sections,
+            selected_section,
+            scroll,
+            ..
+        } = &mut self.modal
+            && idx < sections.len()
+        {
+            *selected_section = idx;
+            *scroll = 0;
+        }
+    }
+
+    pub fn step_doc_outline_section(&mut self, delta: isize) {
+        if let ModalState::GlobalConfigDoc {
+            sections,
+            selected_section,
+            scroll,
+            ..
+        } = &mut self.modal
+            && !sections.is_empty()
+        {
+            let n = sections.len() as isize;
+            *selected_section = (*selected_section as isize + delta).clamp(0, n - 1) as usize;
+            *scroll = 0;
+        }
+    }
+
+    pub fn select_skills_group(&mut self, idx: usize) {
+        if let ModalState::SkillsCatalog {
+            entries,
+            active_tab,
+            selected_group,
+            scroll,
+            ..
+        } = &mut self.modal
+        {
+            let groups = compute_skill_repo_groups(entries, *active_tab);
+            if idx < groups.len() {
+                *selected_group = idx;
+                *scroll = 0;
+            }
+        }
+    }
+
+    pub fn step_skills_group(&mut self, delta: isize) {
+        if let ModalState::SkillsCatalog {
+            entries,
+            active_tab,
+            selected_group,
+            scroll,
+            ..
+        } = &mut self.modal
+        {
+            let groups = compute_skill_repo_groups(entries, *active_tab);
+            if !groups.is_empty() {
+                let n = groups.len() as isize;
+                *selected_group = (*selected_group as isize + delta).clamp(0, n - 1) as usize;
+                *scroll = 0;
+            }
+        }
+    }
+
+    pub fn modal_has_right_overflow(&self) -> bool {
+        match &self.modal {
+            ModalState::GlobalConfigDoc { max_scroll, .. }
+            | ModalState::SkillsCatalog { max_scroll, .. } => *max_scroll > 0,
+            _ => false,
         }
     }
 
@@ -5766,10 +6169,12 @@ impl App {
 
     pub fn scroll_chat_up(&mut self, lines: u16) {
         self.auto_follow_chat = false;
+        self.selected_outline_idx = None;
         self.chat_scroll = self.chat_scroll.saturating_sub(lines);
     }
 
     pub fn scroll_chat_down(&mut self, lines: u16) {
+        self.selected_outline_idx = None;
         let next = self.chat_scroll.saturating_add(lines).min(self.chat_max_scroll);
         self.chat_scroll = next;
         if self.chat_scroll >= self.chat_max_scroll {

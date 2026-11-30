@@ -102,6 +102,132 @@ pub fn truncate_display_width(s: &str, max_w: usize) -> String {
     out
 }
 
+/// One major Markdown heading section parsed for two-pane Global Config doc modals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocOutlineSection {
+    pub title: String,
+    pub level: u8,
+    pub markdown: String,
+}
+
+fn parse_atx_heading_line(line: &str) -> Option<(u8, String)> {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=3).contains(&hashes) {
+        return None;
+    }
+    let rest = &trimmed[hashes..];
+    if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    let clean = rest.trim().trim_end_matches('#').trim().to_string();
+    if clean.is_empty() {
+        return None;
+    }
+    Some((hashes as u8, clean))
+}
+
+/// Splits a Markdown document by major headings (`##`, falling back to `#` or `###`)
+/// while ignoring `#` comments inside fenced code blocks.
+pub fn parse_markdown_doc_sections(content: &str) -> Vec<DocOutlineSection> {
+    if content.trim().is_empty() {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    let mut headings: Vec<(usize, u8, String)> = Vec::new();
+    let mut in_fence: Option<char> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if let Some(fence_ch) = in_fence {
+            let prefix_len = trimmed.bytes().take_while(|&b| b as char == fence_ch).count();
+            if prefix_len >= 3 {
+                in_fence = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            in_fence = Some('`');
+            continue;
+        }
+        if trimmed.starts_with("~~~") {
+            in_fence = Some('~');
+            continue;
+        }
+        if let Some((lvl, title)) = parse_atx_heading_line(line) {
+            headings.push((idx, lvl, title));
+        }
+    }
+
+    let has_h2 = headings.iter().any(|(_, l, _)| *l == 2);
+    let has_h1 = headings.iter().any(|(_, l, _)| *l == 1);
+    let has_h3 = headings.iter().any(|(_, l, _)| *l == 3);
+
+    let split_lvl = if has_h2 {
+        Some(2u8)
+    } else if has_h1 {
+        Some(1u8)
+    } else if has_h3 {
+        Some(3u8)
+    } else {
+        None
+    };
+
+    let Some(target_lvl) = split_lvl else {
+        return vec![DocOutlineSection {
+            title: "全文".into(),
+            level: 1,
+            markdown: content.trim().to_string(),
+        }];
+    };
+
+    let split_points: Vec<(usize, u8, String)> = headings
+        .iter()
+        .filter(|(_, l, _)| *l == target_lvl)
+        .cloned()
+        .collect();
+
+    let mut sections: Vec<DocOutlineSection> = Vec::new();
+    let first_idx = split_points[0].0;
+    if target_lvl == 2 && first_idx > 0 {
+        // Check if leading slice before first `## ` has meaningful body content beyond a single `# ` title.
+        let h1_before = headings
+            .iter()
+            .find(|(idx, l, _)| *idx < first_idx && *l == 1);
+        let has_intro_body = lines[..first_idx].iter().enumerate().any(|(i, l)| {
+            let t = l.trim();
+            !t.is_empty() && h1_before.is_none_or(|(hi, _, _)| *hi != i)
+        });
+        if has_intro_body {
+            let intro_md = lines[..first_idx].join("\n").trim().to_string();
+            let intro_title = h1_before
+                .map(|(_, _, t)| t.clone())
+                .unwrap_or_else(|| "简介".into());
+            sections.push(DocOutlineSection {
+                title: intro_title,
+                level: 1,
+                markdown: intro_md,
+            });
+        }
+    }
+
+    for i in 0..split_points.len() {
+        let (start, lvl, ref title) = split_points[i];
+        let end = split_points
+            .get(i + 1)
+            .map(|(next_i, _, _)| *next_i)
+            .unwrap_or(lines.len());
+        let md = lines[start..end].join("\n").trim().to_string();
+        sections.push(DocOutlineSection {
+            title: title.clone(),
+            level: lvl,
+            markdown: md,
+        });
+    }
+
+    sections
+}
+
 fn strip_trailing_parens_if_long_prefix(s: &str) -> &str {
     for (open, close) in [('（', '）'), ('(', ')')] {
         if s.ends_with(close)
@@ -2357,5 +2483,42 @@ fn main() {
         // 4. Short plain Q&A keeps concise core topic
         let turn4 = summarize_turn_for_outline("简短提问一", Some("助手回复第1轮"), 20);
         assert_eq!(turn4, "简短提问一");
+    }
+
+    #[test]
+    fn parse_markdown_doc_sections_splits_headings_and_ignores_code_fence_comments() {
+        let rules_md = "\
+# Global Agent Rules
+
+## 规范一：音频转写
+- 使用本地 SenseVoice：
+```bash
+# 这不是标题，只是 bash 注释
+## 这也不是标题
+transcribe demo.wav
+```
+
+## 规范二：工程归档
+- 放在 /mnt/mydata/KdenliveFile/
+";
+        let rules_secs = parse_markdown_doc_sections(rules_md);
+        assert_eq!(rules_secs.len(), 2);
+        assert_eq!(rules_secs[0].title, "规范一：音频转写");
+        assert!(rules_secs[0].markdown.contains("transcribe demo.wav"));
+        assert_eq!(rules_secs[1].title, "规范二：工程归档");
+
+        let human_md = "\
+# About Me
+
+> 个人简介引用说明。
+
+## 基本信息
+- 语言：简体中文
+";
+        let human_secs = parse_markdown_doc_sections(human_md);
+        assert_eq!(human_secs.len(), 2);
+        assert_eq!(human_secs[0].title, "About Me");
+        assert!(human_secs[0].markdown.contains("个人简介引用说明"));
+        assert_eq!(human_secs[1].title, "基本信息");
     }
 }

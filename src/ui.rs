@@ -2,9 +2,9 @@ pub mod aged_paper;
 
 use crate::app::{
     App, ChatSelection, CopyTarget, InputBuffer, LeftBottomTab, MessageRole, ModalState,
-    OutlineEntry, RightSidebarTab, SessionMenuAction, SettingsTab, SidebarTreeRow,
-    SkillsFilterTab, SlashCommandSource, SlashPopupState, TodoMenuAction, TodoVisualRowHit,
-    TokenStatsTab, TopConfigItem,
+    OutlineEntry, OutlineMenuAction, RightSidebarTab, SessionMenuAction, SettingsTab,
+    SidebarTreeRow, SkillRepoGroup, SkillsFilterTab, SlashCommandSource, SlashPopupState,
+    TodoMenuAction, TodoVisualRowHit, TokenStatsTab, TopConfigItem, compute_skill_repo_groups,
 };
 use crate::sessions::{
     CategorizedSkillEntry, LiveStepState, ModelTokenSummary, RightFileKind, SessionTokenSummary,
@@ -1207,7 +1207,7 @@ fn render_outline_tab_body(
         return;
     }
 
-    let active_idx = if app.auto_follow_chat {
+    let scroll_active_idx = if app.auto_follow_chat {
         app.chat_cache.outline.len().saturating_sub(1)
     } else {
         app.chat_cache
@@ -1216,6 +1216,10 @@ fn render_outline_tab_body(
             .rposition(|e| e.line_offset <= app.chat_scroll as usize)
             .unwrap_or(0)
     };
+    let active_idx = app
+        .selected_outline_idx
+        .filter(|&i| i < total_items)
+        .unwrap_or(scroll_active_idx);
 
     let max_s = total_items.saturating_sub(visible_h.max(1)) as u16;
     if app.auto_follow_outline {
@@ -1228,6 +1232,15 @@ fn render_outline_tab_body(
     let start = app.outline_scroll as usize;
     let end = (start + visible_h).min(total_items);
 
+    let text_rect = Rect {
+        x: inner.x,
+        y: inner.y,
+        width: content_w,
+        height: inner.height,
+    };
+
+    const EDIT_TAG: &str = "[编辑]";
+    let edit_w = EDIT_TAG.width();
     let lines: Vec<Line<'static>> = app.chat_cache.outline[start..end]
         .iter()
         .enumerate()
@@ -1235,27 +1248,54 @@ fn render_outline_tab_body(
             let idx = start + offset;
             let is_active = idx == active_idx;
             let marker = "· ";
-            let avail_summary = (content_w as usize).saturating_sub(marker.width());
-            let summary = truncate_str(&entry.summary, avail_summary);
-            let text_row = pad_or_truncate(&format!("{marker}{summary}"), content_w as usize);
-            let st = if is_active {
-                Style::default()
-                    .fg(app.theme.accent_brand)
-                    .bg(app.theme.bg_highlight)
-                    .add_modifier(Modifier::BOLD)
+            if is_active && content_w as usize >= 18 {
+                let left_budget = (content_w as usize).saturating_sub(edit_w + 1);
+                let avail_summary = left_budget.saturating_sub(marker.width());
+                let summary = truncate_str(&entry.summary, avail_summary);
+                let left_padded = pad_or_truncate(&format!("{marker}{summary}"), left_budget);
+                let btn_x = text_rect.x.saturating_add(left_budget as u16 + 1);
+                app.hits.outline_edit_btn = Some((
+                    Rect {
+                        x: btn_x,
+                        y: text_rect.y.saturating_add(offset as u16),
+                        width: edit_w as u16,
+                        height: 1,
+                    },
+                    idx,
+                ));
+                Line::from(vec![
+                    Span::styled(
+                        left_padded,
+                        Style::default()
+                            .fg(app.theme.accent_brand)
+                            .bg(app.theme.bg_highlight)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(" ", Style::default().bg(app.theme.bg_highlight)),
+                    Span::styled(
+                        EDIT_TAG,
+                        Style::default()
+                            .fg(app.theme.accent_soft)
+                            .bg(app.theme.bg_highlight)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ])
             } else {
-                Style::default().fg(app.theme.fg_primary)
-            };
-            Line::from(Span::styled(text_row, st))
+                let avail_summary = (content_w as usize).saturating_sub(marker.width());
+                let summary = truncate_str(&entry.summary, avail_summary);
+                let text_row = pad_or_truncate(&format!("{marker}{summary}"), content_w as usize);
+                let st = if is_active {
+                    Style::default()
+                        .fg(app.theme.accent_brand)
+                        .bg(app.theme.bg_highlight)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(app.theme.fg_primary)
+                };
+                Line::from(Span::styled(text_row, st))
+            }
         })
         .collect();
-
-    let text_rect = Rect {
-        x: inner.x,
-        y: inner.y,
-        width: content_w,
-        height: inner.height,
-    };
     frame.render_widget(Paragraph::new(lines), text_rect);
 
     if has_scrollbar {
@@ -2463,6 +2503,7 @@ fn build_chat_lines(
     let mut outline: Vec<OutlineEntry> = Vec::new();
     let mut copy_targets: Vec<CopyTarget> = Vec::new();
 
+    let mut turn_idx = 0usize;
     for (idx, msg) in app.messages.iter().enumerate() {
         let msg_start = lines.len();
         if matches!(msg.role, MessageRole::User) {
@@ -2471,8 +2512,17 @@ fn build_chat_lines(
                 .take_while(|m| !matches!(m.role, MessageRole::User))
                 .find(|m| matches!(m.role, MessageRole::Assistant))
                 .map(|m| m.content.as_str());
-            let summary =
-                crate::markdown::summarize_turn_for_outline(&msg.content, assistant_reply, 20);
+            let summary = app
+                .custom_outline_label_for_active(turn_idx)
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    crate::markdown::summarize_turn_for_outline(
+                        &msg.content,
+                        assistant_reply,
+                        20,
+                    )
+                });
+            turn_idx += 1;
             outline.push(OutlineEntry {
                 summary,
                 line_offset: msg_start,
@@ -4781,6 +4831,49 @@ fn render_modal(frame: &mut Frame, app: &mut App, full_area: Rect) {
                 });
             }
         }
+        ModalState::OutlineContextMenu {
+            title,
+            anchor_x,
+            anchor_y,
+            items,
+            selected,
+            ..
+        } => {
+            let entries: Vec<(&str, bool)> = items
+                .iter()
+                .map(|it| (it.label(), matches!(it, OutlineMenuAction::Reset)))
+                .collect();
+            render_flat_context_menu(
+                frame,
+                app,
+                full_area,
+                &truncate_str(title, 18),
+                app.theme.accent_brand,
+                (*anchor_x, *anchor_y),
+                (18, 28),
+                &entries,
+                *selected,
+            );
+        }
+        ModalState::EditOutlineItem { input, .. } => {
+            let input = input.clone();
+            render_text_input_modal(
+                frame,
+                app,
+                full_area,
+                blink_on,
+                TextInputModalSpec {
+                    width: 60,
+                    title: " 编辑大纲内容 ",
+                    title_color: app.theme.accent_brand,
+                    hint: "输入自定义大纲标题（留空保存可恢复默认自动摘要）",
+                    confirm_label: " [Enter 保存] ",
+                    confirm_color: app.theme.accent_green,
+                },
+                &input,
+                None,
+            );
+        }
         ModalState::GlobalConfigDoc { .. } => {
             render_global_config_doc_modal(frame, app, full_area);
         }
@@ -5055,6 +5148,9 @@ fn render_global_config_doc_modal(frame: &mut Frame, app: &mut App, full_area: R
         title,
         file_path,
         content,
+        sections,
+        selected_section,
+        outline_scroll,
         scroll,
         ..
     } = app.modal.clone()
@@ -5062,12 +5158,12 @@ fn render_global_config_doc_modal(frame: &mut Frame, app: &mut App, full_area: R
         return;
     };
 
-    let w = 96u16.min(full_area.width.saturating_sub(4)).max(44);
+    let w = 108u16.min(full_area.width.saturating_sub(4)).max(50);
     let h = 30u16.min(full_area.height.saturating_sub(4)).max(14);
     let (area, inner) = render_centered_dialog_box(frame, app, full_area, w, h, &title);
     app.hits.center_modal_area = Some(area);
 
-    if inner.width < 12 || inner.height < 6 {
+    if inner.width < 16 || inner.height < 6 {
         return;
     }
 
@@ -5103,11 +5199,15 @@ fn render_global_config_doc_modal(frame: &mut Frame, app: &mut App, full_area: R
         height: 1,
     };
 
-    let raw_line_cnt = content.lines().count();
-    let count_badge = if raw_line_cnt == 0 {
+    let clamped_sec = if sections.is_empty() {
+        0
+    } else {
+        selected_section.min(sections.len() - 1)
+    };
+    let count_badge = if sections.is_empty() {
         "空文件".to_string()
     } else {
-        format!("共 {raw_line_cnt} 行")
+        format!("第 {}/{} 节", clamped_sec + 1, sections.len())
     };
     let path_disp = shorten_home_display_path(&file_path);
     let prefix_lbl = match item {
@@ -5133,12 +5233,16 @@ fn render_global_config_doc_modal(frame: &mut Frame, app: &mut App, full_area: R
             ),
             Span::styled(
                 shown_path,
-                Style::default().fg(app.theme.fg_secondary).bg(app.theme.bg_panel),
+                Style::default()
+                    .fg(app.theme.fg_secondary)
+                    .bg(app.theme.bg_panel),
             ),
             Span::styled(" ".repeat(header_gap), Style::default().bg(app.theme.bg_panel)),
             Span::styled(
                 count_badge,
-                Style::default().fg(app.theme.fg_muted).bg(app.theme.bg_panel),
+                Style::default()
+                    .fg(app.theme.fg_muted)
+                    .bg(app.theme.bg_panel),
             ),
         ])),
         header_rect,
@@ -5154,17 +5258,147 @@ fn render_global_config_doc_modal(frame: &mut Frame, app: &mut App, full_area: R
         top_sep_rect,
     );
 
-    let (max_s_out, clamped_scroll_out) = if content.trim().is_empty() {
+    let two_pane = !sections.is_empty() && body_rect.width >= 50 && body_rect.height >= 4;
+    let (next_outline_scroll, max_s_out, clamped_scroll_out) = if content.trim().is_empty() {
         frame.render_widget(
             Paragraph::new(vec![Line::from(Span::styled(
                 "（文件内容为空，点击右下角「编辑」按钮开始编写）",
-                Style::default().fg(app.theme.fg_muted).bg(app.theme.bg_panel),
+                Style::default()
+                    .fg(app.theme.fg_muted)
+                    .bg(app.theme.bg_panel),
             ))])
             .style(Style::default().bg(app.theme.bg_panel)),
             body_rect,
         );
-        (0usize, 0usize)
+        (0u16, 0usize, 0usize)
+    } else if two_pane {
+        let left_w = (body_rect.width / 3).clamp(22, 32);
+        let left_pane = Rect {
+            x: body_rect.x,
+            y: body_rect.y,
+            width: left_w,
+            height: body_rect.height,
+        };
+        let sep_pane = Rect {
+            x: body_rect.x + left_w + 1,
+            y: body_rect.y,
+            width: 1,
+            height: body_rect.height,
+        };
+        let right_pane = Rect {
+            x: sep_pane.x + 2,
+            y: body_rect.y,
+            width: body_rect.width.saturating_sub(left_w + 3),
+            height: body_rect.height,
+        };
+        app.hits.modal_left_pane_rect = Some(left_pane);
+        app.hits.modal_right_pane_rect = Some(right_pane);
+
+        // Vertical divider
+        let sep_lines: Vec<Line<'static>> = (0..sep_pane.height)
+            .map(|_| {
+                Line::from(Span::styled(
+                    "│",
+                    Style::default()
+                        .fg(app.theme.border_dim)
+                        .bg(app.theme.bg_panel),
+                ))
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(sep_lines), sep_pane);
+
+        // Left outline pane (row 0 = header, rows 1.. = clickable section list)
+        let list_h = left_pane.height.saturating_sub(1) as usize;
+        let mut ol_scroll = outline_scroll as usize;
+        if clamped_sec < ol_scroll {
+            ol_scroll = clamped_sec;
+        } else if list_h > 0 && clamped_sec >= ol_scroll + list_h {
+            ol_scroll = clamped_sec + 1 - list_h;
+        }
+        ol_scroll = ol_scroll.min(sections.len().saturating_sub(list_h.max(1)));
+
+        let mut left_lines: Vec<Line<'static>> = Vec::with_capacity(left_pane.height as usize);
+        left_lines.push(Line::from(Span::styled(
+            pad_or_truncate("大纲目录", left_w as usize),
+            Style::default()
+                .fg(app.theme.accent_soft)
+                .bg(app.theme.bg_panel)
+                .add_modifier(Modifier::BOLD),
+        )));
+        let end_sec = (ol_scroll + list_h).min(sections.len());
+        for (offset, sec) in sections[ol_scroll..end_sec].iter().enumerate() {
+            let sec_idx = ol_scroll + offset;
+            let is_sel = sec_idx == clamped_sec;
+            let marker = if is_sel { "· " } else { "  " };
+            let txt = pad_or_truncate(&format!("{marker}{}", sec.title), left_w as usize);
+            let st = if is_sel {
+                Style::default()
+                    .fg(app.theme.accent_brand)
+                    .bg(app.theme.bg_highlight)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(app.theme.fg_secondary)
+                    .bg(app.theme.bg_panel)
+            };
+            left_lines.push(Line::from(Span::styled(txt, st)));
+            app.hits.modal_left_rows.push((
+                Rect {
+                    x: left_pane.x,
+                    y: left_pane.y + 1 + offset as u16,
+                    width: left_pane.width,
+                    height: 1,
+                },
+                sec_idx,
+            ));
+        }
+        frame.render_widget(
+            Paragraph::new(left_lines).style(Style::default().bg(app.theme.bg_panel)),
+            left_pane,
+        );
+
+        // Right Markdown content pane for selected section
+        let sec_md = &sections[clamped_sec].markdown;
+        let mut md_lines =
+            crate::markdown::render_markdown_with_meta(sec_md, right_pane.width.max(12), app.theme)
+                .0;
+        let has_sb = md_lines.len() > right_pane.height as usize
+            && right_pane.height > 0
+            && right_pane.width > 16;
+        let content_w = if has_sb {
+            right_pane.width.saturating_sub(1).max(12)
+        } else {
+            right_pane.width
+        };
+        if has_sb {
+            md_lines =
+                crate::markdown::render_markdown_with_meta(sec_md, content_w, app.theme).0;
+        }
+        let max_s = md_lines.len().saturating_sub(right_pane.height as usize);
+        let clamped = (scroll as usize).min(max_s);
+        let end = (clamped + right_pane.height as usize).min(md_lines.len());
+        let slice_rect = Rect {
+            x: right_pane.x,
+            y: right_pane.y,
+            width: content_w,
+            height: right_pane.height,
+        };
+        frame.render_widget(
+            Paragraph::new(md_lines[clamped..end].to_vec())
+                .style(Style::default().bg(app.theme.bg_panel)),
+            slice_rect,
+        );
+        if has_sb {
+            let sb_rect = render_panel_scrollbar(frame, app, area, right_pane, max_s, clamped);
+            app.hits.modal_body_scrollbar = Some(sb_rect);
+        }
+        (
+            ol_scroll.min(u16::MAX as usize) as u16,
+            max_s,
+            clamped,
+        )
     } else {
+        app.hits.modal_right_pane_rect = Some(body_rect);
         let mut md_lines =
             crate::markdown::render_markdown_with_meta(&content, inner.width.max(12), app.theme).0;
         let has_sb = md_lines.len() > body_h as usize && body_h > 0 && inner.width > 16;
@@ -5195,15 +5429,19 @@ fn render_global_config_doc_modal(frame: &mut Frame, app: &mut App, full_area: R
             let sb_rect = render_panel_scrollbar(frame, app, area, body_rect, max_s, clamped);
             app.hits.modal_body_scrollbar = Some(sb_rect);
         }
-        (max_s, clamped)
+        (0u16, max_s, clamped)
     };
 
     if let ModalState::GlobalConfigDoc {
+        selected_section: ss_mut,
+        outline_scroll: os_mut,
         scroll: s_mut,
         max_scroll: ms_mut,
         ..
     } = &mut app.modal
     {
+        *ss_mut = clamped_sec;
+        *os_mut = next_outline_scroll;
         *s_mut = clamped_scroll_out.min(u16::MAX as usize) as u16;
         *ms_mut = max_s_out.min(u16::MAX as usize) as u16;
     }
@@ -5213,7 +5451,7 @@ fn render_global_config_doc_modal(frame: &mut Frame, app: &mut App, full_area: R
         app,
         bot_sep_rect,
         foot_rect,
-        "↑/↓/滚轮 滚动 · E 编辑 · R 刷新",
+        "点击左侧大纲直达 · ←/→ 切章节 · E 编辑",
         "[ 编辑 ]",
         "[ 刷新 ]",
     );
@@ -5233,6 +5471,104 @@ fn skill_category_location_hint(cat: SkillCategory, skills_dir: &std::path::Path
         SkillCategory::ThirdParty => shorten_home_display_path(skills_dir),
         SkillCategory::Workspace => "当前工作区 .agents/skills".to_string(),
     }
+}
+
+fn append_skill_entry_lines(
+    sk: &CategorizedSkillEntry,
+    cat_color: Color,
+    content_w: usize,
+    desc_w: usize,
+    theme: Theme,
+    lines: &mut Vec<Line<'static>>,
+) {
+    let bg = Style::default().bg(theme.bg_panel);
+    let mut badge = String::new();
+    if sk.is_symlink {
+        if let Some(hint) = &sk.source_hint {
+            badge = format!("  [链接: {hint}]");
+        } else {
+            badge = "  [软链]".to_string();
+        }
+    }
+    let max_name_w = content_w.saturating_sub(4 + badge.width()).max(8);
+    let name_disp = truncate_str(&sk.name, max_name_w);
+    let mut title_spans = vec![
+        Span::styled(
+            "  · ",
+            Style::default()
+                .fg(cat_color)
+                .bg(theme.bg_panel)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            name_disp,
+            Style::default()
+                .fg(theme.fg_primary)
+                .bg(theme.bg_panel)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if !badge.is_empty() {
+        title_spans.push(Span::styled(
+            badge,
+            Style::default().fg(theme.fg_muted).bg(theme.bg_panel),
+        ));
+    }
+    lines.push(Line::from(title_spans));
+
+    for dline in wrap_plain_width(&sk.description, desc_w).into_iter().take(2) {
+        lines.push(Line::from(vec![
+            Span::styled("    ", bg),
+            Span::styled(
+                dline,
+                Style::default().fg(theme.fg_secondary).bg(theme.bg_panel),
+            ),
+        ]));
+    }
+}
+
+fn build_skills_group_lines(
+    entries: &[CategorizedSkillEntry],
+    group: &SkillRepoGroup,
+    skills_dir: &std::path::Path,
+    content_w: usize,
+    theme: Theme,
+) -> Vec<Line<'static>> {
+    let cat_color = skill_category_accent(group.category, theme);
+    let matching: Vec<&CategorizedSkillEntry> = entries
+        .iter()
+        .filter(|e| {
+            e.category == group.category
+                && group
+                    .repo_key
+                    .as_ref()
+                    .is_none_or(|rk| &e.repo_group == rk)
+        })
+        .collect();
+
+    let head_title = format!("── {} ({} 项) ", group.label, matching.len());
+    let loc_hint = skill_category_location_hint(group.category, skills_dir);
+    let remain_w = content_w.saturating_sub(head_title.width() + 1);
+    let shown_loc = truncate_str(&loc_hint, remain_w);
+    let mut lines = vec![Line::from(vec![
+        Span::styled(
+            head_title,
+            Style::default()
+                .fg(cat_color)
+                .bg(theme.bg_panel)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            shown_loc,
+            Style::default().fg(theme.fg_muted).bg(theme.bg_panel),
+        ),
+    ])];
+
+    let desc_w = content_w.saturating_sub(4).max(12);
+    for sk in matching {
+        append_skill_entry_lines(sk, cat_color, content_w, desc_w, theme, &mut lines);
+    }
+    lines
 }
 
 fn build_skills_catalog_lines(
@@ -5327,51 +5663,7 @@ fn build_skills_catalog_lines(
         }
 
         for sk in group {
-            let mut badge = String::new();
-            if sk.is_symlink {
-                if let Some(hint) = &sk.source_hint {
-                    badge = format!("  [链接: {hint}]");
-                } else {
-                    badge = "  [软链]".to_string();
-                }
-            }
-            let max_name_w = content_w
-                .saturating_sub(4 + badge.width())
-                .max(8);
-            let name_disp = truncate_str(&sk.name, max_name_w);
-            let mut title_spans = vec![
-                Span::styled(
-                    "  · ",
-                    Style::default()
-                        .fg(cat_color)
-                        .bg(theme.bg_panel)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    name_disp,
-                    Style::default()
-                        .fg(theme.fg_primary)
-                        .bg(theme.bg_panel)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ];
-            if !badge.is_empty() {
-                title_spans.push(Span::styled(
-                    badge,
-                    Style::default().fg(theme.fg_muted).bg(theme.bg_panel),
-                ));
-            }
-            lines.push(Line::from(title_spans));
-
-            for dline in wrap_plain_width(&sk.description, desc_w).into_iter().take(2) {
-                lines.push(Line::from(vec![
-                    Span::styled("    ", bg),
-                    Span::styled(
-                        dline,
-                        Style::default().fg(theme.fg_secondary).bg(theme.bg_panel),
-                    ),
-                ]));
-            }
+            append_skill_entry_lines(sk, cat_color, content_w, desc_w, theme, &mut lines);
         }
     }
 
@@ -5450,6 +5742,8 @@ fn render_skills_catalog_modal(frame: &mut Frame, app: &mut App, full_area: Rect
         skills_dir,
         entries,
         active_tab,
+        selected_group,
+        group_scroll,
         scroll,
         ..
     } = app.modal.clone()
@@ -5457,12 +5751,12 @@ fn render_skills_catalog_modal(frame: &mut Frame, app: &mut App, full_area: Rect
         return;
     };
 
-    let w = 96u16.min(full_area.width.saturating_sub(4)).max(48);
+    let w = 108u16.min(full_area.width.saturating_sub(4)).max(50);
     let h = 30u16.min(full_area.height.saturating_sub(4)).max(14);
     let (area, inner) = render_centered_dialog_box(frame, app, full_area, w, h, " 技能列表 ");
     app.hits.center_modal_area = Some(area);
 
-    if inner.width < 12 || inner.height < 6 {
+    if inner.width < 16 || inner.height < 6 {
         return;
     }
 
@@ -5528,56 +5822,213 @@ fn render_skills_catalog_modal(frame: &mut Frame, app: &mut App, full_area: Rect
         top_sep_rect,
     );
 
-    let mut lines = build_skills_catalog_lines(
-        &entries,
-        active_tab,
-        &skills_dir,
-        inner.width.max(16) as usize,
-        app.theme,
-    );
-    let has_sb = lines.len() > body_h as usize && body_h > 0 && inner.width > 16;
-    let content_w = if has_sb {
-        inner.width.saturating_sub(1).max(16)
+    let groups = compute_skill_repo_groups(&entries, active_tab);
+    let clamped_group = if groups.is_empty() {
+        0
     } else {
-        inner.width
+        selected_group.min(groups.len() - 1)
     };
-    if has_sb {
-        lines = build_skills_catalog_lines(
+    let two_pane = matches!(
+        active_tab,
+        SkillsFilterTab::All | SkillsFilterTab::ThirdParty
+    ) && !groups.is_empty()
+        && body_rect.width >= 54
+        && body_rect.height >= 4;
+
+    let (next_group_scroll, max_s_out, clamped_scroll_out) = if two_pane {
+        let left_w = (body_rect.width / 3).clamp(26, 36);
+        let left_pane = Rect {
+            x: body_rect.x,
+            y: body_rect.y,
+            width: left_w,
+            height: body_rect.height,
+        };
+        let sep_pane = Rect {
+            x: body_rect.x + left_w + 1,
+            y: body_rect.y,
+            width: 1,
+            height: body_rect.height,
+        };
+        let right_pane = Rect {
+            x: sep_pane.x + 2,
+            y: body_rect.y,
+            width: body_rect.width.saturating_sub(left_w + 3),
+            height: body_rect.height,
+        };
+        app.hits.modal_left_pane_rect = Some(left_pane);
+        app.hits.modal_right_pane_rect = Some(right_pane);
+
+        let sep_lines: Vec<Line<'static>> = (0..sep_pane.height)
+            .map(|_| {
+                Line::from(Span::styled(
+                    "│",
+                    Style::default()
+                        .fg(app.theme.border_dim)
+                        .bg(app.theme.bg_panel),
+                ))
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(sep_lines), sep_pane);
+
+        let list_h = left_pane.height.saturating_sub(1) as usize;
+        let mut g_scroll = group_scroll as usize;
+        if clamped_group < g_scroll {
+            g_scroll = clamped_group;
+        } else if list_h > 0 && clamped_group >= g_scroll + list_h {
+            g_scroll = clamped_group + 1 - list_h;
+        }
+        g_scroll = g_scroll.min(groups.len().saturating_sub(list_h.max(1)));
+
+        let mut left_lines: Vec<Line<'static>> = Vec::with_capacity(left_pane.height as usize);
+        left_lines.push(Line::from(Span::styled(
+            pad_or_truncate("来源仓库 / 分类", left_w as usize),
+            Style::default()
+                .fg(app.theme.accent_soft)
+                .bg(app.theme.bg_panel)
+                .add_modifier(Modifier::BOLD),
+        )));
+        let end_g = (g_scroll + list_h).min(groups.len());
+        for (offset, grp) in groups[g_scroll..end_g].iter().enumerate() {
+            let g_idx = g_scroll + offset;
+            let is_sel = g_idx == clamped_group;
+            let cnt_str = format!(" ({})", grp.count);
+            let marker = if is_sel { "· " } else { "  " };
+            let name_budget = (left_w as usize)
+                .saturating_sub(marker.width() + cnt_str.width())
+                .max(6);
+            let label_shown = truncate_str(&grp.label, name_budget);
+            let gap = (left_w as usize)
+                .saturating_sub(marker.width() + label_shown.width() + cnt_str.width());
+            let row_txt = format!("{marker}{label_shown}{}{cnt_str}", " ".repeat(gap));
+            let cat_color = skill_category_accent(grp.category, app.theme);
+            let st = if is_sel {
+                Style::default()
+                    .fg(cat_color)
+                    .bg(app.theme.bg_highlight)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(app.theme.fg_secondary)
+                    .bg(app.theme.bg_panel)
+            };
+            left_lines.push(Line::from(Span::styled(row_txt, st)));
+            app.hits.modal_left_rows.push((
+                Rect {
+                    x: left_pane.x,
+                    y: left_pane.y + 1 + offset as u16,
+                    width: left_pane.width,
+                    height: 1,
+                },
+                g_idx,
+            ));
+        }
+        frame.render_widget(
+            Paragraph::new(left_lines).style(Style::default().bg(app.theme.bg_panel)),
+            left_pane,
+        );
+
+        let sel_group = &groups[clamped_group];
+        let mut lines = build_skills_group_lines(
+            &entries,
+            sel_group,
+            &skills_dir,
+            right_pane.width.max(16) as usize,
+            app.theme,
+        );
+        let has_sb = lines.len() > right_pane.height as usize
+            && right_pane.height > 0
+            && right_pane.width > 16;
+        let content_w = if has_sb {
+            right_pane.width.saturating_sub(1).max(16)
+        } else {
+            right_pane.width
+        };
+        if has_sb {
+            lines = build_skills_group_lines(
+                &entries,
+                sel_group,
+                &skills_dir,
+                content_w as usize,
+                app.theme,
+            );
+        }
+        let max_s = lines.len().saturating_sub(right_pane.height as usize);
+        let clamped = (scroll as usize).min(max_s);
+        let end = (clamped + right_pane.height as usize).min(lines.len());
+        let slice_rect = Rect {
+            x: right_pane.x,
+            y: right_pane.y,
+            width: content_w,
+            height: right_pane.height,
+        };
+        frame.render_widget(
+            Paragraph::new(lines[clamped..end].to_vec())
+                .style(Style::default().bg(app.theme.bg_panel)),
+            slice_rect,
+        );
+        if has_sb {
+            let sb_rect = render_panel_scrollbar(frame, app, area, right_pane, max_s, clamped);
+            app.hits.modal_body_scrollbar = Some(sb_rect);
+        }
+        (g_scroll.min(u16::MAX as usize) as u16, max_s, clamped)
+    } else {
+        app.hits.modal_right_pane_rect = Some(body_rect);
+        let mut lines = build_skills_catalog_lines(
             &entries,
             active_tab,
             &skills_dir,
-            content_w as usize,
+            inner.width.max(16) as usize,
             app.theme,
         );
-    }
+        let has_sb = lines.len() > body_h as usize && body_h > 0 && inner.width > 16;
+        let content_w = if has_sb {
+            inner.width.saturating_sub(1).max(16)
+        } else {
+            inner.width
+        };
+        if has_sb {
+            lines = build_skills_catalog_lines(
+                &entries,
+                active_tab,
+                &skills_dir,
+                content_w as usize,
+                app.theme,
+            );
+        }
 
-    let max_s = lines.len().saturating_sub(body_h as usize);
-    let clamped = (scroll as usize).min(max_s);
-    let end = (clamped + body_h as usize).min(lines.len());
-    let slice_rect = Rect {
-        x: body_rect.x,
-        y: body_rect.y,
-        width: content_w,
-        height: body_rect.height,
+        let max_s = lines.len().saturating_sub(body_h as usize);
+        let clamped = (scroll as usize).min(max_s);
+        let end = (clamped + body_h as usize).min(lines.len());
+        let slice_rect = Rect {
+            x: body_rect.x,
+            y: body_rect.y,
+            width: content_w,
+            height: body_rect.height,
+        };
+        frame.render_widget(
+            Paragraph::new(lines[clamped..end].to_vec())
+                .style(Style::default().bg(app.theme.bg_panel)),
+            slice_rect,
+        );
+        if has_sb {
+            let sb_rect = render_panel_scrollbar(frame, app, area, body_rect, max_s, clamped);
+            app.hits.modal_body_scrollbar = Some(sb_rect);
+        }
+        (0u16, max_s, clamped)
     };
-    frame.render_widget(
-        Paragraph::new(lines[clamped..end].to_vec())
-            .style(Style::default().bg(app.theme.bg_panel)),
-        slice_rect,
-    );
-    if has_sb {
-        let sb_rect = render_panel_scrollbar(frame, app, area, body_rect, max_s, clamped);
-        app.hits.modal_body_scrollbar = Some(sb_rect);
-    }
 
     if let ModalState::SkillsCatalog {
+        selected_group: sg_mut,
+        group_scroll: gs_mut,
         scroll: s_mut,
         max_scroll: ms_mut,
         ..
     } = &mut app.modal
     {
-        *s_mut = clamped.min(u16::MAX as usize) as u16;
-        *ms_mut = max_s.min(u16::MAX as usize) as u16;
+        *sg_mut = clamped_group;
+        *gs_mut = next_group_scroll;
+        *s_mut = clamped_scroll_out.min(u16::MAX as usize) as u16;
+        *ms_mut = max_s_out.min(u16::MAX as usize) as u16;
     }
 
     render_action_dialog_footer(
@@ -5585,7 +6036,7 @@ fn render_skills_catalog_modal(frame: &mut Frame, app: &mut App, full_area: Rect
         app,
         bot_sep_rect,
         foot_rect,
-        "↑/↓/滚轮 浏览 · 1-4 切分类 · O 打开目录",
+        "点击左侧仓库筛选 · 1-4 切分类 · O 打开目录",
         "[ 打开文件夹 ]",
         "[ 刷新 ]",
     );

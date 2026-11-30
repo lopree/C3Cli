@@ -336,7 +336,7 @@ fn run_tui(app: &mut App) -> io::Result<()> {
 
 fn handle_paste(app: &mut App, pasted: &str) {
     match &mut app.modal {
-        ModalState::RenameSession { input, .. } => {
+        ModalState::RenameSession { input, .. } | ModalState::EditOutlineItem { input, .. } => {
             for ch in pasted.chars().filter(|c| *c != '\r' && *c != '\n') {
                 input.insert_char(ch);
             }
@@ -410,12 +410,22 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                     SettingsTab::Help => app.scroll_help(-2),
                     SettingsTab::Model => {}
                 }
-            } else if matches!(
-                app.modal,
-                ModalState::GlobalConfigDoc { .. } | ModalState::SkillsCatalog { .. }
-            ) && rect_contains(app.hits.center_modal_area, mouse.column, mouse.row)
+            } else if matches!(app.modal, ModalState::GlobalConfigDoc { .. })
+                && rect_contains(app.hits.center_modal_area, mouse.column, mouse.row)
             {
-                app.scroll_active_modal(-2);
+                if rect_contains(app.hits.modal_left_pane_rect, mouse.column, mouse.row) {
+                    app.step_doc_outline_section(-1);
+                } else {
+                    app.scroll_active_modal(-2);
+                }
+            } else if matches!(app.modal, ModalState::SkillsCatalog { .. })
+                && rect_contains(app.hits.center_modal_area, mouse.column, mouse.row)
+            {
+                if rect_contains(app.hits.modal_left_pane_rect, mouse.column, mouse.row) {
+                    app.step_skills_group(-1);
+                } else {
+                    app.scroll_active_modal(-2);
+                }
             } else if matches!(app.modal, ModalState::Btw)
                 && rect_contains(app.hits.center_modal_area, mouse.column, mouse.row)
             {
@@ -469,12 +479,22 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                     SettingsTab::Help => app.scroll_help(2),
                     SettingsTab::Model => {}
                 }
-            } else if matches!(
-                app.modal,
-                ModalState::GlobalConfigDoc { .. } | ModalState::SkillsCatalog { .. }
-            ) && rect_contains(app.hits.center_modal_area, mouse.column, mouse.row)
+            } else if matches!(app.modal, ModalState::GlobalConfigDoc { .. })
+                && rect_contains(app.hits.center_modal_area, mouse.column, mouse.row)
             {
-                app.scroll_active_modal(2);
+                if rect_contains(app.hits.modal_left_pane_rect, mouse.column, mouse.row) {
+                    app.step_doc_outline_section(1);
+                } else {
+                    app.scroll_active_modal(2);
+                }
+            } else if matches!(app.modal, ModalState::SkillsCatalog { .. })
+                && rect_contains(app.hits.center_modal_area, mouse.column, mouse.row)
+            {
+                if rect_contains(app.hits.modal_left_pane_rect, mouse.column, mouse.row) {
+                    app.step_skills_group(1);
+                } else {
+                    app.scroll_active_modal(2);
+                }
             } else if matches!(app.modal, ModalState::Btw)
                 && rect_contains(app.hits.center_modal_area, mouse.column, mouse.row)
             {
@@ -505,11 +525,20 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                     | ModalState::SessionContextMenu { .. }
                     | ModalState::TodoContextMenu { .. }
                     | ModalState::ComposerContextMenu { .. }
+                    | ModalState::OutlineContextMenu { .. }
             );
             if can_open_context
                 && rect_contains(app.hits.composer_editor_rect, x, y)
             {
                 app.open_composer_context_menu(x, y);
+                return;
+            }
+            if can_open_context
+                && let Some(outline_rect) = app.hits.outline_inner
+                && rect_contains(Some(outline_rect), x, y)
+            {
+                let row_idx = (y - outline_rect.y) as usize;
+                let _ = app.open_outline_context_menu(row_idx, x, y);
                 return;
             }
             if can_open_context
@@ -869,7 +898,15 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                 ModalState::GlobalConfigDoc { .. } => {
                     let clicked_top_close =
                         clicked_modal_top_close(app.hits.center_modal_area, 36, x, y);
-                    if let Some(sb_rect) = app.hits.modal_body_scrollbar
+                    if let Some((_, sec_idx)) = app
+                        .hits
+                        .modal_left_rows
+                        .iter()
+                        .copied()
+                        .find(|(r, _)| rect_contains(Some(*r), x, y))
+                    {
+                        app.select_doc_outline_section(sec_idx);
+                    } else if let Some(sb_rect) = app.hits.modal_body_scrollbar
                         && rect_contains(Some(sb_rect), x, y)
                     {
                         app.modal_scrollbar_dragging = true;
@@ -893,6 +930,14 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                         .find(|(r, _)| rect_contains(Some(*r), x, y))
                     {
                         app.switch_skills_filter_tab(tab);
+                    } else if let Some((_, group_idx)) = app
+                        .hits
+                        .modal_left_rows
+                        .iter()
+                        .copied()
+                        .find(|(r, _)| rect_contains(Some(*r), x, y))
+                    {
+                        app.select_skills_group(group_idx);
                     } else if let Some(sb_rect) = app.hits.modal_body_scrollbar
                         && rect_contains(Some(sb_rect), x, y)
                     {
@@ -991,6 +1036,29 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                             app.execute_composer_menu_action(action, persist);
                         }
                     } else if !rect_contains(app.hits.context_menu_area, x, y) {
+                        app.close_modal();
+                    }
+                }
+                ModalState::OutlineContextMenu {
+                    turn_idx, items, ..
+                } => {
+                    if let Some(inner) = app.hits.context_menu_items_inner
+                        && rect_contains(Some(inner), x, y)
+                    {
+                        let idx = (y - inner.y) as usize;
+                        if let Some(action) = items.get(idx).copied() {
+                            let t_idx = *turn_idx;
+                            app.close_modal();
+                            app.execute_outline_menu_action(t_idx, action, persist);
+                        }
+                    } else if !rect_contains(app.hits.context_menu_area, x, y) {
+                        app.close_modal();
+                    }
+                }
+                ModalState::EditOutlineItem { .. } => {
+                    if rect_contains(app.hits.modal_confirm_btn, x, y) {
+                        let _ = app.confirm_edit_outline_modal(persist);
+                    } else if rect_contains(app.hits.modal_cancel_btn, x, y) {
                         app.close_modal();
                     }
                 }
@@ -1143,11 +1211,15 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                                 y,
                                 sb_rect.height as usize,
                             );
+                        } else if let Some((btn_rect, turn_idx)) = app.hits.outline_edit_btn
+                            && rect_contains(Some(btn_rect), x, y)
+                        {
+                            let _ = app.open_edit_outline_modal(turn_idx);
                         } else if let Some(outline_rect) = app.hits.outline_inner
                             && rect_contains(Some(outline_rect), x, y)
                         {
                             let row = (y - outline_rect.y) as usize;
-                            let _ = app.jump_to_outline_row(row);
+                            let _ = app.click_outline_row(row);
                         } else if rect_contains(app.hits.fx_invert_btn, x, y) {
                             app.toggle_fx_inverted();
                         } else if rect_contains(app.hits.fx_refresh_btn, x, y) {
@@ -1298,6 +1370,20 @@ fn handle_key_with_persistence(app: &mut App, key: KeyEvent, persist: bool) {
             match key.code {
                 KeyCode::Esc => app.close_modal(),
                 KeyCode::Enter => app.confirm_rename_modal(),
+                _ => {
+                    if edit_single_line_buffer(input, key) {
+                        app.note_user_input();
+                    }
+                }
+            }
+            return;
+        }
+        ModalState::EditOutlineItem { input, .. } => {
+            match key.code {
+                KeyCode::Esc => app.close_modal(),
+                KeyCode::Enter => {
+                    let _ = app.confirm_edit_outline_modal(persist);
+                }
                 _ => {
                     if edit_single_line_buffer(input, key) {
                         app.note_user_input();
@@ -1612,8 +1698,29 @@ fn handle_key_with_persistence(app: &mut App, key: KeyEvent, persist: bool) {
                 KeyCode::Char('r') | KeyCode::Char('R') => {
                     let _ = app.reload_global_config_doc(persist);
                 }
-                KeyCode::Up | KeyCode::Char('k') => app.scroll_active_modal(-1),
-                KeyCode::Down | KeyCode::Char('j') => app.scroll_active_modal(1),
+                KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab | KeyCode::Char('[') => {
+                    app.step_doc_outline_section(-1);
+                }
+                KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab | KeyCode::Char(']') => {
+                    app.step_doc_outline_section(1);
+                }
+                KeyCode::Char(c @ '1'..='9') => {
+                    app.select_doc_outline_section((c as usize) - ('1' as usize));
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if app.modal_has_right_overflow() {
+                        app.scroll_active_modal(-1);
+                    } else {
+                        app.step_doc_outline_section(-1);
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if app.modal_has_right_overflow() {
+                        app.scroll_active_modal(1);
+                    } else {
+                        app.step_doc_outline_section(1);
+                    }
+                }
                 KeyCode::PageUp => app.scroll_active_modal(-8),
                 KeyCode::PageDown => app.scroll_active_modal(8),
                 KeyCode::Home | KeyCode::Char('g') => app.jump_active_modal_scroll(false),
@@ -1637,16 +1744,59 @@ fn handle_key_with_persistence(app: &mut App, key: KeyEvent, persist: bool) {
                 KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
                     app.step_skills_filter_tab(-1);
                 }
+                KeyCode::Char('[') => app.step_skills_group(-1),
+                KeyCode::Char(']') => app.step_skills_group(1),
                 KeyCode::Char('1') => app.switch_skills_filter_tab(SkillsFilterTab::All),
                 KeyCode::Char('2') => app.switch_skills_filter_tab(SkillsFilterTab::Builtin),
                 KeyCode::Char('3') => app.switch_skills_filter_tab(SkillsFilterTab::ThirdParty),
                 KeyCode::Char('4') => app.switch_skills_filter_tab(SkillsFilterTab::Workspace),
-                KeyCode::Up | KeyCode::Char('k') => app.scroll_active_modal(-1),
-                KeyCode::Down | KeyCode::Char('j') => app.scroll_active_modal(1),
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if app.modal_has_right_overflow() {
+                        app.scroll_active_modal(-1);
+                    } else {
+                        app.step_skills_group(-1);
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if app.modal_has_right_overflow() {
+                        app.scroll_active_modal(1);
+                    } else {
+                        app.step_skills_group(1);
+                    }
+                }
                 KeyCode::PageUp => app.scroll_active_modal(-8),
                 KeyCode::PageDown => app.scroll_active_modal(8),
                 KeyCode::Home | KeyCode::Char('g') => app.jump_active_modal_scroll(false),
                 KeyCode::End | KeyCode::Char('G') => app.jump_active_modal_scroll(true),
+                _ => {}
+            }
+            return;
+        }
+        ModalState::OutlineContextMenu {
+            turn_idx,
+            items,
+            selected,
+            ..
+        } => {
+            match key.code {
+                KeyCode::Esc => app.close_modal(),
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if *selected > 0 {
+                        *selected -= 1;
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if *selected + 1 < items.len() {
+                        *selected += 1;
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(act) = items.get(*selected).copied() {
+                        let t_idx = *turn_idx;
+                        app.close_modal();
+                        app.execute_outline_menu_action(t_idx, act, persist);
+                    }
+                }
                 _ => {}
             }
             return;
@@ -6470,24 +6620,40 @@ mod tests {
         let cfg_dir = base.join("config");
         let builtin_dir = base.join("builtin/skills");
         let third_skills_dir = cfg_dir.join("skills");
-        let ext_repo_skill = base.join("external/blender-skills/skills/blender-core");
+        let ext_repo = base.join("external/blender-skills");
+        let ext_repo_skill = ext_repo.join("skills/blender-core");
         let ws_dir = base.join("workspace");
         let ws_skills_dir = ws_dir.join(".agents/skills");
 
         std::fs::create_dir_all(&cfg_dir).unwrap();
         std::fs::create_dir_all(builtin_dir.join("run-workflow")).unwrap();
-        std::fs::create_dir_all(third_skills_dir.join("story-studio")).unwrap();
+        std::fs::create_dir_all(third_skills_dir.join("story-studio/.git")).unwrap();
+        std::fs::create_dir_all(ext_repo.join(".git")).unwrap();
         std::fs::create_dir_all(&ext_repo_skill).unwrap();
         std::fs::create_dir_all(ws_skills_dir.join("repo-helper")).unwrap();
 
-        let mut rules_md = String::from("# 全局规则标题\n\n- **第一条规范**：禁止硬编码密钥。\n- 第二条规范：保持测试隔离。\n\n");
+        std::fs::write(
+            ext_repo.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/EL4CTEO/blender-skills.git\n",
+        )
+        .unwrap();
+        std::fs::write(
+            third_skills_dir.join("story-studio/.git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/konlu/story-studio.git\n",
+        )
+        .unwrap();
+
+        let mut rules_md = String::from(
+            "# Global Rules\n\n## 规范一：音频转写\n- **第一条规范**：禁止硬编码密钥。\n\n",
+        );
         for i in 1..=35 {
-            rules_md.push_str(&format!("- 扩展规则条目 #{i}：确保长文档支持平滑滚动。\n"));
+            rules_md.push_str(&format!("- 扩展规则条目 #{i}：确保单节长文档也支持滚动。\n"));
         }
+        rules_md.push_str("\n## 规范二：工程归档\n- KDENLIVE_UNIQUE_MARKER 工程归档路径。\n\n## 规范三：字体规范\n- 霞鹜文楷等宽。\n");
         std::fs::write(cfg_dir.join("GEMINI.md"), &rules_md).unwrap();
         std::fs::write(
             cfg_dir.join("HUMAN.md"),
-            "# 个人档案档案\n\n## 语言偏好\n- 简体中文\n- 喜欢清晰排版\n",
+            "# About Me\n\n> 简介说明。\n\n## 语言偏好\n- 简体中文\n- 喜欢清晰排版\n",
         )
         .unwrap();
         std::fs::write(
@@ -6543,7 +6709,7 @@ mod tests {
 
         terminal.draw(|f| ui::render(f, &mut app)).unwrap();
 
-        // 1. Clicking `规则` opens rendered GEMINI.md modal (no immediate external launch)
+        // 1. Clicking `规则` opens two-pane GEMINI.md modal (left outline + right section content)
         let rules_row = app.hits.top_config_rules_row.expect("top_config_rules_row");
         handle_mouse_with_persistence(
             &mut app,
@@ -6565,32 +6731,62 @@ mod tests {
         assert!(app.active_copy_toast().is_none());
 
         terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let modal_rect = app.hits.center_modal_area.expect("rules modal rect");
+        let right_pane = app
+            .hits
+            .modal_right_pane_rect
+            .expect("rules right pane rect");
         let screen_txt = read_all_rows(terminal.backend().buffer());
         assert!(screen_txt.contains("全局规则 · GEMINI.md"));
-        assert!(screen_txt.contains("全局规则标题"));
+        assert!(screen_txt.contains("大纲目录"));
+        assert!(screen_txt.contains("规范一：音频转写"));
+        assert!(screen_txt.contains("规范二：工程归档"));
+        assert!(screen_txt.contains("规范三：字体规范"));
         assert!(screen_txt.contains("第一条规范"));
-        assert!(!screen_txt.contains("**第一条规范**"), "Markdown should strip bold markers: {screen_txt}");
+        assert!(!screen_txt.contains("**第一条规范**"));
+        assert!(!screen_txt.contains("KDENLIVE_UNIQUE_MARKER"));
         assert!(screen_txt.contains("[ 编辑 ]"));
 
-        // Wheel scrolls down long rules content
+        // Wheel over right pane scrolls section 1 content
         handle_mouse_with_persistence(
             &mut app,
             MouseEvent {
                 kind: MouseEventKind::ScrollDown,
-                column: modal_rect.x + 4,
-                row: modal_rect.y + 4,
+                column: right_pane.x + 4,
+                row: right_pane.y + 4,
                 modifiers: KeyModifiers::NONE,
             },
             false,
         );
         if let ModalState::GlobalConfigDoc { scroll, .. } = &app.modal {
-            assert!(*scroll > 0, "expected mouse wheel to scroll doc");
+            assert!(*scroll > 0, "expected mouse wheel to scroll right pane");
         } else {
             panic!("expected GlobalConfigDoc");
         }
 
-        // Clicking `[ 编辑 ]` sets edit toast without crashing, `[ 刷新 ]` reloads updated disk content
+        // Clicking section 2 in left outline immediately shows section 2 content (`KDENLIVE_UNIQUE_MARKER`) without manual scrolling
+        let sec2_rect = app
+            .hits
+            .modal_left_rows
+            .iter()
+            .find(|(_, idx)| *idx == 1)
+            .map(|(r, _)| *r)
+            .expect("sec 2 rect");
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: sec2_rect.x + 2,
+                row: sec2_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let sec2_txt = read_all_rows(terminal.backend().buffer());
+        assert!(sec2_txt.contains("第 2/3 节"));
+        assert!(sec2_txt.contains("KDENLIVE_UNIQUE_MARKER"));
+
+        // Clicking `[ 编辑 ]` sets edit toast, `[ 刷新 ]` reloads updated disk content
         let edit_btn = app.hits.modal_primary_btn.expect("edit btn");
         handle_mouse_with_persistence(
             &mut app,
@@ -6604,7 +6800,7 @@ mod tests {
         );
         assert!(app.active_copy_toast().is_some_and(|t| t.contains("GEMINI.md")));
 
-        std::fs::write(cfg_dir.join("GEMINI.md"), "# 刷新后规则标题\n\n- 全新条款已生效。\n").unwrap();
+        std::fs::write(cfg_dir.join("GEMINI.md"), "# Rules\n\n## 刷新后章节\n- 全新条款已生效。\n").unwrap();
         let refresh_btn = app.hits.modal_secondary_btn.expect("refresh btn");
         handle_mouse_with_persistence(
             &mut app,
@@ -6618,11 +6814,11 @@ mod tests {
         );
         terminal.draw(|f| ui::render(f, &mut app)).unwrap();
         let refreshed_txt = read_all_rows(terminal.backend().buffer());
-        assert!(refreshed_txt.contains("刷新后规则标题"));
+        assert!(refreshed_txt.contains("刷新后章节"));
         handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Esc), false);
         assert!(matches!(app.modal, ModalState::None));
 
-        // 2. Clicking `About Me` opens rendered HUMAN.md modal with `[ 编辑 ]` and `[ 关闭 ]`
+        // 2. Clicking `About Me` opens two-pane HUMAN.md modal -> click `语言偏好` jumps to right pane
         let about_row = app
             .hits
             .top_config_about_me_row
@@ -6633,6 +6829,24 @@ mod tests {
                 kind: MouseEventKind::Down(MouseButton::Left),
                 column: about_row.x + 2,
                 row: about_row.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let lang_sec_rect = app
+            .hits
+            .modal_left_rows
+            .iter()
+            .find(|(_, idx)| *idx == 1)
+            .map(|(r, _)| *r)
+            .expect("HUMAN.md section 2 rect");
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: lang_sec_rect.x + 1,
+                row: lang_sec_rect.y,
                 modifiers: KeyModifiers::NONE,
             },
             false,
@@ -6655,7 +6869,7 @@ mod tests {
         );
         assert!(matches!(app.modal, ModalState::None));
 
-        // 3. Clicking `技能` opens categorized SkillsCatalog modal (does NOT open folder immediately)
+        // 3. Clicking `技能` opens two-pane GitHub-repo-grouped SkillsCatalog modal
         app.copy_toast = None;
         let skills_row = app
             .hits
@@ -6676,18 +6890,13 @@ mod tests {
 
         terminal.draw(|f| ui::render(f, &mut app)).unwrap();
         let skills_txt = read_all_rows(terminal.backend().buffer());
-        assert!(skills_txt.contains("技能列表"));
-        assert!(skills_txt.contains("官方自带"));
-        assert!(skills_txt.contains("第三方 / 已安装"));
-        assert!(skills_txt.contains("当前工作区"));
-        assert!(skills_txt.contains("run-workflow"));
-        assert!(skills_txt.contains("story-studio"));
-        assert!(skills_txt.contains("repo-helper"));
-        assert!(skills_txt.contains("[ 打开文件夹 ]"));
+        assert!(skills_txt.contains("来源仓库 / 分类"));
+        assert!(skills_txt.contains("konlu/story-studio"));
         #[cfg(unix)]
-        assert!(skills_txt.contains("blender-core"));
+        assert!(skills_txt.contains("EL4CTEO/blender-skills"));
+        assert!(skills_txt.contains("[ 打开文件夹 ]"));
 
-        // Switch to `第三方` tab -> filters out builtin & workspace skills
+        // Switch to `第三方` tab and select `konlu/story-studio` in left repo pane -> right pane shows only `story-studio`
         let third_tab_rect = app
             .hits
             .skills_tab_btns
@@ -6706,10 +6915,45 @@ mod tests {
             false,
         );
         terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let third_txt = read_all_rows(terminal.backend().buffer());
-        assert!(third_txt.contains("story-studio"));
-        assert!(!third_txt.contains("run-workflow"));
-        assert!(!third_txt.contains("repo-helper"));
+
+        let ModalState::SkillsCatalog {
+            ref entries,
+            active_tab,
+            ..
+        } = app.modal
+        else {
+            panic!("expected SkillsCatalog");
+        };
+        let repo_groups = crate::app::compute_skill_repo_groups(entries, active_tab);
+        let story_group_idx = repo_groups
+            .iter()
+            .position(|g| g.label == "konlu/story-studio")
+            .expect("konlu/story-studio group");
+        let story_group_rect = app
+            .hits
+            .modal_left_rows
+            .iter()
+            .find(|(_, gidx)| *gidx == story_group_idx)
+            .map(|(r, _)| *r)
+            .expect("story-studio left row rect");
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: story_group_rect.x + 1,
+                row: story_group_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let right_only_txt = read_all_rows(terminal.backend().buffer());
+        assert!(right_only_txt.contains("story-studio"));
+        #[cfg(unix)]
+        {
+            // Right pane header & list show only `konlu/story-studio`, not `blender-core`
+            assert!(!right_only_txt.contains("blender-core"));
+        }
 
         // Clicking `[ 打开文件夹 ]` triggers folder open action toast
         let open_dir_btn = app
@@ -6729,5 +6973,146 @@ mod tests {
         assert!(app.active_copy_toast().is_some_and(|t| t.contains("skills")));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn outline_click_jumps_accurately_and_supports_editing_and_resetting_labels() {
+        use crate::app::{ChatMessage, MessageRole};
+
+        let backend = TestBackend::new(160, 42);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        let mut app = App::new();
+        app.live_backend = false;
+        app.demo_anim = false;
+        app.transcript_pending = false;
+
+        let long_body = "对话回复文本用于制造充足的可滚动高度。\n\n".repeat(14);
+        app.messages = vec![
+            ChatMessage {
+                role: MessageRole::User,
+                timestamp: "2026-11-30 10:00:00".into(),
+                thinking: None,
+                content: "原始第一轮提问".into(),
+            },
+            ChatMessage {
+                role: MessageRole::Assistant,
+                timestamp: "2026-11-30 10:00:10".into(),
+                thinking: None,
+                content: long_body.clone(),
+            },
+            ChatMessage {
+                role: MessageRole::User,
+                timestamp: "2026-11-30 10:05:00".into(),
+                thinking: None,
+                content: "原始第二轮提问".into(),
+            },
+            ChatMessage {
+                role: MessageRole::Assistant,
+                timestamp: "2026-11-30 10:05:10".into(),
+                thinking: None,
+                content: "简短回复".into(),
+            },
+        ];
+        app.chat_cache.key = None;
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+
+        // 1. Click row 0 -> jumps to offset 0, highlights row 0, and exposes `[编辑]` button
+        let ol_rect = app.hits.outline_inner.expect("outline_inner");
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: ol_rect.x + 2,
+                row: ol_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert_eq!(app.chat_scroll, 0);
+        assert_eq!(app.selected_outline_idx, Some(0));
+
+        // 2. Click row 1 (even if clamped to chat_max_scroll) -> highlights row 1 cleanly!
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: ol_rect.x + 2,
+                row: ol_rect.y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert_eq!(app.selected_outline_idx, Some(1));
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let (edit_btn, edit_turn_idx) = app.hits.outline_edit_btn.expect("outline_edit_btn");
+        assert_eq!(edit_turn_idx, 1);
+
+        // 3. Click inline `[编辑]` button -> opens EditOutlineItem modal, replace text, Enter saves
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: edit_btn.x + 1,
+                row: edit_btn.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert!(matches!(app.modal, ModalState::EditOutlineItem { turn_idx: 1, .. }));
+        if let ModalState::EditOutlineItem { input, .. } = &mut app.modal {
+            input.text = "自定义大纲标题A".into();
+            input.char_cursor = input.text.chars().count();
+        }
+        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
+        assert!(matches!(app.modal, ModalState::None));
+
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let ol_txt: String = (ol_rect.y..ol_rect.y + 2)
+            .map(|y| {
+                let mut s = String::new();
+                let mut x = ol_rect.x;
+                while x < ol_rect.right() {
+                    let sym = terminal.backend().buffer()[(x, y)].symbol();
+                    let w = unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+                    s.push_str(sym);
+                    x += w;
+                }
+                s
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(ol_txt.contains("自定义大纲标题A"), "ol_txt={ol_txt}");
+
+        // 4. Right-click row 1 -> opens OutlineContextMenu with `恢复默认摘要`, selecting it restores auto summary
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: ol_rect.x + 2,
+                row: ol_rect.y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert!(matches!(
+            app.modal,
+            ModalState::OutlineContextMenu { turn_idx: 1, ref items, .. }
+            if items.contains(&crate::app::OutlineMenuAction::Reset)
+        ));
+        if let ModalState::OutlineContextMenu { ref items, .. } = app.modal {
+            let reset_pos = items
+                .iter()
+                .position(|a| *a == crate::app::OutlineMenuAction::Reset)
+                .unwrap();
+            let menu_inner = app.hits.context_menu_items_inner;
+            assert!(menu_inner.is_none()); // Not rendered yet, press Down to select Reset
+            for _ in 0..reset_pos {
+                handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Down), false);
+            }
+        }
+        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        assert_eq!(app.custom_outline_label_for_active(1), None);
+        assert_eq!(app.chat_cache.outline[1].summary, "原始第二轮提问");
     }
 }

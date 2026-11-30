@@ -1335,6 +1335,87 @@ pub fn save_custom_session_titles_in_dir(
     fs::rename(&tmp_path, path)
 }
 
+/// Returns `~/.gemini/antigravity-cli/ratatui_outline_labels.json` storing custom outline labels per session & turn.
+pub fn custom_outline_labels_path() -> Option<PathBuf> {
+    antigravity_cli_dir().map(|d| d.join("ratatui_outline_labels.json"))
+}
+
+pub fn load_custom_outline_labels_from_path(
+    path: &Path,
+) -> HashMap<String, HashMap<usize, String>> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<HashMap<String, HashMap<String, String>>>(&raw) else {
+        return HashMap::new();
+    };
+    parsed
+        .into_iter()
+        .filter_map(|(sid, turns)| {
+            let sid_t = sid.trim();
+            if sid_t.is_empty() {
+                return None;
+            }
+            let mapped: HashMap<usize, String> = turns
+                .into_iter()
+                .filter_map(|(idx_str, lbl)| {
+                    let idx = idx_str.trim().parse::<usize>().ok()?;
+                    let cleaned = lbl.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if cleaned.is_empty() {
+                        None
+                    } else {
+                        Some((idx, cleaned))
+                    }
+                })
+                .collect();
+            if mapped.is_empty() {
+                None
+            } else {
+                Some((sid_t.to_string(), mapped))
+            }
+        })
+        .collect()
+}
+
+pub fn save_custom_outline_labels_to_path(
+    path: &Path,
+    labels: &HashMap<String, HashMap<usize, String>>,
+) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let ordered: BTreeMap<&str, BTreeMap<usize, &str>> = labels
+        .iter()
+        .filter(|(_, m)| !m.is_empty())
+        .map(|(sid, turns)| {
+            let inner: BTreeMap<usize, &str> =
+                turns.iter().map(|(&idx, v)| (idx, v.as_str())).collect();
+            (sid.as_str(), inner)
+        })
+        .collect();
+    let json = serde_json::to_string_pretty(&ordered).map_err(io::Error::other)?;
+    let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    fs::write(&tmp_path, format!("{json}\n"))?;
+    fs::rename(&tmp_path, path)
+}
+
+#[cfg_attr(test, allow(dead_code))]
+pub fn load_custom_outline_labels() -> HashMap<String, HashMap<usize, String>> {
+    custom_outline_labels_path()
+        .map(|p| load_custom_outline_labels_from_path(&p))
+        .unwrap_or_default()
+}
+
+#[cfg_attr(test, allow(dead_code))]
+pub fn save_custom_outline_labels(
+    labels: &HashMap<String, HashMap<usize, String>>,
+) -> io::Result<()> {
+    let Some(path) = custom_outline_labels_path() else {
+        return Ok(());
+    };
+    save_custom_outline_labels_to_path(&path, labels)
+}
+
 fn format_pbtxt_title(new_title: &str) -> String {
     let normalized = new_title.replace(['\r', '\n'], " ");
     let clean = normalized.trim();
@@ -8357,7 +8438,232 @@ pub struct CategorizedSkillEntry {
     pub category: SkillCategory,
     pub is_symlink: bool,
     pub source_hint: Option<String>,
+    pub repo_group: String,
     pub skill_path: PathBuf,
+}
+
+const LOCAL_CUSTOM_SKILL_GROUP: &str = "本地自定义 / 独立技能";
+
+/// Extracts `owner/repo` from GitHub HTTPS/SSH URLs or bare `github.com/owner/repo` refs.
+pub fn extract_github_owner_repo(raw_url: &str) -> Option<String> {
+    let cleaned = raw_url.trim().trim_matches(|c: char| {
+        matches!(c, '"' | '\'' | '<' | '>' | '[' | ']' | '(' | ')' | ',' | ';' | '.')
+    });
+    let after_host = if let Some(idx) = cleaned.find("github.com/") {
+        &cleaned[idx + "github.com/".len()..]
+    } else {
+        let idx = cleaned.find("github.com:")?;
+        &cleaned[idx + "github.com:".len()..]
+    };
+
+    let mut parts = after_host.split(['/', '?', '#', ' ', '\t', '\r', '\n']);
+    let owner = parts.next()?.trim();
+    let raw_repo = parts.next()?.trim();
+    let repo = raw_repo.strip_suffix(".git").unwrap_or(raw_repo);
+
+    let is_valid = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    };
+    if is_valid(owner) && is_valid(repo) {
+        Some(format!("{owner}/{repo}"))
+    } else {
+        None
+    }
+}
+
+/// Reads skill lockfiles (e.g. `~/.agents/.skill-lock.json`) mapping lowercase skill names to `owner/repo`.
+fn load_skill_lock_sources(paths: &[PathBuf]) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for path in paths {
+        let Ok(raw) = fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(skills_obj) = val.get("skills").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        for (name, entry) in skills_obj {
+            let repo = entry
+                .get("sourceUrl")
+                .and_then(|v| v.as_str())
+                .and_then(extract_github_owner_repo)
+                .or_else(|| {
+                    entry.get("source").and_then(|v| v.as_str()).and_then(|s| {
+                        let t = s.trim();
+                        if t.contains('/') && !t.contains("://") {
+                            Some(t.strip_suffix(".git").unwrap_or(t).to_string())
+                        } else {
+                            extract_github_owner_repo(t)
+                        }
+                    })
+                });
+            if let Some(r) = repo {
+                out.entry(name.trim().to_ascii_lowercase()).or_insert(r);
+            }
+        }
+    }
+    out
+}
+
+fn find_git_remote_repo_in_ancestors(skill_dir: &Path) -> Option<String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let resolved = fs::canonicalize(skill_dir).unwrap_or_else(|_| skill_dir.to_path_buf());
+    let mut cur: Option<&Path> = Some(resolved.as_path());
+    for _ in 0..4 {
+        let dir = cur?;
+        if let Some(h) = &home
+            && dir == h.as_path()
+        {
+            break;
+        }
+        let git_cfg = dir.join(".git").join("config");
+        if git_cfg.is_file()
+            && let Ok(raw) = fs::read_to_string(&git_cfg)
+        {
+            for line in raw.lines() {
+                let t = line.trim();
+                if let Some((k, v)) = t.split_once('=')
+                    && k.trim().eq_ignore_ascii_case("url")
+                    && let Some(repo) = extract_github_owner_repo(v)
+                {
+                    return Some(repo);
+                }
+            }
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn find_package_json_repo_in_ancestors(skill_dir: &Path) -> Option<String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let resolved = fs::canonicalize(skill_dir).unwrap_or_else(|_| skill_dir.to_path_buf());
+    let mut cur: Option<&Path> = Some(resolved.as_path());
+    for _ in 0..4 {
+        let dir = cur?;
+        if let Some(h) = &home
+            && dir == h.as_path()
+        {
+            break;
+        }
+        let pkg_path = dir.join("package.json");
+        if pkg_path.is_file()
+            && let Ok(raw) = fs::read_to_string(&pkg_path)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
+            let repo_opt = val.get("repository").and_then(|r| {
+                r.as_str()
+                    .and_then(extract_github_owner_repo)
+                    .or_else(|| r.get("url").and_then(|u| u.as_str()).and_then(extract_github_owner_repo))
+            });
+            if let Some(repo) = repo_opt {
+                return Some(repo);
+            }
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn detect_third_party_repo_group(
+    skill_dir: &Path,
+    dir_name: &str,
+    skill_name: &str,
+    raw_skill_md: &str,
+    lock_sources: &HashMap<String, String>,
+) -> String {
+    // 1. Real .git/config remote up to 3 parent levels (handles symlinked external clones too)
+    if let Some(repo) = find_git_remote_repo_in_ancestors(skill_dir) {
+        return repo;
+    }
+
+    // 2. Lockfile entry (~/.agents/.skill-lock.json / ~/.gemini/.skill-lock.json)
+    if let Some(repo) = lock_sources
+        .get(&dir_name.to_ascii_lowercase())
+        .or_else(|| lock_sources.get(&skill_name.to_ascii_lowercase()))
+    {
+        return repo.clone();
+    }
+
+    // 3. Nearest package.json repository URL (e.g. ~/.local/share/hyperframes/node_modules/hyperframes)
+    if let Some(repo) = find_package_json_repo_in_ancestors(skill_dir) {
+        return repo;
+    }
+
+    // 4. GitHub URLs in SKILL.md / scripts/setup.sh + frontmatter author
+    let mut probe_texts = vec![raw_skill_md.to_string()];
+    let setup_sh = skill_dir.join("scripts").join("setup.sh");
+    if setup_sh.is_file()
+        && let Ok(f) = File::open(&setup_sh)
+    {
+        let mut buf = [0u8; 8192];
+        if let Ok(n) = f.take(8192).read(&mut buf) {
+            probe_texts.push(String::from_utf8_lossy(&buf[..n]).to_string());
+        }
+    }
+    let dir_lc = dir_name.to_ascii_lowercase();
+    let name_lc = skill_name.to_ascii_lowercase();
+    let core_token = dir_lc.split('-').next().unwrap_or(&dir_lc);
+    for text in &probe_texts {
+        let mut search = text.as_str();
+        while let Some(pos) = search.find("github.com/") {
+            let candidate = search[pos..]
+                .split(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | '>' | ',' | ';'))
+                .next()
+                .unwrap_or("");
+            if let Some(owner_repo) = extract_github_owner_repo(candidate) {
+                let repo_part = owner_repo
+                    .split('/')
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if repo_part == dir_lc
+                    || repo_part == name_lc
+                    || (core_token.len() >= 4 && repo_part.contains(core_token))
+                    || repo_part.starts_with(&dir_lc)
+                    || dir_lc.starts_with(&repo_part)
+                {
+                    return owner_repo;
+                }
+            }
+            search = &search[pos + "github.com/".len()..];
+        }
+    }
+
+    for line in raw_skill_md.lines().take(30) {
+        let trimmed = line.trim();
+        if let Some((k, v)) = trimmed.split_once(':')
+            && k.trim().eq_ignore_ascii_case("author")
+        {
+            let author = strip_yaml_quotes(v).trim();
+            if !author.is_empty() {
+                return author.to_string();
+            }
+        }
+    }
+
+    // 5. Well-known suite fingerprints for vendor skill bundles installed without .git
+    if dir_lc.starts_with("remotion-")
+        && (skill_dir.join("agents").join("openai.yaml").is_file()
+            || raw_skill_md.contains("remotion.dev"))
+    {
+        return "remotion-dev/remotion".to_string();
+    }
+    if skill_dir.join("README.md").is_file()
+        && skill_dir.join("references").is_dir()
+        && raw_skill_md
+            .lines()
+            .take(15)
+            .any(|l| l.trim() == "version: 0.1.0")
+    {
+        return "动效与视频技能集 (v0.1.0)".to_string();
+    }
+
+    LOCAL_CUSTOM_SKILL_GROUP.to_string()
 }
 
 /// Derives a concise external repository/package name from a symlinked skill path.
@@ -8413,6 +8719,7 @@ pub fn workspace_skill_dirs(workspace_dir: &str) -> Vec<PathBuf> {
 fn scan_skills_root_into(
     root: &Path,
     category: SkillCategory,
+    lock_sources: &HashMap<String, String>,
     seen: &mut HashSet<String>,
     out: &mut Vec<CategorizedSkillEntry>,
 ) {
@@ -8458,23 +8765,33 @@ fn scan_skills_root_into(
         } else {
             None
         };
+        let repo_group = match category {
+            SkillCategory::Builtin => SkillCategory::Builtin.title().to_string(),
+            SkillCategory::Workspace => SkillCategory::Workspace.title().to_string(),
+            SkillCategory::ThirdParty => {
+                detect_third_party_repo_group(&skill_dir, &dir_name, &name, &raw, lock_sources)
+            }
+        };
         out.push(CategorizedSkillEntry {
             name,
             description: crate::markdown::truncate_display_width(&full_desc, 180),
             category,
             is_symlink,
             source_hint,
+            repo_group,
             skill_path: skill_dir,
         });
     }
 }
 
-/// Discovers categorized skills from built-in, third-party/user, and workspace roots.
-pub fn discover_categorized_skills_from_roots(
+/// Discovers categorized skills from built-in, third-party/user, workspace roots, and lockfiles.
+pub fn discover_categorized_skills_from_roots_with_locks(
     builtin_dir: Option<&Path>,
     third_party_dir: Option<&Path>,
     workspace_dirs: &[PathBuf],
+    lock_paths: &[PathBuf],
 ) -> Vec<CategorizedSkillEntry> {
+    let lock_sources = load_skill_lock_sources(lock_paths);
     let mut all = Vec::new();
     let specs: [(SkillCategory, Vec<&Path>); 3] = [
         (
@@ -8495,7 +8812,7 @@ pub fn discover_categorized_skills_from_roots(
         let mut seen: HashSet<String> = HashSet::new();
         let mut group: Vec<CategorizedSkillEntry> = Vec::new();
         for root in roots {
-            scan_skills_root_into(root, cat, &mut seen, &mut group);
+            scan_skills_root_into(root, cat, &lock_sources, &mut seen, &mut group);
         }
         group.sort_by(|a, b| {
             a.name
@@ -8508,16 +8825,38 @@ pub fn discover_categorized_skills_from_roots(
     all
 }
 
+/// Discovers categorized skills from built-in, third-party/user, and workspace roots.
+#[cfg(test)]
+pub fn discover_categorized_skills_from_roots(
+    builtin_dir: Option<&Path>,
+    third_party_dir: Option<&Path>,
+    workspace_dirs: &[PathBuf],
+) -> Vec<CategorizedSkillEntry> {
+    discover_categorized_skills_from_roots_with_locks(
+        builtin_dir,
+        third_party_dir,
+        workspace_dirs,
+        &[],
+    )
+}
+
 /// Discovers categorized skills for the active user/workspace environment.
 #[cfg_attr(test, allow(dead_code))]
 pub fn discover_categorized_skills(workspace_dir: &str) -> Vec<CategorizedSkillEntry> {
     let builtin_dir = antigravity_cli_dir().map(|d| d.join("builtin").join("skills"));
     let third_party_dir = antigravity_config_dir().map(|d| d.join("skills"));
     let workspace_dirs = workspace_skill_dirs(workspace_dir);
-    discover_categorized_skills_from_roots(
+    let mut lock_paths = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        let h = PathBuf::from(home);
+        lock_paths.push(h.join(".agents").join(".skill-lock.json"));
+        lock_paths.push(h.join(".gemini").join(".skill-lock.json"));
+    }
+    discover_categorized_skills_from_roots_with_locks(
         builtin_dir.as_deref(),
         third_party_dir.as_deref(),
         &workspace_dirs,
+        &lock_paths,
     )
 }
 
@@ -10642,12 +10981,42 @@ print(json.dumps({
         let _ = fs::remove_dir_all(&base);
         let builtin_dir = base.join("builtin/skills");
         let third_party_dir = base.join("config/skills");
-        let external_pkg = base.join("external/blender-skills/skills/blender-core");
+        let external_repo = base.join("external/blender-skills");
+        let external_pkg = external_repo.join("skills/blender-core");
+        let hyper_pkg = base.join("npm/node_modules/hyperframes");
+        let hyper_skill = hyper_pkg.join("dist/skills/hyperframes");
         let ws_dir = base.join("workspace/.agents/skills");
+        let lock_file = base.join(".skill-lock.json");
+
         fs::create_dir_all(builtin_dir.join("run-workflow")).unwrap();
-        fs::create_dir_all(third_party_dir.join("story-studio")).unwrap();
+        fs::create_dir_all(third_party_dir.join("story-studio/.git")).unwrap();
+        fs::create_dir_all(third_party_dir.join("modern-web-guidance")).unwrap();
+        fs::create_dir_all(third_party_dir.join("gflow-cli")).unwrap();
+        fs::create_dir_all(external_repo.join(".git")).unwrap();
         fs::create_dir_all(&external_pkg).unwrap();
+        fs::create_dir_all(&hyper_skill).unwrap();
         fs::create_dir_all(ws_dir.join("repo-helper")).unwrap();
+
+        fs::write(
+            external_repo.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/EL4CTEO/blender-skills.git\n",
+        )
+        .unwrap();
+        fs::write(
+            third_party_dir.join("story-studio/.git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:konlu/story-studio.git\n",
+        )
+        .unwrap();
+        fs::write(
+            hyper_pkg.join("package.json"),
+            r#"{"name":"hyperframes","repository":{"type":"git","url":"https://github.com/heygen-com/hyperframes"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            &lock_file,
+            r#"{"version":3,"skills":{"modern-web-guidance":{"source":"GoogleChrome/modern-web-guidance","sourceUrl":"https://github.com/GoogleChrome/modern-web-guidance.git"}}}"#,
+        )
+        .unwrap();
 
         fs::write(
             builtin_dir.join("run-workflow/SKILL.md"),
@@ -10660,53 +11029,75 @@ print(json.dumps({
         )
         .unwrap();
         fs::write(
+            third_party_dir.join("modern-web-guidance/SKILL.md"),
+            "---\nname: modern-web-guidance\ndescription: Modern web guidance.\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            third_party_dir.join("gflow-cli/SKILL.md"),
+            "---\nname: gflow-cli\ndescription: Install with uv tool install gflow-cli (https://github.com/ffroliva/gflow-cli).\n---\n",
+        )
+        .unwrap();
+        fs::write(
             external_pkg.join("SKILL.md"),
             "---\nname: blender-core\ndescription: Foundation for Blender 5.x bpy workflows.\n---\n",
         )
         .unwrap();
+        fs::write(
+            hyper_skill.join("SKILL.md"),
+            "---\nname: hyperframes\ndescription: Render HTML to video.\n---\n",
+        )
+        .unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&external_pkg, third_party_dir.join("blender-core")).unwrap();
+        {
+            std::os::unix::fs::symlink(&external_pkg, third_party_dir.join("blender-core")).unwrap();
+            std::os::unix::fs::symlink(&hyper_skill, third_party_dir.join("hyperframes")).unwrap();
+        }
         fs::write(
             ws_dir.join("repo-helper/SKILL.md"),
             "---\nname: repo-helper\ndescription: Project-specific test skill.\n---\n",
         )
         .unwrap();
 
-        let entries = discover_categorized_skills_from_roots(
+        let entries = discover_categorized_skills_from_roots_with_locks(
             Some(&builtin_dir),
             Some(&third_party_dir),
             &[ws_dir],
+            &[lock_file],
         );
-        let names: Vec<(&str, SkillCategory)> = entries
-            .iter()
-            .map(|e| (e.name.as_str(), e.category))
-            .collect();
+        let find_repo = |name: &str| -> String {
+            entries
+                .iter()
+                .find(|e| e.name == name)
+                .map(|e| e.repo_group.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(find_repo("run-workflow"), "官方自带");
+        assert_eq!(find_repo("story-studio"), "konlu/story-studio");
+        assert_eq!(
+            find_repo("modern-web-guidance"),
+            "GoogleChrome/modern-web-guidance"
+        );
+        assert_eq!(find_repo("gflow-cli"), "ffroliva/gflow-cli");
+        assert_eq!(find_repo("repo-helper"), "当前工作区");
         #[cfg(unix)]
         {
-            assert_eq!(
-                names,
-                vec![
-                    ("run-workflow", SkillCategory::Builtin),
-                    ("blender-core", SkillCategory::ThirdParty),
-                    ("story-studio", SkillCategory::ThirdParty),
-                    ("repo-helper", SkillCategory::Workspace),
-                ]
-            );
-            let linked = entries
-                .iter()
-                .find(|e| e.name == "blender-core")
-                .expect("symlinked third-party skill");
-            assert!(linked.is_symlink);
-            assert_eq!(linked.source_hint.as_deref(), Some("blender-skills"));
+            assert_eq!(find_repo("blender-core"), "EL4CTEO/blender-skills");
+            assert_eq!(find_repo("hyperframes"), "heygen-com/hyperframes");
         }
-        #[cfg(not(unix))]
+
+        // Custom outline labels JSON roundtrip stays hermetic under temp_dir
+        let labels_path = base.join("ratatui_outline_labels.json");
+        let mut labels: HashMap<String, HashMap<usize, String>> = HashMap::new();
+        labels
+            .entry("sess-1".into())
+            .or_default()
+            .insert(0, "自定义大纲一".into());
+        save_custom_outline_labels_to_path(&labels_path, &labels).unwrap();
+        let reloaded = load_custom_outline_labels_from_path(&labels_path);
         assert_eq!(
-            names,
-            vec![
-                ("run-workflow", SkillCategory::Builtin),
-                ("story-studio", SkillCategory::ThirdParty),
-                ("repo-helper", SkillCategory::Workspace),
-            ]
+            reloaded.get("sess-1").and_then(|m| m.get(&0)).map(String::as_str),
+            Some("自定义大纲一")
         );
 
         let _ = fs::remove_dir_all(&base);

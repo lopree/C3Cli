@@ -16,13 +16,13 @@
 ## 2. 当前界面布局约定（160×42 基准）
 - **顶部栏**：左侧 `AntiGravity` 品牌；右侧 `[ CLI ]  [ MCP ]  [ 设置 ]  [ 关闭 ]`（前三者前景色一致，`macos_shell.py` 拖拽避让区为右侧 `42 * cw`）。
 - **左栏（固定宽 38）**：
-  1. 顶部 5 行「全局配置」：`规则` (`GEMINI.md`)、`技能`、`About Me` (`~/.gemini/config/HUMAN.md`)；点击「规则」/「About Me」弹出 Markdown 渲染弹窗（底部 `[ 编辑 ]` 打开源文件），点击「技能」弹出按来源分类的技能列表弹窗（`官方自带` / `第三方` / `工作区`，底部 `[ 打开文件夹 ]` 打开目录）。
+  1. 顶部 5 行「全局配置」：`规则` (`GEMINI.md`)、`技能`、`About Me` (`~/.gemini/config/HUMAN.md`)；点击「规则」/「About Me」弹出左大纲右正文双栏 Markdown 弹窗（左侧大纲点击直达对应章节，底部 `[ 编辑 ]` 打开源文件），点击「技能」弹出双栏技能列表弹窗（第三方技能按安装来源 GitHub 仓库/本地分组，底部 `[ 打开文件夹 ]` 打开目录）。
   2. 中部「会话(N)」：工作区分组树；顶栏图标 `[🔍]` `[+]` `[󰈲]`（静态上长下短三横杠，不转向）；底部固定停靠「归档 (M)」虚拟文件夹（默认折叠，所有会话右键均可归档/取消归档）。
   3. 底部标签页：`TODO │ 汇率 │ 定时任务`（`汇率` 页内部严禁出现中文字符）。
 - **中栏（自适应宽）**：主对话流 + 底部输入框（与左栏底部高度对齐）；状态栏严禁出现大写 `"Token"` 字样。
 - **右栏（固定宽 40）**：
   1. 顶部 12 行「Token统计」4 标签页：`热力`（单月 7 列日历 + 底部 `[ ◀ ] YYYY年MM月 [ ▶ ]`，无图例/峰值/累计）、`当前`、`今日`、`总计`（中文计数 `千/万/亿`）。
-  2. 中部「对话大纲 │ 改动与产物(N)」。
+  2. 中部「对话大纲 │ 改动与产物(N)」（大纲点击跳转到对应轮次，支持右键菜单/双击/行内 `[编辑]` 自定义大纲标题）。
   3. 底部按需拉出「顺便问一下」非阻塞 `/btw` 圆角卡片（右上角 `[⧉ ]` `[□ ]` `[×]`，点 `[□ ]` 可临时展开宽屏，点 `[×]` 收起）。
 - **底部状态栏**：左侧日期/农历 + CPU/内存；右侧当前登录账号邮箱。
 
@@ -30,7 +30,7 @@
 - `ui_settings.json`（主题/字号）、`ratatui_window_size.json`、`ratatui_last_session.json`
 - `ratatui_pinned_sessions.json`、`ratatui_archived_sessions.json`、`ratatui_private_mode.json`、`ratatui_collapsed_workspaces.json`
 - `ratatui_session_models.json`（按 `session_id` 独立绑定模型，切换会话或重启优先还原）
-- `ratatui_session_titles.json`、`ratatui_created_sessions.json`、`ratatui_todos.json`、`ratatui_quota_cache.json`、`ratatui_fx_cache.json`、`ratatui_models_cache.json`
+- `ratatui_session_titles.json`、`ratatui_outline_labels.json`、`ratatui_created_sessions.json`、`ratatui_todos.json`、`ratatui_quota_cache.json`、`ratatui_fx_cache.json`、`ratatui_models_cache.json`
 - `settings.json`（由 `agy` 与客户端共享，Orchestrator 配置写入 `"orchestrator": {"planner", "executor"}`）
 
 ## 4. 关键技术约束与避坑铁律
