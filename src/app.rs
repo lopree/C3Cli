@@ -1,22 +1,24 @@
 use crate::sessions::{
-    AgyTurnOutcome, AgyTurnRequest, AgyUpdateOutcome, BtwOutcome, BtwRequest, CpuTickSample,
-    DiscoveredAgyModel, ExecutionMode, FxRatesSnapshot, InstalledSkillInfo, LiveTurnActivity,
+    AgyTurnOutcome, AgyTurnRequest, AgyUpdateOutcome, BtwOutcome, BtwRequest,
+    CategorizedSkillEntry, CpuTickSample, DiscoveredAgyModel, ExecutionMode, FxRatesSnapshot,
+    GLOBAL_RULES_TEMPLATE, HUMAN_PROFILE_TEMPLATE, InstalledSkillInfo, LiveTurnActivity,
     MemUsageSnapshot, ModelFamilySpec, NativeFileDialogOutcome, OrchestratorConfig, QuotaInfo,
-    RightFileEntry, RightFileKind, SessionItem, TodoItem, TokenUsageSummary, TranscriptStamp,
-    TurnChildSlot, UiSettings, WindowDimensions, build_model_catalog, build_session_cli_args,
-    check_session_transcript_stamp, check_statusline_stamp, collect_right_panel_files,
-    collect_token_usage_summary, collect_workspace_files_for_picker,
+    RightFileEntry, RightFileKind, SessionItem, SkillCategory, TodoItem, TokenUsageSummary,
+    TranscriptStamp, TurnChildSlot, UiSettings, WindowDimensions, build_model_catalog,
+    build_session_cli_args, check_session_transcript_stamp, check_statusline_stamp,
+    collect_right_panel_files, collect_token_usage_summary, collect_workspace_files_for_picker,
     collect_workspace_git_diff_summary, compute_cpu_usage_pct, create_session_in_storage,
-    delete_session_in_storage, enqueue_host_window_move, enqueue_host_window_resize,
-    evict_persistent_agy_worker, extract_live_turn_activity, fetch_cny_fx_rates, format_token_cn,
-    format_token_count, format_uploaded_file_token, generate_session_uuid,
-    group_sessions_by_workspace_with_pins, has_real_conversation_db, init_picker_selection,
-    is_orchestrator_model, is_quota_refresh_in_flight, is_session_locked_by_other_process,
-    launch_session_cli_in_default_terminal, load_archived_session_ids, load_collapsed_workspaces,
-    load_default_model, load_last_session_id, load_orchestrator_config, load_pinned_session_ids,
-    load_quota_info, load_session_models, load_session_transcript, load_sessions_from_default_db,
-    load_statusline_snapshot, load_today_todos, load_window_dimensions_or_default,
-    mask_title_asterisks, migrate_custom_session_title_in_storage, now_local_datetime_str,
+    delete_session_in_storage, enqueue_host_window_move,
+    enqueue_host_window_resize, evict_persistent_agy_worker, extract_live_turn_activity,
+    fetch_cny_fx_rates, format_token_cn, format_token_count, format_uploaded_file_token,
+    generate_session_uuid, group_sessions_by_workspace_with_pins, has_real_conversation_db,
+    init_picker_selection, is_orchestrator_model, is_quota_refresh_in_flight,
+    is_session_locked_by_other_process, launch_session_cli_in_default_terminal,
+    load_archived_session_ids, load_collapsed_workspaces, load_default_model, load_last_session_id,
+    load_orchestrator_config, load_pinned_session_ids, load_quota_info, load_session_models,
+    load_session_transcript, load_sessions_from_default_db, load_statusline_snapshot,
+    load_today_todos, load_window_dimensions_or_default, mask_title_asterisks,
+    migrate_custom_session_title_in_storage, now_local_datetime_str,
     orchestrator_variant_to_planner_family, pick_local_files_via_os_dialog,
     planner_family_to_orchestrator_variant, prune_expired_todos, read_proc_meminfo,
     read_proc_stat_cpu, remove_placeholder_session_in_storage, rename_artifact_on_disk,
@@ -540,6 +542,47 @@ pub enum TopConfigItem {
     AboutMe,
 }
 
+/// Filter tabs inside the categorized Global Config `技能列表` modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SkillsFilterTab {
+    #[default]
+    All,
+    Builtin,
+    ThirdParty,
+    Workspace,
+}
+
+impl SkillsFilterTab {
+    pub const ALL: &'static [Self] = &[
+        Self::All,
+        Self::Builtin,
+        Self::ThirdParty,
+        Self::Workspace,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Builtin => "官方自带",
+            Self::ThirdParty => "第三方",
+            Self::Workspace => "工作区",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::All => 0,
+            Self::Builtin => 1,
+            Self::ThirdParty => 2,
+            Self::Workspace => 3,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        Self::ALL[idx % Self::ALL.len()]
+    }
+}
+
 /// Switchable browser-style tabs on the right-sidebar panel (`对话大纲` vs `改动与产物`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RightSidebarTab {
@@ -777,6 +820,23 @@ pub enum ModalState {
     },
     /// Ephemeral `/btw` side-question expanded into a wide centered modal view.
     Btw,
+    /// Rendered Markdown preview modal for `GEMINI.md` (`规则`) or `HUMAN.md` (`About Me`).
+    GlobalConfigDoc {
+        item: TopConfigItem,
+        title: String,
+        file_path: PathBuf,
+        content: String,
+        scroll: u16,
+        max_scroll: u16,
+    },
+    /// Categorized skills catalog modal triggered by left-top `技能`.
+    SkillsCatalog {
+        skills_dir: PathBuf,
+        entries: Vec<CategorizedSkillEntry>,
+        active_tab: SkillsFilterTab,
+        scroll: u16,
+        max_scroll: u16,
+    },
     McpPlaceholder,
     ConfirmQuit,
 }
@@ -1336,6 +1396,10 @@ pub struct HitZones {
     pub stop_turn_btn: Option<Rect>,
     pub modal_confirm_btn: Option<Rect>,
     pub modal_cancel_btn: Option<Rect>,
+    pub modal_primary_btn: Option<Rect>,
+    pub modal_secondary_btn: Option<Rect>,
+    pub modal_body_scrollbar: Option<Rect>,
+    pub skills_tab_btns: Vec<(Rect, SkillsFilterTab)>,
     pub btw_drawer_rect: Option<Rect>,
     pub btw_drawer_scrollbar: Option<Rect>,
     pub btw_copy_btn: Option<Rect>,
@@ -1465,6 +1529,7 @@ pub struct App {
     pub outline_scrollbar_dragging: bool,
     pub auto_follow_outline: bool,
     pub font_slider_dragging: bool,
+    pub modal_scrollbar_dragging: bool,
     pub last_synced_modal_overlay: String,
     pub right_sidebar_tab: RightSidebarTab,
     pub files_scroll: u16,
@@ -1475,6 +1540,7 @@ pub struct App {
     pub composer_scroll_y: usize,
     pub composer_wrap_width: usize,
     pub installed_skills: Vec<InstalledSkillInfo>,
+    pub categorized_skills: Vec<CategorizedSkillEntry>,
     pub slash_selected: usize,
     pub slash_scroll: usize,
     pub slash_dismissed_for: Option<String>,
@@ -1543,6 +1609,10 @@ pub struct App {
     pub truecolor_override: Option<bool>,
     #[cfg(test)]
     pub simulated_locked_sessions: HashSet<String>,
+    #[cfg(test)]
+    pub config_dir_override: Option<PathBuf>,
+    #[cfg(test)]
+    pub builtin_skills_dir_override: Option<PathBuf>,
 }
 
 impl Default for App {
@@ -1624,11 +1694,14 @@ impl App {
             .map(|s| s.workspace.as_str())
             .unwrap_or("/mnt/mydata/Antigravity");
         #[cfg(not(test))]
-        let installed_skills = crate::sessions::discover_installed_skills(initial_ws);
+        let (installed_skills, categorized_skills) = (
+            crate::sessions::discover_installed_skills(initial_ws),
+            crate::sessions::discover_categorized_skills(initial_ws),
+        );
         #[cfg(test)]
-        let installed_skills = {
+        let (installed_skills, categorized_skills) = {
             let _ = initial_ws;
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         #[cfg(not(test))]
         let (agy_version_rx, agy_models_sync_rx) = {
@@ -1703,6 +1776,7 @@ impl App {
             outline_scrollbar_dragging: false,
             auto_follow_outline: true,
             font_slider_dragging: false,
+            modal_scrollbar_dragging: false,
             last_synced_modal_overlay: String::new(),
             right_sidebar_tab: RightSidebarTab::Outline,
             files_scroll: 0,
@@ -1712,6 +1786,7 @@ impl App {
             composer_scroll_y: 0,
             composer_wrap_width: 72,
             installed_skills,
+            categorized_skills,
             slash_selected: 0,
             slash_scroll: 0,
             slash_dismissed_for: None,
@@ -1783,6 +1858,10 @@ impl App {
             truecolor_override: None,
             #[cfg(test)]
             simulated_locked_sessions: HashSet::new(),
+            #[cfg(test)]
+            config_dir_override: None,
+            #[cfg(test)]
+            builtin_skills_dir_override: None,
         };
 
         app.rebuild_sidebar_tree();
@@ -3400,6 +3479,8 @@ impl App {
         #[cfg(not(test))]
         if ws_changed && self.live_backend {
             self.installed_skills = crate::sessions::discover_installed_skills(&self.workspace_path);
+            self.categorized_skills =
+                crate::sessions::discover_categorized_skills(&self.workspace_path);
         }
         #[cfg(test)]
         let _ = ws_changed;
@@ -3806,6 +3887,8 @@ impl App {
         #[cfg(not(test))]
         if self.live_backend {
             self.installed_skills = crate::sessions::discover_installed_skills(&self.workspace_path);
+            self.categorized_skills =
+                crate::sessions::discover_categorized_skills(&self.workspace_path);
         }
         self.messages.push(ChatMessage {
             role: MessageRole::System,
@@ -3948,6 +4031,8 @@ impl App {
         #[cfg(not(test))]
         if self.live_backend {
             self.installed_skills = crate::sessions::discover_installed_skills(&self.workspace_path);
+            self.categorized_skills =
+                crate::sessions::discover_categorized_skills(&self.workspace_path);
         }
     }
 
@@ -4311,45 +4396,330 @@ impl App {
         }
     }
 
-    pub fn open_top_config_item(&mut self, item: TopConfigItem, spawn_os: bool) -> bool {
-        let toast = match item {
-            TopConfigItem::Rules => " ✓ 已打开全局规则：GEMINI.md ",
-            TopConfigItem::Skills => " ✓ 已打开技能目录：skills ",
-            TopConfigItem::AboutMe => " ✓ 已打开个人档案：HUMAN.md ",
-        };
-        if spawn_os {
+    fn resolve_global_config_dir(&self, persist: bool) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(dir) = &self.config_dir_override {
+            return Some(dir.clone());
+        }
+        if persist {
+            crate::sessions::antigravity_config_dir()
+        } else {
+            None
+        }
+    }
+
+    fn load_categorized_skills_for_modal(
+        &self,
+        persist: bool,
+    ) -> Result<(PathBuf, Vec<CategorizedSkillEntry>), String> {
+        #[cfg(test)]
+        if self.config_dir_override.is_some() || self.builtin_skills_dir_override.is_some() {
+            let third_party_dir = match &self.config_dir_override {
+                Some(cfg) => Some(
+                    crate::sessions::ensure_global_skills_dir_in_dir(cfg)
+                        .map_err(|e| e.to_string())?,
+                ),
+                None => None,
+            };
+            let ws_dirs = crate::sessions::workspace_skill_dirs(&self.workspace_path);
+            let entries = crate::sessions::discover_categorized_skills_from_roots(
+                self.builtin_skills_dir_override.as_deref(),
+                third_party_dir.as_deref(),
+                &ws_dirs,
+            );
+            let skills_dir = third_party_dir
+                .unwrap_or_else(|| PathBuf::from("~/.gemini/config/skills"));
+            return Ok((skills_dir, entries));
+        }
+
+        if persist {
             let Some(cfg_dir) = crate::sessions::antigravity_config_dir() else {
-                self.copy_toast = Some((
-                    Instant::now() + Duration::from_millis(2400),
-                    " ⚠ 未能定位 ~/.gemini/config 目录 ".into(),
-                ));
-                return false;
+                return Err("未能定位 ~/.gemini/config 目录".into());
             };
-            let target = match item {
-                TopConfigItem::Rules => crate::sessions::ensure_global_rules_in_dir(&cfg_dir),
-                TopConfigItem::Skills => crate::sessions::ensure_global_skills_dir_in_dir(&cfg_dir),
-                TopConfigItem::AboutMe => crate::sessions::ensure_human_profile_in_dir(&cfg_dir),
-            };
-            match target {
-                Ok(path) => {
-                    if let Some(s) = path.to_str() {
-                        launch_file_manager_detached(s);
+            let skills_dir = crate::sessions::ensure_global_skills_dir_in_dir(&cfg_dir)
+                .map_err(|e| e.to_string())?;
+            let entries = crate::sessions::discover_categorized_skills(&self.workspace_path);
+            return Ok((skills_dir, entries));
+        }
+
+        let skills_dir = PathBuf::from("~/.gemini/config/skills");
+        let entries = if !self.categorized_skills.is_empty() {
+            self.categorized_skills.clone()
+        } else {
+            self.installed_skills
+                .iter()
+                .map(|sk| CategorizedSkillEntry {
+                    name: sk.name.clone(),
+                    description: sk.description.clone(),
+                    category: SkillCategory::ThirdParty,
+                    is_symlink: false,
+                    source_hint: None,
+                    skill_path: skills_dir.join(&sk.name),
+                })
+                .collect()
+        };
+        Ok((skills_dir, entries))
+    }
+
+    pub fn open_top_config_item(&mut self, item: TopConfigItem, persist: bool) -> bool {
+        self.chat_selection = None;
+        self.modal_scrollbar_dragging = false;
+
+        match item {
+            TopConfigItem::Rules | TopConfigItem::AboutMe => {
+                let is_rules = matches!(item, TopConfigItem::Rules);
+                let title = if is_rules {
+                    " 全局规则 · GEMINI.md ".to_string()
+                } else {
+                    " About Me · HUMAN.md ".to_string()
+                };
+                let (file_path, content) = if let Some(cfg_dir) =
+                    self.resolve_global_config_dir(persist)
+                {
+                    let ensured = if is_rules {
+                        crate::sessions::ensure_global_rules_in_dir(&cfg_dir)
+                    } else {
+                        crate::sessions::ensure_human_profile_in_dir(&cfg_dir)
+                    };
+                    match ensured.and_then(|p| std::fs::read_to_string(&p).map(|c| (p, c))) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            self.copy_toast = Some((
+                                Instant::now() + Duration::from_millis(2600),
+                                format!(" ⚠ 读取配置失败：{e} "),
+                            ));
+                            return false;
+                        }
                     }
+                } else if is_rules {
+                    (
+                        PathBuf::from("~/.gemini/config/GEMINI.md"),
+                        GLOBAL_RULES_TEMPLATE.to_string(),
+                    )
+                } else {
+                    (
+                        PathBuf::from("~/.gemini/config/HUMAN.md"),
+                        HUMAN_PROFILE_TEMPLATE.to_string(),
+                    )
+                };
+                self.modal = ModalState::GlobalConfigDoc {
+                    item,
+                    title,
+                    file_path,
+                    content,
+                    scroll: 0,
+                    max_scroll: 0,
+                };
+                true
+            }
+            TopConfigItem::Skills => {
+                let (skills_dir, entries) = match self.load_categorized_skills_for_modal(persist) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        self.copy_toast = Some((
+                            Instant::now() + Duration::from_millis(2600),
+                            format!(" ⚠ 加载技能目录失败：{e} "),
+                        ));
+                        return false;
+                    }
+                };
+                if persist {
+                    self.categorized_skills = entries.clone();
                 }
+                self.modal = ModalState::SkillsCatalog {
+                    skills_dir,
+                    entries,
+                    active_tab: SkillsFilterTab::All,
+                    scroll: 0,
+                    max_scroll: 0,
+                };
+                true
+            }
+        }
+    }
+
+    /// Opens the source `.md` file (`GEMINI.md` / `HUMAN.md`) in the external editor from the preview modal.
+    pub fn open_global_config_doc_in_editor(&mut self, spawn_os: bool) -> bool {
+        let ModalState::GlobalConfigDoc {
+            item, file_path, ..
+        } = &self.modal
+        else {
+            return false;
+        };
+        let item = *item;
+        let path_str = file_path.to_str().map(str::to_string);
+        if spawn_os && let Some(s) = path_str {
+            launch_file_manager_detached(&s);
+        }
+        let toast = match item {
+            TopConfigItem::Rules => " ✓ 已打开源文件编辑：GEMINI.md ",
+            TopConfigItem::AboutMe => " ✓ 已打开源文件编辑：HUMAN.md ",
+            TopConfigItem::Skills => " ✓ 已打开源文件编辑 ",
+        };
+        self.copy_toast = Some((
+            Instant::now() + Duration::from_millis(2400),
+            toast.to_string(),
+        ));
+        true
+    }
+
+    /// Reloads the Markdown content inside an open `GlobalConfigDoc` modal from disk.
+    pub fn reload_global_config_doc(&mut self, persist: bool) -> bool {
+        #[allow(unused_mut)]
+        let mut can_read_disk = persist;
+        #[cfg(test)]
+        if self.config_dir_override.is_some() {
+            can_read_disk = true;
+        }
+        let ModalState::GlobalConfigDoc {
+            file_path, content, ..
+        } = &mut self.modal
+        else {
+            return false;
+        };
+        if can_read_disk {
+            match std::fs::read_to_string(&*file_path) {
+                Ok(fresh) => *content = fresh,
                 Err(e) => {
                     self.copy_toast = Some((
                         Instant::now() + Duration::from_millis(2600),
-                        format!(" ⚠ 打开配置失败：{e} "),
+                        format!(" ⚠ 刷新失败：{e} "),
                     ));
                     return false;
                 }
             }
         }
         self.copy_toast = Some((
-            Instant::now() + Duration::from_millis(2400),
-            toast.to_string(),
+            Instant::now() + Duration::from_millis(2000),
+            " ✓ 已刷新文件内容 ".into(),
         ));
         true
+    }
+
+    /// Opens `~/.gemini/config/skills` in the system file manager from the `技能列表` modal.
+    pub fn open_skills_dir_from_modal(&mut self, spawn_os: bool) -> bool {
+        let ModalState::SkillsCatalog { skills_dir, .. } = &self.modal else {
+            return false;
+        };
+        let dir = skills_dir.clone();
+        if spawn_os {
+            let _ = std::fs::create_dir_all(&dir);
+            if let Some(s) = dir.to_str() {
+                launch_file_manager_detached(s);
+            }
+        }
+        self.copy_toast = Some((
+            Instant::now() + Duration::from_millis(2400),
+            " ✓ 已打开技能目录：skills ".into(),
+        ));
+        true
+    }
+
+    /// Refreshes the categorized skills list inside an open `SkillsCatalog` modal.
+    pub fn reload_skills_catalog_modal(&mut self, persist: bool) -> bool {
+        let (skills_dir, fresh_entries) = match self.load_categorized_skills_for_modal(persist) {
+            Ok(res) => res,
+            Err(e) => {
+                self.copy_toast = Some((
+                    Instant::now() + Duration::from_millis(2600),
+                    format!(" ⚠ 刷新技能列表失败：{e} "),
+                ));
+                return false;
+            }
+        };
+        if persist {
+            self.categorized_skills = fresh_entries.clone();
+            self.installed_skills = crate::sessions::discover_installed_skills(&self.workspace_path);
+        }
+        if let ModalState::SkillsCatalog {
+            skills_dir: cur_dir,
+            entries,
+            scroll,
+            ..
+        } = &mut self.modal
+        {
+            *cur_dir = skills_dir;
+            *entries = fresh_entries;
+            *scroll = 0;
+        } else {
+            return false;
+        }
+        self.copy_toast = Some((
+            Instant::now() + Duration::from_millis(2000),
+            " ✓ 已刷新技能列表 ".into(),
+        ));
+        true
+    }
+
+    pub fn switch_skills_filter_tab(&mut self, tab: SkillsFilterTab) {
+        if let ModalState::SkillsCatalog {
+            active_tab, scroll, ..
+        } = &mut self.modal
+            && *active_tab != tab
+        {
+            *active_tab = tab;
+            *scroll = 0;
+        }
+    }
+
+    pub fn step_skills_filter_tab(&mut self, delta: isize) {
+        if let ModalState::SkillsCatalog {
+            active_tab, scroll, ..
+        } = &mut self.modal
+        {
+            let count = SkillsFilterTab::ALL.len() as isize;
+            let next_idx = (active_tab.index() as isize + delta).rem_euclid(count) as usize;
+            *active_tab = SkillsFilterTab::from_index(next_idx);
+            *scroll = 0;
+        }
+    }
+
+    pub fn scroll_active_modal(&mut self, delta: isize) {
+        let (scroll, max_scroll) = match &mut self.modal {
+            ModalState::GlobalConfigDoc {
+                scroll, max_scroll, ..
+            }
+            | ModalState::SkillsCatalog {
+                scroll, max_scroll, ..
+            } => (scroll, *max_scroll),
+            _ => return,
+        };
+        if delta < 0 {
+            *scroll = scroll.saturating_sub(delta.unsigned_abs() as u16);
+        } else {
+            *scroll = scroll.saturating_add(delta as u16).min(max_scroll);
+        }
+    }
+
+    pub fn jump_active_modal_scroll(&mut self, to_bottom: bool) {
+        if let ModalState::GlobalConfigDoc {
+            scroll, max_scroll, ..
+        }
+        | ModalState::SkillsCatalog {
+            scroll, max_scroll, ..
+        } = &mut self.modal
+        {
+            *scroll = if to_bottom { *max_scroll } else { 0 };
+        }
+    }
+
+    pub fn set_active_modal_scroll_from_scrollbar(&mut self, sb_rect: Rect, mouse_y: u16) {
+        let (scroll, max_scroll) = match &mut self.modal {
+            ModalState::GlobalConfigDoc {
+                scroll, max_scroll, ..
+            }
+            | ModalState::SkillsCatalog {
+                scroll, max_scroll, ..
+            } => (scroll, *max_scroll as usize),
+            _ => return,
+        };
+        if max_scroll == 0 || sb_rect.height <= 1 {
+            *scroll = 0;
+        } else {
+            let rel = mouse_y.saturating_sub(sb_rect.y).min(sb_rect.height - 1) as usize;
+            let denom = (sb_rect.height - 1) as usize;
+            *scroll = ((rel * max_scroll + denom / 2) / denom).min(u16::MAX as usize) as u16;
+        }
     }
 
     pub fn scroll_todo_up(&mut self, lines: usize) {
@@ -5303,6 +5673,7 @@ impl App {
 
     pub fn close_modal(&mut self) {
         self.font_slider_dragging = false;
+        self.modal_scrollbar_dragging = false;
         self.modal = ModalState::None;
     }
 

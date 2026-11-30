@@ -388,18 +388,23 @@ pub fn antigravity_config_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".gemini").join("config"))
 }
 
-/// Ensures `HUMAN.md` exists inside `config_dir` with a starter template if absent.
-pub fn ensure_human_profile_in_dir(config_dir: &Path) -> io::Result<PathBuf> {
-    fs::create_dir_all(config_dir)?;
-    let path = config_dir.join("HUMAN.md");
-    if !path.exists() {
-        const TEMPLATE: &str = "# About Me (个人档案 / HUMAN.md)\n\n\
+/// Default starter template written when `~/.gemini/config/HUMAN.md` is created.
+pub const HUMAN_PROFILE_TEMPLATE: &str = "# About Me (个人档案 / HUMAN.md)\n\n\
 > 用于记录关于你的个人背景、常用习惯与偏好。在任意会话中可通过 `@~/.gemini/config/HUMAN.md` 引用；\
 若希望所有新会话自动加载，可在 `~/.gemini/config/GEMINI.md` 中添加 `@[About Me](~/.gemini/config/HUMAN.md)`。\n\n\
 ## 基本信息\n- 称呼：\n- 职业 / 主要领域：\n\n\
 ## 沟通与输出偏好\n- 语言：简体中文\n\n\
 ## 当前关注的项目与目标\n- \n";
-        fs::write(&path, TEMPLATE)?;
+
+/// Default starter template written when `~/.gemini/config/GEMINI.md` is created.
+pub const GLOBAL_RULES_TEMPLATE: &str = "# Global Agent Rules\n\n";
+
+/// Ensures `HUMAN.md` exists inside `config_dir` with a starter template if absent.
+pub fn ensure_human_profile_in_dir(config_dir: &Path) -> io::Result<PathBuf> {
+    fs::create_dir_all(config_dir)?;
+    let path = config_dir.join("HUMAN.md");
+    if !path.exists() {
+        fs::write(&path, HUMAN_PROFILE_TEMPLATE)?;
     }
     Ok(path)
 }
@@ -409,7 +414,7 @@ pub fn ensure_global_rules_in_dir(config_dir: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(config_dir)?;
     let path = config_dir.join("GEMINI.md");
     if !path.exists() {
-        fs::write(&path, "# Global Agent Rules\n\n")?;
+        fs::write(&path, GLOBAL_RULES_TEMPLATE)?;
     }
     Ok(path)
 }
@@ -8183,8 +8188,8 @@ fn strip_yaml_quotes(s: &str) -> &str {
     }
 }
 
-/// Parses optional `--- ... ---` YAML frontmatter at the top of a `SKILL.md` file.
-pub fn parse_skill_frontmatter(dir_name: &str, raw: &str) -> InstalledSkillInfo {
+/// Parses optional `--- ... ---` YAML frontmatter at the top of a `SKILL.md` file without truncating description.
+fn parse_skill_frontmatter_raw(dir_name: &str, raw: &str) -> (String, String) {
     let clean_raw = raw.trim_start_matches('\u{feff}');
     let mut lines = clean_raw.lines();
     let mut name = String::new();
@@ -8246,10 +8251,15 @@ pub fn parse_skill_frontmatter(dir_name: &str, raw: &str) -> InstalledSkillInfo 
     }
     if description.is_empty() {
         description = format!("调用技能 `{name}`");
-    } else {
-        description = crate::markdown::truncate_display_width(&description, 78);
     }
 
+    (name, description)
+}
+
+/// Parses optional `--- ... ---` YAML frontmatter at the top of a `SKILL.md` file.
+pub fn parse_skill_frontmatter(dir_name: &str, raw: &str) -> InstalledSkillInfo {
+    let (name, mut description) = parse_skill_frontmatter_raw(dir_name, raw);
+    description = crate::markdown::truncate_display_width(&description, 78);
     InstalledSkillInfo { name, description }
 }
 
@@ -8319,6 +8329,196 @@ pub fn discover_installed_skills(workspace_dir: &str) -> Vec<InstalledSkillInfo>
         roots.push(PathBuf::from(home).join(".gemini/config/skills"));
     }
     discover_installed_skills_from_dirs(&roots)
+}
+
+/// Source category for skills displayed inside the Global Config `技能` catalog modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillCategory {
+    Builtin,
+    ThirdParty,
+    Workspace,
+}
+
+impl SkillCategory {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Builtin => "官方自带",
+            Self::ThirdParty => "第三方 / 已安装",
+            Self::Workspace => "当前工作区",
+        }
+    }
+}
+
+/// Skill catalog item grouped by installation source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CategorizedSkillEntry {
+    pub name: String,
+    pub description: String,
+    pub category: SkillCategory,
+    pub is_symlink: bool,
+    pub source_hint: Option<String>,
+    pub skill_path: PathBuf,
+}
+
+/// Derives a concise external repository/package name from a symlinked skill path.
+fn extract_symlink_source_hint(link_path: &Path) -> Option<String> {
+    let target = fs::read_link(link_path).ok()?;
+    let comps: Vec<String> = target
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().to_string()),
+            _ => None,
+        })
+        .collect();
+    if comps.is_empty() {
+        return None;
+    }
+
+    let mut raw_hint: Option<String> = None;
+    if let Some(nm_idx) = comps.iter().rposition(|c| c == "node_modules") {
+        if let Some(pkg) = comps.get(nm_idx + 1) {
+            if pkg.starts_with('@')
+                && let Some(sub) = comps.get(nm_idx + 2)
+            {
+                raw_hint = Some(format!("{pkg}/{sub}"));
+            } else {
+                raw_hint = Some(pkg.clone());
+            }
+        }
+    } else if let Some(skills_idx) = comps.iter().rposition(|c| c == "skills")
+        && skills_idx > 0
+        && let Some(parent) = comps.get(skills_idx - 1)
+        && !matches!(parent.as_str(), "config" | "builtin" | ".gemini")
+    {
+        raw_hint = Some(parent.clone());
+    }
+
+    raw_hint.map(|h| crate::markdown::truncate_display_width(&h, 24))
+}
+
+/// Builds candidate skill directories inside a workspace (`<ws>/.agents/skills`, `<ws>/.agent/skills`, `<ws>/.gemini/skills`).
+pub fn workspace_skill_dirs(workspace_dir: &str) -> Vec<PathBuf> {
+    let ws = workspace_dir.trim();
+    if ws.is_empty() || ws == "-" {
+        return Vec::new();
+    }
+    let ws_path = Path::new(ws);
+    vec![
+        ws_path.join(".agents").join("skills"),
+        ws_path.join(".agent").join("skills"),
+        ws_path.join(".gemini").join("skills"),
+    ]
+}
+
+fn scan_skills_root_into(
+    root: &Path,
+    category: SkillCategory,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<CategorizedSkillEntry>,
+) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut subdirs: Vec<(String, PathBuf, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_dir() {
+                return None;
+            }
+            let dir_name = entry.file_name().to_string_lossy().to_string();
+            if dir_name.starts_with('.') {
+                return None;
+            }
+            let skill_md = path.join("SKILL.md");
+            skill_md.is_file().then_some((dir_name, path, skill_md))
+        })
+        .collect();
+    subdirs.sort_by_key(|a| a.0.to_ascii_lowercase());
+
+    for (dir_name, skill_dir, skill_md) in subdirs {
+        let Ok(file) = File::open(&skill_md) else {
+            continue;
+        };
+        let mut buf = [0u8; 4096];
+        let Ok(n) = file.take(4096).read(&mut buf) else {
+            continue;
+        };
+        let raw = String::from_utf8_lossy(&buf[..n]);
+        let (name, full_desc) = parse_skill_frontmatter_raw(&dir_name, &raw);
+        let key = name.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let is_symlink = fs::symlink_metadata(&skill_dir)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        let source_hint = if is_symlink {
+            extract_symlink_source_hint(&skill_dir)
+        } else {
+            None
+        };
+        out.push(CategorizedSkillEntry {
+            name,
+            description: crate::markdown::truncate_display_width(&full_desc, 180),
+            category,
+            is_symlink,
+            source_hint,
+            skill_path: skill_dir,
+        });
+    }
+}
+
+/// Discovers categorized skills from built-in, third-party/user, and workspace roots.
+pub fn discover_categorized_skills_from_roots(
+    builtin_dir: Option<&Path>,
+    third_party_dir: Option<&Path>,
+    workspace_dirs: &[PathBuf],
+) -> Vec<CategorizedSkillEntry> {
+    let mut all = Vec::new();
+    let specs: [(SkillCategory, Vec<&Path>); 3] = [
+        (
+            SkillCategory::Builtin,
+            builtin_dir.into_iter().collect(),
+        ),
+        (
+            SkillCategory::ThirdParty,
+            third_party_dir.into_iter().collect(),
+        ),
+        (
+            SkillCategory::Workspace,
+            workspace_dirs.iter().map(|p| p.as_path()).collect(),
+        ),
+    ];
+
+    for (cat, roots) in specs {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut group: Vec<CategorizedSkillEntry> = Vec::new();
+        for root in roots {
+            scan_skills_root_into(root, cat, &mut seen, &mut group);
+        }
+        group.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        all.extend(group);
+    }
+    all
+}
+
+/// Discovers categorized skills for the active user/workspace environment.
+#[cfg_attr(test, allow(dead_code))]
+pub fn discover_categorized_skills(workspace_dir: &str) -> Vec<CategorizedSkillEntry> {
+    let builtin_dir = antigravity_cli_dir().map(|d| d.join("builtin").join("skills"));
+    let third_party_dir = antigravity_config_dir().map(|d| d.join("skills"));
+    let workspace_dirs = workspace_skill_dirs(workspace_dir);
+    discover_categorized_skills_from_roots(
+        builtin_dir.as_deref(),
+        third_party_dir.as_deref(),
+        &workspace_dirs,
+    )
 }
 
 /// Formats today's local Gregorian date, Chinese weekday, and Chinese Lunar date.
@@ -10429,6 +10629,85 @@ print(json.dumps({
             }
             _ => panic!("expected Result event"),
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discover_categorized_skills_from_roots_groups_builtin_third_party_and_workspace() {
+        let base = std::env::temp_dir().join(format!(
+            "ratatui-anticli-categorized-skills-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let builtin_dir = base.join("builtin/skills");
+        let third_party_dir = base.join("config/skills");
+        let external_pkg = base.join("external/blender-skills/skills/blender-core");
+        let ws_dir = base.join("workspace/.agents/skills");
+        fs::create_dir_all(builtin_dir.join("run-workflow")).unwrap();
+        fs::create_dir_all(third_party_dir.join("story-studio")).unwrap();
+        fs::create_dir_all(&external_pkg).unwrap();
+        fs::create_dir_all(ws_dir.join("repo-helper")).unwrap();
+
+        fs::write(
+            builtin_dir.join("run-workflow/SKILL.md"),
+            "---\nname: run-workflow\ndescription: Built-in multi-agent workflow orchestrator.\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            third_party_dir.join("story-studio/SKILL.md"),
+            "---\nname: story-studio\ndescription: 历史与真实人物故事的中文内容制作。\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            external_pkg.join("SKILL.md"),
+            "---\nname: blender-core\ndescription: Foundation for Blender 5.x bpy workflows.\n---\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&external_pkg, third_party_dir.join("blender-core")).unwrap();
+        fs::write(
+            ws_dir.join("repo-helper/SKILL.md"),
+            "---\nname: repo-helper\ndescription: Project-specific test skill.\n---\n",
+        )
+        .unwrap();
+
+        let entries = discover_categorized_skills_from_roots(
+            Some(&builtin_dir),
+            Some(&third_party_dir),
+            &[ws_dir],
+        );
+        let names: Vec<(&str, SkillCategory)> = entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.category))
+            .collect();
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                names,
+                vec![
+                    ("run-workflow", SkillCategory::Builtin),
+                    ("blender-core", SkillCategory::ThirdParty),
+                    ("story-studio", SkillCategory::ThirdParty),
+                    ("repo-helper", SkillCategory::Workspace),
+                ]
+            );
+            let linked = entries
+                .iter()
+                .find(|e| e.name == "blender-core")
+                .expect("symlinked third-party skill");
+            assert!(linked.is_symlink);
+            assert_eq!(linked.source_hint.as_deref(), Some("blender-skills"));
+        }
+        #[cfg(not(unix))]
+        assert_eq!(
+            names,
+            vec![
+                ("run-workflow", SkillCategory::Builtin),
+                ("story-studio", SkillCategory::ThirdParty),
+                ("repo-helper", SkillCategory::Workspace),
+            ]
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

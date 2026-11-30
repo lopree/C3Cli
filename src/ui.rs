@@ -3,13 +3,14 @@ pub mod aged_paper;
 use crate::app::{
     App, ChatSelection, CopyTarget, InputBuffer, LeftBottomTab, MessageRole, ModalState,
     OutlineEntry, RightSidebarTab, SessionMenuAction, SettingsTab, SidebarTreeRow,
-    SlashCommandSource, SlashPopupState, TodoMenuAction, TodoVisualRowHit, TokenStatsTab,
+    SkillsFilterTab, SlashCommandSource, SlashPopupState, TodoMenuAction, TodoVisualRowHit,
+    TokenStatsTab, TopConfigItem,
 };
 use crate::sessions::{
-    LiveStepState, ModelTokenSummary, RightFileKind, SessionTokenSummary, TokenBucketTotals,
-    format_api_cost_cny, format_api_cost_usd, format_cny_100_amount, format_foreign_100_to_cny,
-    format_token_cn, format_token_speed, month_calendar_grid, now_local_gregorian_and_lunar,
-    today_local_ymd_str,
+    CategorizedSkillEntry, LiveStepState, ModelTokenSummary, RightFileKind, SessionTokenSummary,
+    SkillCategory, TokenBucketTotals, format_api_cost_cny, format_api_cost_usd,
+    format_cny_100_amount, format_foreign_100_to_cny, format_token_cn, format_token_speed,
+    month_calendar_grid, now_local_gregorian_and_lunar, today_local_ymd_str,
 };
 use crate::theme::{FONT_OPTIONS, FONT_SIZE_OPTIONS, Theme, ThemePreset};
 use ratatui::Frame;
@@ -640,7 +641,12 @@ fn render_top_config_panel(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 
     let w = inner.width as usize;
-    let skills_hint = format!("{} 项", app.installed_skills.len());
+    let skills_count = if !app.categorized_skills.is_empty() {
+        app.categorized_skills.len()
+    } else {
+        app.installed_skills.len()
+    };
+    let skills_hint = format!("{skills_count} 项");
     let rows: [(&str, &str, Color); 3] = [
         ("规则", "GEMINI.md", app.theme.accent_amber),
         ("技能", skills_hint.as_str(), app.theme.accent_green),
@@ -4775,6 +4781,12 @@ fn render_modal(frame: &mut Frame, app: &mut App, full_area: Rect) {
                 });
             }
         }
+        ModalState::GlobalConfigDoc { .. } => {
+            render_global_config_doc_modal(frame, app, full_area);
+        }
+        ModalState::SkillsCatalog { .. } => {
+            render_skills_catalog_modal(frame, app, full_area);
+        }
         ModalState::ConfirmQuit => {
             let area = centered_rect(52, 7, full_area);
             begin_frosted_modal_box(frame.buffer_mut(), &mut app.hits, full_area, area, app.theme);
@@ -4937,6 +4949,646 @@ fn render_centered_dialog_footer(
             height: 1,
         });
     }
+}
+
+fn shorten_home_display_path(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(home) = std::env::var_os("HOME") {
+        let h = home.to_string_lossy();
+        if !h.is_empty() && raw.starts_with(h.as_ref()) {
+            return format!("~{}", &raw[h.len()..]);
+        }
+    }
+    raw.to_string()
+}
+
+fn render_action_dialog_footer(
+    frame: &mut Frame,
+    app: &mut App,
+    sep_rect: Rect,
+    foot_rect: Rect,
+    left_hint: &str,
+    primary_label: &str,
+    secondary_label: &str,
+) {
+    let row_bg = Style::default().bg(app.theme.bg_panel);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            "─".repeat(sep_rect.width as usize),
+            Style::default()
+                .fg(app.theme.border_dim)
+                .bg(app.theme.bg_panel),
+        )),
+        sep_rect,
+    );
+
+    let close_lbl = "[ 关闭 ]";
+    let prim_w = primary_label.width() as u16;
+    let sec_w = secondary_label.width() as u16;
+    let close_w = close_lbl.width() as u16;
+    let btns_w = prim_w + 1 + sec_w + 1 + close_w;
+
+    let max_left_w = foot_rect.width.saturating_sub(btns_w + 2) as usize;
+    let left_shown = truncate_str(left_hint, max_left_w);
+    let gap = (foot_rect.width as usize)
+        .saturating_sub(left_shown.width() + btns_w as usize)
+        .max(1);
+
+    let foot_line = Line::from(vec![
+        Span::styled(
+            left_shown,
+            Style::default().fg(app.theme.fg_muted).bg(app.theme.bg_panel),
+        ),
+        Span::styled(" ".repeat(gap), row_bg),
+        Span::styled(
+            primary_label.to_string(),
+            Style::default()
+                .fg(app.theme.accent_green)
+                .bg(app.theme.bg_panel)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" ", row_bg),
+        Span::styled(
+            secondary_label.to_string(),
+            Style::default()
+                .fg(app.theme.accent_soft)
+                .bg(app.theme.bg_panel),
+        ),
+        Span::styled(" ", row_bg),
+        Span::styled(
+            close_lbl,
+            Style::default()
+                .fg(app.theme.fg_secondary)
+                .bg(app.theme.bg_panel),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(foot_line), foot_rect);
+
+    if foot_rect.width >= btns_w {
+        let close_x = foot_rect.right().saturating_sub(close_w);
+        let sec_x = close_x.saturating_sub(1 + sec_w);
+        let prim_x = sec_x.saturating_sub(1 + prim_w);
+        app.hits.modal_cancel_btn = Some(Rect {
+            x: close_x,
+            y: foot_rect.y,
+            width: close_w,
+            height: 1,
+        });
+        app.hits.modal_secondary_btn = Some(Rect {
+            x: sec_x,
+            y: foot_rect.y,
+            width: sec_w,
+            height: 1,
+        });
+        app.hits.modal_primary_btn = Some(Rect {
+            x: prim_x,
+            y: foot_rect.y,
+            width: prim_w,
+            height: 1,
+        });
+    }
+}
+
+fn render_global_config_doc_modal(frame: &mut Frame, app: &mut App, full_area: Rect) {
+    let ModalState::GlobalConfigDoc {
+        item,
+        title,
+        file_path,
+        content,
+        scroll,
+        ..
+    } = app.modal.clone()
+    else {
+        return;
+    };
+
+    let w = 96u16.min(full_area.width.saturating_sub(4)).max(44);
+    let h = 30u16.min(full_area.height.saturating_sub(4)).max(14);
+    let (area, inner) = render_centered_dialog_box(frame, app, full_area, w, h, &title);
+    app.hits.center_modal_area = Some(area);
+
+    if inner.width < 12 || inner.height < 6 {
+        return;
+    }
+
+    let header_rect = Rect {
+        x: inner.x,
+        y: inner.y,
+        width: inner.width,
+        height: 1,
+    };
+    let top_sep_rect = Rect {
+        x: inner.x,
+        y: inner.y + 1,
+        width: inner.width,
+        height: 1,
+    };
+    let body_h = inner.height.saturating_sub(4);
+    let body_rect = Rect {
+        x: inner.x,
+        y: inner.y + 2,
+        width: inner.width,
+        height: body_h,
+    };
+    let bot_sep_rect = Rect {
+        x: inner.x,
+        y: inner.y + 2 + body_h,
+        width: inner.width,
+        height: 1,
+    };
+    let foot_rect = Rect {
+        x: inner.x,
+        y: inner.y + 3 + body_h,
+        width: inner.width,
+        height: 1,
+    };
+
+    let raw_line_cnt = content.lines().count();
+    let count_badge = if raw_line_cnt == 0 {
+        "空文件".to_string()
+    } else {
+        format!("共 {raw_line_cnt} 行")
+    };
+    let path_disp = shorten_home_display_path(&file_path);
+    let prefix_lbl = match item {
+        TopConfigItem::Rules => "规则文件: ",
+        TopConfigItem::AboutMe => "个人档案: ",
+        TopConfigItem::Skills => "路径: ",
+    };
+    let max_path_w = (inner.width as usize)
+        .saturating_sub(prefix_lbl.width() + count_badge.width() + 2)
+        .max(6);
+    let shown_path = truncate_str(&path_disp, max_path_w);
+    let header_gap = (inner.width as usize)
+        .saturating_sub(prefix_lbl.width() + shown_path.width() + count_badge.width())
+        .max(1);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                prefix_lbl,
+                Style::default()
+                    .fg(app.theme.accent_soft)
+                    .bg(app.theme.bg_panel)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                shown_path,
+                Style::default().fg(app.theme.fg_secondary).bg(app.theme.bg_panel),
+            ),
+            Span::styled(" ".repeat(header_gap), Style::default().bg(app.theme.bg_panel)),
+            Span::styled(
+                count_badge,
+                Style::default().fg(app.theme.fg_muted).bg(app.theme.bg_panel),
+            ),
+        ])),
+        header_rect,
+    );
+
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            "─".repeat(top_sep_rect.width as usize),
+            Style::default()
+                .fg(app.theme.border_dim)
+                .bg(app.theme.bg_panel),
+        )),
+        top_sep_rect,
+    );
+
+    let (max_s_out, clamped_scroll_out) = if content.trim().is_empty() {
+        frame.render_widget(
+            Paragraph::new(vec![Line::from(Span::styled(
+                "（文件内容为空，点击右下角「编辑」按钮开始编写）",
+                Style::default().fg(app.theme.fg_muted).bg(app.theme.bg_panel),
+            ))])
+            .style(Style::default().bg(app.theme.bg_panel)),
+            body_rect,
+        );
+        (0usize, 0usize)
+    } else {
+        let mut md_lines =
+            crate::markdown::render_markdown_with_meta(&content, inner.width.max(12), app.theme).0;
+        let has_sb = md_lines.len() > body_h as usize && body_h > 0 && inner.width > 16;
+        let content_w = if has_sb {
+            inner.width.saturating_sub(1).max(12)
+        } else {
+            inner.width
+        };
+        if has_sb {
+            md_lines =
+                crate::markdown::render_markdown_with_meta(&content, content_w, app.theme).0;
+        }
+        let max_s = md_lines.len().saturating_sub(body_h as usize);
+        let clamped = (scroll as usize).min(max_s);
+        let end = (clamped + body_h as usize).min(md_lines.len());
+        let slice_rect = Rect {
+            x: body_rect.x,
+            y: body_rect.y,
+            width: content_w,
+            height: body_rect.height,
+        };
+        frame.render_widget(
+            Paragraph::new(md_lines[clamped..end].to_vec())
+                .style(Style::default().bg(app.theme.bg_panel)),
+            slice_rect,
+        );
+        if has_sb {
+            let sb_rect = render_panel_scrollbar(frame, app, area, body_rect, max_s, clamped);
+            app.hits.modal_body_scrollbar = Some(sb_rect);
+        }
+        (max_s, clamped)
+    };
+
+    if let ModalState::GlobalConfigDoc {
+        scroll: s_mut,
+        max_scroll: ms_mut,
+        ..
+    } = &mut app.modal
+    {
+        *s_mut = clamped_scroll_out.min(u16::MAX as usize) as u16;
+        *ms_mut = max_s_out.min(u16::MAX as usize) as u16;
+    }
+
+    render_action_dialog_footer(
+        frame,
+        app,
+        bot_sep_rect,
+        foot_rect,
+        "↑/↓/滚轮 滚动 · E 编辑 · R 刷新",
+        "[ 编辑 ]",
+        "[ 刷新 ]",
+    );
+}
+
+fn skill_category_accent(cat: SkillCategory, theme: Theme) -> Color {
+    match cat {
+        SkillCategory::Builtin => theme.accent_brand,
+        SkillCategory::ThirdParty => theme.accent_green,
+        SkillCategory::Workspace => theme.accent_amber,
+    }
+}
+
+fn skill_category_location_hint(cat: SkillCategory, skills_dir: &std::path::Path) -> String {
+    match cat {
+        SkillCategory::Builtin => "~/.gemini/antigravity-cli/builtin/skills".to_string(),
+        SkillCategory::ThirdParty => shorten_home_display_path(skills_dir),
+        SkillCategory::Workspace => "当前工作区 .agents/skills".to_string(),
+    }
+}
+
+fn build_skills_catalog_lines(
+    entries: &[CategorizedSkillEntry],
+    active_tab: SkillsFilterTab,
+    skills_dir: &std::path::Path,
+    content_w: usize,
+    theme: Theme,
+) -> Vec<Line<'static>> {
+    let bg = Style::default().bg(theme.bg_panel);
+    let categories: Vec<SkillCategory> = match active_tab {
+        SkillsFilterTab::All => {
+            let has_ws = entries
+                .iter()
+                .any(|e| e.category == SkillCategory::Workspace);
+            if has_ws {
+                vec![
+                    SkillCategory::Builtin,
+                    SkillCategory::ThirdParty,
+                    SkillCategory::Workspace,
+                ]
+            } else {
+                vec![SkillCategory::Builtin, SkillCategory::ThirdParty]
+            }
+        }
+        SkillsFilterTab::Builtin => vec![SkillCategory::Builtin],
+        SkillsFilterTab::ThirdParty => vec![SkillCategory::ThirdParty],
+        SkillsFilterTab::Workspace => vec![SkillCategory::Workspace],
+    };
+
+    if active_tab == SkillsFilterTab::All && entries.is_empty() {
+        return vec![
+            Line::default(),
+            Line::from(Span::styled(
+                "  暂未发现已安装技能",
+                Style::default()
+                    .fg(theme.fg_primary)
+                    .bg(theme.bg_panel)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                format!(
+                    "  可将技能目录放入 {}，点击右下角「打开文件夹」即可直达。",
+                    shorten_home_display_path(skills_dir)
+                ),
+                Style::default().fg(theme.fg_muted).bg(theme.bg_panel),
+            )),
+        ];
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let desc_w = content_w.saturating_sub(4).max(12);
+
+    for (sec_idx, cat) in categories.iter().copied().enumerate() {
+        let group: Vec<&CategorizedSkillEntry> =
+            entries.iter().filter(|e| e.category == cat).collect();
+        if active_tab == SkillsFilterTab::All && group.is_empty() {
+            continue;
+        }
+        if sec_idx > 0 && !lines.is_empty() {
+            lines.push(Line::from(Span::styled("", bg)));
+        }
+
+        let cat_color = skill_category_accent(cat, theme);
+        let head_title = format!("── {} ({} 项) ", cat.title(), group.len());
+        let loc_hint = skill_category_location_hint(cat, skills_dir);
+        let remain_w = content_w.saturating_sub(head_title.width() + 1);
+        let shown_loc = truncate_str(&loc_hint, remain_w);
+        lines.push(Line::from(vec![
+            Span::styled(
+                head_title,
+                Style::default()
+                    .fg(cat_color)
+                    .bg(theme.bg_panel)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                shown_loc,
+                Style::default().fg(theme.fg_muted).bg(theme.bg_panel),
+            ),
+        ]));
+
+        if group.is_empty() {
+            lines.push(Line::from(Span::styled(
+                truncate_str(
+                    &format!("  当前分类暂无技能（目录：{}）", loc_hint),
+                    content_w,
+                ),
+                Style::default().fg(theme.fg_muted).bg(theme.bg_panel),
+            )));
+            continue;
+        }
+
+        for sk in group {
+            let mut badge = String::new();
+            if sk.is_symlink {
+                if let Some(hint) = &sk.source_hint {
+                    badge = format!("  [链接: {hint}]");
+                } else {
+                    badge = "  [软链]".to_string();
+                }
+            }
+            let max_name_w = content_w
+                .saturating_sub(4 + badge.width())
+                .max(8);
+            let name_disp = truncate_str(&sk.name, max_name_w);
+            let mut title_spans = vec![
+                Span::styled(
+                    "  · ",
+                    Style::default()
+                        .fg(cat_color)
+                        .bg(theme.bg_panel)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    name_disp,
+                    Style::default()
+                        .fg(theme.fg_primary)
+                        .bg(theme.bg_panel)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ];
+            if !badge.is_empty() {
+                title_spans.push(Span::styled(
+                    badge,
+                    Style::default().fg(theme.fg_muted).bg(theme.bg_panel),
+                ));
+            }
+            lines.push(Line::from(title_spans));
+
+            for dline in wrap_plain_width(&sk.description, desc_w).into_iter().take(2) {
+                lines.push(Line::from(vec![
+                    Span::styled("    ", bg),
+                    Span::styled(
+                        dline,
+                        Style::default().fg(theme.fg_secondary).bg(theme.bg_panel),
+                    ),
+                ]));
+            }
+        }
+    }
+
+    lines
+}
+
+fn render_skills_filter_tab_bar(
+    frame: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    active_tab: SkillsFilterTab,
+    counts: [usize; 4],
+) {
+    let row_bg = Style::default().bg(app.theme.bg_panel);
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut cur_x = area.x;
+    for (idx, tab) in SkillsFilterTab::ALL.iter().copied().enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled(" ", row_bg));
+            cur_x = cur_x.saturating_add(1);
+        }
+        let is_active = tab == active_tab;
+        let label = format!("{} {}({})", idx + 1, tab.title(), counts[idx]);
+        let lw = (label.width() + 2) as u16;
+        if cur_x + lw <= area.right() {
+            app.hits.skills_tab_btns.push((
+                Rect {
+                    x: cur_x,
+                    y: area.y,
+                    width: lw,
+                    height: 1,
+                },
+                tab,
+            ));
+        }
+        cur_x = cur_x.saturating_add(lw);
+        if is_active {
+            spans.push(Span::styled(
+                format!("[{label}]"),
+                Style::default()
+                    .fg(app.theme.bg_base)
+                    .bg(app.theme.accent_brand)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            spans.push(Span::styled(
+                "[",
+                Style::default()
+                    .fg(app.theme.border_dim)
+                    .bg(app.theme.bg_panel),
+            ));
+            spans.push(Span::styled(
+                label,
+                Style::default()
+                    .fg(app.theme.fg_secondary)
+                    .bg(app.theme.bg_panel),
+            ));
+            spans.push(Span::styled(
+                "]",
+                Style::default()
+                    .fg(app.theme.border_dim)
+                    .bg(app.theme.bg_panel),
+            ));
+        }
+    }
+    let used_w: usize = spans.iter().map(|s| s.content.width()).sum();
+    let pad = (area.width as usize).saturating_sub(used_w);
+    if pad > 0 {
+        spans.push(Span::styled(" ".repeat(pad), row_bg));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn render_skills_catalog_modal(frame: &mut Frame, app: &mut App, full_area: Rect) {
+    let ModalState::SkillsCatalog {
+        skills_dir,
+        entries,
+        active_tab,
+        scroll,
+        ..
+    } = app.modal.clone()
+    else {
+        return;
+    };
+
+    let w = 96u16.min(full_area.width.saturating_sub(4)).max(48);
+    let h = 30u16.min(full_area.height.saturating_sub(4)).max(14);
+    let (area, inner) = render_centered_dialog_box(frame, app, full_area, w, h, " 技能列表 ");
+    app.hits.center_modal_area = Some(area);
+
+    if inner.width < 12 || inner.height < 6 {
+        return;
+    }
+
+    let tab_rect = Rect {
+        x: inner.x,
+        y: inner.y,
+        width: inner.width,
+        height: 1,
+    };
+    let top_sep_rect = Rect {
+        x: inner.x,
+        y: inner.y + 1,
+        width: inner.width,
+        height: 1,
+    };
+    let body_h = inner.height.saturating_sub(4);
+    let body_rect = Rect {
+        x: inner.x,
+        y: inner.y + 2,
+        width: inner.width,
+        height: body_h,
+    };
+    let bot_sep_rect = Rect {
+        x: inner.x,
+        y: inner.y + 2 + body_h,
+        width: inner.width,
+        height: 1,
+    };
+    let foot_rect = Rect {
+        x: inner.x,
+        y: inner.y + 3 + body_h,
+        width: inner.width,
+        height: 1,
+    };
+
+    let builtin_n = entries
+        .iter()
+        .filter(|e| e.category == SkillCategory::Builtin)
+        .count();
+    let third_n = entries
+        .iter()
+        .filter(|e| e.category == SkillCategory::ThirdParty)
+        .count();
+    let ws_n = entries
+        .iter()
+        .filter(|e| e.category == SkillCategory::Workspace)
+        .count();
+    render_skills_filter_tab_bar(
+        frame,
+        app,
+        tab_rect,
+        active_tab,
+        [entries.len(), builtin_n, third_n, ws_n],
+    );
+
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            "─".repeat(top_sep_rect.width as usize),
+            Style::default()
+                .fg(app.theme.border_dim)
+                .bg(app.theme.bg_panel),
+        )),
+        top_sep_rect,
+    );
+
+    let mut lines = build_skills_catalog_lines(
+        &entries,
+        active_tab,
+        &skills_dir,
+        inner.width.max(16) as usize,
+        app.theme,
+    );
+    let has_sb = lines.len() > body_h as usize && body_h > 0 && inner.width > 16;
+    let content_w = if has_sb {
+        inner.width.saturating_sub(1).max(16)
+    } else {
+        inner.width
+    };
+    if has_sb {
+        lines = build_skills_catalog_lines(
+            &entries,
+            active_tab,
+            &skills_dir,
+            content_w as usize,
+            app.theme,
+        );
+    }
+
+    let max_s = lines.len().saturating_sub(body_h as usize);
+    let clamped = (scroll as usize).min(max_s);
+    let end = (clamped + body_h as usize).min(lines.len());
+    let slice_rect = Rect {
+        x: body_rect.x,
+        y: body_rect.y,
+        width: content_w,
+        height: body_rect.height,
+    };
+    frame.render_widget(
+        Paragraph::new(lines[clamped..end].to_vec())
+            .style(Style::default().bg(app.theme.bg_panel)),
+        slice_rect,
+    );
+    if has_sb {
+        let sb_rect = render_panel_scrollbar(frame, app, area, body_rect, max_s, clamped);
+        app.hits.modal_body_scrollbar = Some(sb_rect);
+    }
+
+    if let ModalState::SkillsCatalog {
+        scroll: s_mut,
+        max_scroll: ms_mut,
+        ..
+    } = &mut app.modal
+    {
+        *s_mut = clamped.min(u16::MAX as usize) as u16;
+        *ms_mut = max_s.min(u16::MAX as usize) as u16;
+    }
+
+    render_action_dialog_footer(
+        frame,
+        app,
+        bot_sep_rect,
+        foot_rect,
+        "↑/↓/滚轮 浏览 · 1-4 切分类 · O 打开目录",
+        "[ 打开文件夹 ]",
+        "[ 刷新 ]",
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
