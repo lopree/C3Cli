@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=AntiGravity
+Comment=AntiGravity Ratatui TUI Client
+Exec=sh -c 'exec "$HOME/.local/bin/ratatui-anticli"'
+Icon=antigravity
+Terminal=false
+StartupWMClass=RatatuiAntiCli
+Categories=Development;Utility;
