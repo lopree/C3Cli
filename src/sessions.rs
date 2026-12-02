@@ -2925,9 +2925,11 @@ fn spawn_with_etxtbsy_retry(cmd: &mut Command) -> io::Result<Child> {
 }
 
 impl PersistentAgyWorker {
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         agy_bin: &Path,
         conversation_id: Option<&str>,
+        ui_session_id: Option<&str>,
         workspace_dir: &str,
         extra_dirs: &[PathBuf],
         model_slug: Option<&str>,
@@ -2937,6 +2939,7 @@ impl PersistentAgyWorker {
         Self::spawn_with_options(
             agy_bin,
             conversation_id,
+            ui_session_id,
             workspace_dir,
             extra_dirs,
             model_slug,
@@ -2952,6 +2955,7 @@ impl PersistentAgyWorker {
     fn spawn_with_options(
         agy_bin: &Path,
         conversation_id: Option<&str>,
+        ui_session_id: Option<&str>,
         workspace_dir: &str,
         extra_dirs: &[PathBuf],
         model_slug: Option<&str>,
@@ -2989,6 +2993,12 @@ impl PersistentAgyWorker {
         }
         if disable_slash_commands {
             cmd.arg("--disable-slash-commands");
+        }
+        if let Some(ask_sock) = active_ask_sock() {
+            cmd.env("RATATUI_ANTICLI_ASK_SOCK", ask_sock);
+            if let Some(sid) = ui_session_id.filter(|s| !s.trim().is_empty()) {
+                cmd.env("RATATUI_ANTICLI_SESSION_ID", sid);
+            }
         }
         // Always pass --dangerously-skip-permissions (preventing headless `soft-denying tool confirmation`
         // aborts on attempt-1 EOF in Plan mode, while `--mode plan` preserves read-only behavior).
@@ -3508,6 +3518,7 @@ fn run_agy_turn_once(
     let mut fresh_worker = match PersistentAgyWorker::spawn(
         agy_bin,
         conv_arg,
+        Some(session_id),
         workspace_dir,
         extra_dirs,
         model_slug,
@@ -5027,6 +5038,374 @@ pub(crate) fn run_btw_side_question_with_options(
     }
 
     unreachable!("btw retry loop always returns")
+}
+
+pub const RATATUI_ASK_ANSWER_PREFIX: &str = "Answered via RatatuiAntiCli interactive popup";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentQuestionItem {
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub is_multi_select: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentQuestionAnswer {
+    pub question: String,
+    pub selected: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskBridgeRequest {
+    pub request_id: String,
+    pub session_id: String,
+    pub conversation_id: String,
+    pub questions: Vec<AgentQuestionItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskBridgeResponse {
+    pub cancelled: bool,
+    #[serde(default)]
+    pub answers: Vec<AgentQuestionAnswer>,
+}
+
+#[derive(Debug)]
+pub struct IncomingAgentQuestion {
+    pub request: AskBridgeRequest,
+    pub reply_tx: mpsc::Sender<AskBridgeResponse>,
+}
+
+static ACTIVE_ASK_SOCK: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+fn active_ask_sock_slot() -> &'static Mutex<Option<PathBuf>> {
+    ACTIVE_ASK_SOCK.get_or_init(|| Mutex::new(None))
+}
+
+pub fn set_active_ask_sock(path: Option<PathBuf>) {
+    *active_ask_sock_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = path;
+}
+
+pub fn active_ask_sock() -> Option<PathBuf> {
+    active_ask_sock_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub struct AskQuestionBridgeServer {
+    sock_path: PathBuf,
+    stop_flag: Arc<AtomicBool>,
+}
+
+impl AskQuestionBridgeServer {
+    pub fn start_default() -> io::Result<(Self, Receiver<IncomingAgentQuestion>)> {
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let (server, rx) = Self::start_in_dir(&dir)?;
+        set_active_ask_sock(Some(server.sock_path.clone()));
+        Ok((server, rx))
+    }
+
+    pub fn start_in_dir(dir: &Path) -> io::Result<(Self, Receiver<IncomingAgentQuestion>)> {
+        use std::os::unix::net::UnixListener;
+
+        fs::create_dir_all(dir)?;
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| (d.as_nanos() & 0xffff_ffff) as u32)
+            .unwrap_or(0);
+        let sock_path = dir.join(format!("ask_{:x}_{:x}.sock", std::process::id(), nonce));
+        let _ = fs::remove_file(&sock_path);
+
+        let listener = UnixListener::bind(&sock_path)?;
+        listener.set_nonblocking(true)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+        }
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+        let (tx, rx) = mpsc::channel::<IncomingAgentQuestion>();
+
+        thread::spawn(move || {
+            while !stop_clone.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let tx_client = tx.clone();
+                        thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                            let mut reader = BufReader::new(&stream);
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                                return;
+                            }
+                            let Ok(req) = serde_json::from_str::<AskBridgeRequest>(line.trim())
+                            else {
+                                return;
+                            };
+                            let (reply_tx, reply_rx) = mpsc::channel::<AskBridgeResponse>();
+                            if tx_client
+                                .send(IncomingAgentQuestion {
+                                    request: req,
+                                    reply_tx,
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                            let resp = reply_rx
+                                .recv_timeout(Duration::from_secs(295))
+                                .unwrap_or(AskBridgeResponse {
+                                    cancelled: true,
+                                    answers: Vec::new(),
+                                });
+                            if let Ok(json) = serde_json::to_string(&resp) {
+                                let mut w = &stream;
+                                let _ = w.write_all(format!("{json}\n").as_bytes());
+                                let _ = w.flush();
+                            }
+                        });
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok((
+            Self {
+                sock_path,
+                stop_flag,
+            },
+            rx,
+        ))
+    }
+
+    #[cfg(test)]
+    pub fn sock_path(&self) -> &Path {
+        &self.sock_path
+    }
+}
+
+impl Drop for AskQuestionBridgeServer {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        {
+            let mut slot = active_ask_sock_slot()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref() == Some(&self.sock_path) {
+                *slot = None;
+            }
+        }
+        let _ = fs::remove_file(&self.sock_path);
+    }
+}
+
+pub fn global_hooks_json_path() -> Option<PathBuf> {
+    antigravity_config_dir().map(|d| d.join("hooks.json"))
+}
+
+pub fn ensure_ask_question_hook_in_path(hooks_path: &Path, exe_path: &Path) -> io::Result<()> {
+    let mut root_map = match fs::read_to_string(hooks_path) {
+        Ok(raw) => serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw)
+            .unwrap_or_default(),
+        Err(_) => serde_json::Map::new(),
+    };
+    let command_str = format!("{} --ask-hook-bridge", exe_path.display());
+    let desired_entry = serde_json::json!({
+        "PreToolUse": [
+            {
+                "matcher": "ask_question",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": command_str,
+                        "timeout": 300
+                    }
+                ]
+            }
+        ]
+    });
+    const HOOK_KEY: &str = "ratatui-anticli-ask-question";
+    if root_map.get(HOOK_KEY) == Some(&desired_entry) {
+        return Ok(());
+    }
+    root_map.insert(HOOK_KEY.to_string(), desired_entry);
+    if let Some(parent) = hooks_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(&serde_json::Value::Object(root_map))
+        .map_err(io::Error::other)?;
+    let tmp = hooks_path.with_extension("json.tmp");
+    fs::write(&tmp, format!("{json}\n"))?;
+    fs::rename(&tmp, hooks_path)
+}
+
+pub fn ensure_ask_question_hook_registered() -> io::Result<()> {
+    let Some(hooks_path) = global_hooks_json_path() else {
+        return Ok(());
+    };
+    let exe_path = std::env::current_exe()?;
+    ensure_ask_question_hook_in_path(&hooks_path, &exe_path)
+}
+
+pub fn parse_ask_question_hook_stdin(
+    raw: &str,
+    env_session_id: Option<&str>,
+) -> Option<AskBridgeRequest> {
+    let val = serde_json::from_str::<serde_json::Value>(raw.trim()).ok()?;
+    let tc = val.get("toolCall")?;
+    let name = tc.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if name != "ask_question" {
+        return None;
+    }
+    let conversation_id = val
+        .get("conversationId")
+        .or_else(|| val.get("conversation_id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let request_id = tc
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(generate_session_uuid);
+    let session_id = env_session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| conversation_id.clone());
+
+    let raw_questions = tc.get("args").and_then(|a| a.get("questions"))?;
+    let parsed_questions: Vec<AgentQuestionItem> = match raw_questions {
+        serde_json::Value::Array(_) => serde_json::from_value(raw_questions.clone()).ok()?,
+        serde_json::Value::String(s) => serde_json::from_str(s).ok()?,
+        _ => return None,
+    };
+    let questions: Vec<AgentQuestionItem> = parsed_questions
+        .into_iter()
+        .map(|mut q| {
+            q.question = q.question.trim().to_string();
+            q.options = q
+                .options
+                .into_iter()
+                .map(|o| o.trim().to_string())
+                .filter(|o| !o.is_empty())
+                .collect();
+            q
+        })
+        .filter(|q| !q.question.is_empty())
+        .collect();
+    if questions.is_empty() {
+        return None;
+    }
+    Some(AskBridgeRequest {
+        request_id,
+        session_id,
+        conversation_id,
+        questions,
+    })
+}
+
+pub fn format_ask_hook_decision_json(resp: &AskBridgeResponse) -> String {
+    if resp.cancelled {
+        return serde_json::json!({
+            "decision": "deny",
+            "reason": format!(
+                "{RATATUI_ASK_ANSWER_PREFIX}: User dismissed/cancelled the question dialog without choosing an option. Please proceed with your best judgment or ask in plain text."
+            )
+        })
+        .to_string();
+    }
+    let mut lines = vec![format!(
+        "{RATATUI_ASK_ANSWER_PREFIX} (do not re-call ask_question for these questions):"
+    )];
+    for (idx, ans) in resp.answers.iter().enumerate() {
+        let joined = if ans.selected.is_empty() {
+            "(skipped)".to_string()
+        } else {
+            ans.selected.join(", ")
+        };
+        lines.push(format!("Q{} ({}): {}", idx + 1, ans.question, joined));
+    }
+    serde_json::json!({
+        "decision": "deny",
+        "reason": lines.join("\n"),
+    })
+    .to_string()
+}
+
+pub fn run_ask_hook_bridge_with_sock(
+    stdin_raw: &str,
+    sock_path: Option<&Path>,
+    env_session_id: Option<&str>,
+) -> String {
+    let allow_json = "{\"decision\":\"allow\"}".to_string();
+    let Some(sock) = sock_path else {
+        return allow_json;
+    };
+    let Some(req) = parse_ask_question_hook_stdin(stdin_raw, env_session_id) else {
+        return allow_json;
+    };
+    let Ok(stream) = std::os::unix::net::UnixStream::connect(sock) else {
+        return allow_json;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(295)));
+    let Ok(payload) = serde_json::to_string(&req) else {
+        return allow_json;
+    };
+    let mut writer = &stream;
+    if writer
+        .write_all(format!("{payload}\n").as_bytes())
+        .is_err()
+        || writer.flush().is_err()
+    {
+        return allow_json;
+    }
+    let mut reader = BufReader::new(&stream);
+    let mut resp_line = String::new();
+    if reader.read_line(&mut resp_line).is_err() || resp_line.trim().is_empty() {
+        return allow_json;
+    }
+    let Ok(resp) = serde_json::from_str::<AskBridgeResponse>(resp_line.trim()) else {
+        return allow_json;
+    };
+    format_ask_hook_decision_json(&resp)
+}
+
+pub fn run_ask_hook_bridge_stdio() -> io::Result<()> {
+    let mut stdin_raw = String::new();
+    io::stdin().read_to_string(&mut stdin_raw)?;
+    let sock_path = std::env::var_os("RATATUI_ANTICLI_ASK_SOCK")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let env_session_id = std::env::var("RATATUI_ANTICLI_SESSION_ID").ok();
+    let out = run_ask_hook_bridge_with_sock(
+        &stdin_raw,
+        sock_path.as_deref(),
+        env_session_id.as_deref(),
+    );
+    let mut stdout = io::stdout();
+    writeln!(stdout, "{out}")?;
+    stdout.flush()
 }
 
 /// Collects a compact `git status --short` & `git diff --stat` summary for `/diff`.
@@ -7999,6 +8378,24 @@ fn describe_tool_call_cli(tc: &serde_json::Value) -> Option<(String, String)> {
         }
         "exit_plan_mode" => ("Plan".to_string(), "完成规划，切换执行阶段".to_string()),
         "enter_plan_mode" => ("Plan".to_string(), "进入方案评审模式".to_string()),
+        "ask_question" => {
+            let first_q = args
+                .and_then(|a| a.get("questions"))
+                .and_then(|q| match q {
+                    serde_json::Value::Array(arr) => arr.first().cloned(),
+                    serde_json::Value::String(s) => serde_json::from_str::<Vec<serde_json::Value>>(s)
+                        .ok()
+                        .and_then(|v| v.into_iter().next()),
+                    _ => None,
+                })
+                .and_then(|item| {
+                    item.get("question")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| "等待用户选择".to_string());
+            ("Ask".to_string(), truncate_chars_with_ellipsis(&first_q, 34))
+        }
         "call_mcp_tool" => {
             let srv = unquote_tool_arg(args.and_then(|a| a.get("ServerName")));
             let tool = unquote_tool_arg(args.and_then(|a| a.get("ToolName")));
@@ -8033,6 +8430,14 @@ fn summarize_tool_result_step(status: &str, content: &str) -> (LiveStepState, Op
     if running_bg || matches!(st_upper.as_str(), "RUNNING" | "PENDING" | "ACTIVE") {
         let note = running_bg.then(|| "后台运行中".to_string());
         return (LiveStepState::Running, note);
+    }
+    if content.contains(RATATUI_ASK_ANSWER_PREFIX) {
+        let note = if content.contains("cancelled") {
+            "已跳过"
+        } else {
+            "已提交选择"
+        };
+        return (LiveStepState::Done, Some(note.to_string()));
     }
     if matches!(st_upper.as_str(), "ERROR" | "FAILED" | "CANCELLED") {
         return (LiveStepState::Failed, Some("失败".to_string()));
@@ -12264,6 +12669,106 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
         assert!(err_msg.contains("`/btw` 未返回回答（退出码 Some(2)）"), "err={err_msg}");
         assert!(!err_msg.contains("warning:"), "err={err_msg}");
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ask_question_hook_registration_and_unix_socket_bridge_work() {
+        let base = std::env::temp_dir().join(format!(
+            "rt_ask_{:x}_{:x}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| (d.as_nanos() & 0xffff_ffff) as u32)
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&base).unwrap();
+
+        // 1. ensure_ask_question_hook_in_path preserves existing hook keys & is idempotent
+        let hooks_p = base.join("hooks.json");
+        fs::write(
+            &hooks_p,
+            "{\n  \"existing-user-hook\": {\"Stop\": []}\n}\n",
+        )
+        .unwrap();
+        let fake_exe = base.join("ratatui-anticli");
+        ensure_ask_question_hook_in_path(&hooks_p, &fake_exe).unwrap();
+        ensure_ask_question_hook_in_path(&hooks_p, &fake_exe).unwrap();
+        let hooks_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&hooks_p).unwrap()).unwrap();
+        assert!(hooks_val.get("existing-user-hook").is_some());
+        let cmd_val = hooks_val["ratatui-anticli-ask-question"]["PreToolUse"][0]["hooks"][0]
+            ["command"]
+            .as_str()
+            .unwrap();
+        assert_eq!(cmd_val, format!("{} --ask-hook-bridge", fake_exe.display()));
+
+        // 2. Without RATATUI_ANTICLI_ASK_SOCK, bridge passes through with `allow` immediately
+        let hook_stdin = serde_json::json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-ask-1",
+            "toolCall": {
+                "id": "call_123",
+                "name": "ask_question",
+                "args": {
+                    "questions": [
+                        {"question": "Pick DB", "options": ["SQLite", "Postgres"], "is_multi_select": false}
+                    ]
+                }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            run_ask_hook_bridge_with_sock(&hook_stdin, None, Some("sess-ui-1")),
+            "{\"decision\":\"allow\"}"
+        );
+
+        // 3. With active AskQuestionBridgeServer, bridge delivers question to UI receiver & formats user answer
+        let (server, rx) = AskQuestionBridgeServer::start_in_dir(&base).unwrap();
+        let sock_copy = server.sock_path().to_path_buf();
+        let sock_verify = sock_copy.clone();
+        let stdin_copy = hook_stdin.clone();
+        let bridge_handle =
+            thread::spawn(move || run_ask_hook_bridge_with_sock(&stdin_copy, Some(&sock_copy), Some("sess-ui-1")));
+
+        let incoming = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(incoming.request.session_id, "sess-ui-1");
+        assert_eq!(incoming.request.conversation_id, "conv-ask-1");
+        assert_eq!(incoming.request.questions.len(), 1);
+        assert_eq!(incoming.request.questions[0].question, "Pick DB");
+        assert_eq!(
+            incoming.request.questions[0].options,
+            vec!["SQLite".to_string(), "Postgres".to_string()]
+        );
+
+        incoming
+            .reply_tx
+            .send(AskBridgeResponse {
+                cancelled: false,
+                answers: vec![AgentQuestionAnswer {
+                    question: "Pick DB".to_string(),
+                    selected: vec!["Postgres".to_string()],
+                }],
+            })
+            .unwrap();
+
+        let decision_raw = bridge_handle.join().unwrap();
+        let decision_val: serde_json::Value = serde_json::from_str(&decision_raw).unwrap();
+        assert_eq!(decision_val["decision"].as_str(), Some("deny"));
+        let reason = decision_val["reason"].as_str().unwrap();
+        assert!(reason.contains(RATATUI_ASK_ANSWER_PREFIX));
+        assert!(reason.contains("Q1 (Pick DB): Postgres"));
+
+        // 4. Transcript step recognizer marks answered ask_question steps as Done (not Failed)
+        let (st, note) = summarize_tool_result_step(
+            "ERROR",
+            &format!("tool call denied by pre-tool hook: {reason}"),
+        );
+        assert_eq!(st, LiveStepState::Done);
+        assert_eq!(note.as_deref(), Some("已提交选择"));
+
+        drop(server);
+        assert!(!sock_verify.exists());
         let _ = fs::remove_dir_all(&base);
     }
 }

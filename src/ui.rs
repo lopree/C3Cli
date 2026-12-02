@@ -1883,6 +1883,7 @@ fn build_sidebar_session_leaf_line_nested(
     let session_opt = app.sessions.get(session_idx);
     let is_pinned = session_opt.is_some_and(|s| app.is_session_pinned(&s.id));
     let is_running = session_opt.is_some_and(|s| app.is_session_running_turn(&s.id));
+    let has_question = session_opt.is_some_and(|s| app.has_pending_question_for_session(&s.id));
     let clean_title: String = session_opt
         .map(|s| app.display_session_title(s))
         .unwrap_or_default();
@@ -1914,6 +1915,14 @@ fn build_sidebar_session_leaf_line_nested(
             format!("{spin} "),
             Style::default()
                 .fg(app.theme.accent_green)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if has_question {
+        spans.push(Span::styled(
+            "[?] ",
+            Style::default()
+                .fg(app.theme.accent_amber)
                 .add_modifier(Modifier::BOLD),
         ));
     }
@@ -5122,6 +5131,10 @@ fn render_modal(frame: &mut Frame, app: &mut App, full_area: Rect) {
                 None,
             );
         }
+        ModalState::AgentQuestion { session_key } => {
+            let sk = session_key.clone();
+            render_agent_question_modal(frame, app, full_area, &sk, blink_on);
+        }
         ModalState::GlobalConfigDoc { .. } => {
             render_global_config_doc_modal(frame, app, full_area);
         }
@@ -5239,6 +5252,373 @@ fn render_centered_dialog_box(
     let inner = block.inner(area);
     frame.render_widget(block, area);
     (area, inner)
+}
+
+fn render_agent_question_modal(
+    frame: &mut Frame,
+    app: &mut App,
+    full_area: Rect,
+    session_key: &str,
+    blink_on: bool,
+) {
+    let Some(pq) = app.pending_agent_questions.get(session_key).cloned() else {
+        return;
+    };
+    if pq.questions.is_empty() {
+        return;
+    }
+    let total_q = pq.questions.len();
+    let q_idx = pq.current_q.min(total_q - 1);
+    let q_item = &pq.questions[q_idx];
+    let opt_count = q_item.options.len();
+    let cur_row = pq.cursors.get(q_idx).copied().unwrap_or(0).min(opt_count);
+    let selected_set = pq.selected_options.get(q_idx).cloned().unwrap_or_default();
+    let custom_buf = pq.custom_inputs.get(q_idx).cloned().unwrap_or_default();
+
+    let w = 76u16.min(full_area.width.saturating_sub(4)).max(46);
+    let inner_w = w.saturating_sub(4).max(20) as usize;
+    let q_wrapped = wrap_plain_width(&q_item.question, inner_w.saturating_sub(8).max(16));
+    let tab_rows = if total_q > 1 { 2u16 } else { 0u16 };
+    let desired_h = (5 + tab_rows + q_wrapped.len() as u16 + (opt_count as u16 + 1) + 2)
+        .clamp(15, 24)
+        .min(full_area.height.saturating_sub(4))
+        .max(10);
+
+    let title = if total_q > 1 {
+        format!(" 请选择 · 问题 {}/{} ", q_idx + 1, total_q)
+    } else {
+        " 请选择 · 交互提问 ".to_string()
+    };
+    let (area, inner) = render_centered_dialog_box(frame, app, full_area, w, desired_h, &title);
+    app.hits.center_modal_area = Some(area);
+    app.hits.agent_question_tab_btns.clear();
+    app.hits.agent_question_option_rows.clear();
+
+    if inner.width < 12 || inner.height < 6 {
+        return;
+    }
+
+    let mut y = inner.y;
+    if total_q > 1 && y + 2 < inner.bottom() {
+        let mut tab_spans: Vec<Span<'static>> = Vec::new();
+        let mut tab_rects: Vec<(Rect, usize)> = Vec::new();
+        let mut cx = inner.x;
+        for idx in 0..total_q {
+            let lbl = format!(" 问题 {} ", idx + 1);
+            let lw = lbl.width() as u16;
+            if cx + lw > inner.right() {
+                break;
+            }
+            let is_cur = idx == q_idx;
+            let st = if is_cur {
+                Style::default()
+                    .fg(app.theme.bg_base)
+                    .bg(app.theme.accent_brand)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(app.theme.fg_secondary)
+                    .bg(app.theme.bg_panel)
+            };
+            tab_spans.push(Span::styled(lbl, st));
+            tab_rects.push((
+                Rect {
+                    x: cx,
+                    y,
+                    width: lw,
+                    height: 1,
+                },
+                idx,
+            ));
+            cx += lw + 1;
+            if idx + 1 < total_q && cx <= inner.right() {
+                tab_spans.push(Span::styled(" ", Style::default().bg(app.theme.bg_panel)));
+            }
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(tab_spans)),
+            Rect {
+                x: inner.x,
+                y,
+                width: inner.width,
+                height: 1,
+            },
+        );
+        app.hits.agent_question_tab_btns = tab_rects;
+        y += 1;
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "─".repeat(inner.width as usize),
+                Style::default().fg(app.theme.border_dim),
+            )),
+            Rect {
+                x: inner.x,
+                y,
+                width: inner.width,
+                height: 1,
+            },
+        );
+        y += 1;
+    }
+
+    let footer_start_y = inner.bottom().saturating_sub(2);
+    let mode_badge = if q_item.is_multi_select {
+        "（多选）"
+    } else {
+        "（单选）"
+    };
+    for (line_i, line_txt) in q_wrapped.iter().enumerate() {
+        if y >= footer_start_y.saturating_sub(2) {
+            break;
+        }
+        let mut spans = vec![Span::styled(
+            line_txt.clone(),
+            Style::default()
+                .fg(app.theme.fg_primary)
+                .bg(app.theme.bg_panel)
+                .add_modifier(Modifier::BOLD),
+        )];
+        if line_i == 0 {
+            spans.push(Span::styled(
+                format!(" {mode_badge}"),
+                Style::default()
+                    .fg(app.theme.accent_amber)
+                    .bg(app.theme.bg_panel),
+            ));
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)),
+            Rect {
+                x: inner.x,
+                y,
+                width: inner.width,
+                height: 1,
+            },
+        );
+        y += 1;
+    }
+    if y < footer_start_y.saturating_sub(1) {
+        y += 1;
+    }
+
+    let options_avail_h = footer_start_y.saturating_sub(y) as usize;
+    let total_rows = opt_count + 1;
+    let scroll_start = if total_rows <= options_avail_h || cur_row < options_avail_h {
+        0
+    } else {
+        (cur_row + 1).saturating_sub(options_avail_h)
+    };
+    let visible_end = (scroll_start + options_avail_h).min(total_rows);
+
+    for row_idx in scroll_start..visible_end {
+        if y >= footer_start_y {
+            break;
+        }
+        let is_cur = row_idx == cur_row;
+        let row_rect = Rect {
+            x: inner.x,
+            y,
+            width: inner.width,
+            height: 1,
+        };
+        let row_bg = if is_cur {
+            app.theme.bg_highlight
+        } else {
+            app.theme.bg_panel
+        };
+        let pfx = if is_cur { "▸ " } else { "  " };
+        let pfx_st = Style::default()
+            .fg(if is_cur {
+                app.theme.accent_brand
+            } else {
+                app.theme.fg_muted
+            })
+            .bg(row_bg)
+            .add_modifier(Modifier::BOLD);
+
+        if row_idx < opt_count {
+            let is_checked = selected_set.contains(&row_idx);
+            let marker = if q_item.is_multi_select {
+                if is_checked { "☑ " } else { "☐ " }
+            } else if is_checked {
+                "● "
+            } else {
+                "○ "
+            };
+            let marker_fg = if is_checked {
+                app.theme.accent_green
+            } else {
+                app.theme.fg_muted
+            };
+            let num_hint = if row_idx < 9 {
+                format!("{}. ", row_idx + 1)
+            } else {
+                "   ".to_string()
+            };
+            let label_max = (inner.width as usize).saturating_sub(8);
+            let label_disp = truncate_str(&q_item.options[row_idx], label_max);
+            let text_fg = if is_cur || is_checked {
+                app.theme.fg_primary
+            } else {
+                app.theme.fg_secondary
+            };
+            let used = 2 + marker.width() + num_hint.width() + label_disp.width();
+            let pad = (inner.width as usize).saturating_sub(used);
+            let line = Line::from(vec![
+                Span::styled(pfx, pfx_st),
+                Span::styled(marker, Style::default().fg(marker_fg).bg(row_bg)),
+                Span::styled(num_hint, Style::default().fg(app.theme.fg_muted).bg(row_bg)),
+                Span::styled(label_disp, Style::default().fg(text_fg).bg(row_bg)),
+                Span::styled(" ".repeat(pad), Style::default().bg(row_bg)),
+            ]);
+            frame.render_widget(Paragraph::new(line), row_rect);
+        } else {
+            let has_custom = !custom_buf.text.trim().is_empty();
+            let marker = if q_item.is_multi_select {
+                if has_custom { "☑ " } else { "☐ " }
+            } else if is_cur && (pq.editing_custom || has_custom) {
+                "● "
+            } else {
+                "○ "
+            };
+            let marker_fg = if has_custom || (is_cur && pq.editing_custom) {
+                app.theme.accent_green
+            } else {
+                app.theme.fg_muted
+            };
+            let prefix_txt = "其他: ";
+            let input_max = (inner.width as usize).saturating_sub(12);
+            let disp_input = if pq.editing_custom || has_custom {
+                truncate_str(&custom_buf.text, input_max)
+            } else {
+                "点击或按 Enter 自定义输入".to_string()
+            };
+            let input_fg = if pq.editing_custom || has_custom {
+                app.theme.fg_primary
+            } else {
+                app.theme.fg_muted
+            };
+            let mut spans = vec![
+                Span::styled(pfx, pfx_st),
+                Span::styled(marker, Style::default().fg(marker_fg).bg(row_bg)),
+                Span::styled(
+                    prefix_txt,
+                    Style::default()
+                        .fg(app.theme.accent_amber)
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(disp_input.clone(), Style::default().fg(input_fg).bg(row_bg)),
+            ];
+            let mut extra_blink = 0usize;
+            if pq.editing_custom && blink_on {
+                spans.push(Span::styled(
+                    "▁",
+                    Style::default()
+                        .fg(app.theme.accent_brand)
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                extra_blink = 1;
+            }
+            let used =
+                2 + marker.width() + prefix_txt.width() + disp_input.width() + extra_blink;
+            let pad = (inner.width as usize).saturating_sub(used);
+            if pad > 0 {
+                spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
+            }
+            frame.render_widget(Paragraph::new(Line::from(spans)), row_rect);
+            if pq.editing_custom && row_rect.width > 12 {
+                let caret_x = row_rect
+                    .x
+                    .saturating_add(
+                        (2 + marker.width()
+                            + prefix_txt.width()
+                            + custom_buf.cursor_display_width().min(input_max))
+                            as u16,
+                    )
+                    .min(row_rect.right().saturating_sub(1));
+                frame.set_cursor_position((caret_x, row_rect.y));
+            }
+        }
+        app.hits.agent_question_option_rows.push((row_rect, row_idx));
+        y += 1;
+    }
+
+    let sep_rect = Rect {
+        x: inner.x,
+        y: footer_start_y,
+        width: inner.width,
+        height: 1,
+    };
+    let foot_rect = Rect {
+        x: inner.x,
+        y: footer_start_y.saturating_add(1),
+        width: inner.width,
+        height: 1,
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            "─".repeat(sep_rect.width as usize),
+            Style::default().fg(app.theme.border_dim),
+        )),
+        sep_rect,
+    );
+
+    let confirm_lbl = if q_idx + 1 < total_q {
+        " [Enter 下一题] "
+    } else {
+        " [Enter 提交] "
+    };
+    let cancel_lbl = " [Esc 跳过] ";
+    let confirm_w = confirm_lbl.width() as u16;
+    let cancel_w = cancel_lbl.width() as u16;
+    let hint_txt = if q_item.is_multi_select {
+        "↑↓/1-9 移动 · Space 勾选 · Enter 确认"
+    } else {
+        "↑↓/1-9 选择 · Enter 确认"
+    };
+    let max_hint_w = (foot_rect.width as usize).saturating_sub((confirm_w + cancel_w + 2) as usize);
+    let shown_hint = truncate_str(hint_txt, max_hint_w);
+    let gap = (foot_rect.width as usize)
+        .saturating_sub(shown_hint.width() + confirm_w as usize + cancel_w as usize);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                shown_hint,
+                Style::default()
+                    .fg(app.theme.fg_muted)
+                    .bg(app.theme.bg_panel),
+            ),
+            Span::styled(" ".repeat(gap), Style::default().bg(app.theme.bg_panel)),
+            Span::styled(
+                confirm_lbl,
+                Style::default()
+                    .fg(app.theme.accent_green)
+                    .bg(app.theme.bg_panel)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                cancel_lbl,
+                Style::default()
+                    .fg(app.theme.fg_secondary)
+                    .bg(app.theme.bg_panel),
+            ),
+        ])),
+        foot_rect,
+    );
+    app.hits.modal_confirm_btn = Some(Rect {
+        x: foot_rect.right().saturating_sub(confirm_w + cancel_w),
+        y: foot_rect.y,
+        width: confirm_w,
+        height: 1,
+    });
+    app.hits.modal_cancel_btn = Some(Rect {
+        x: foot_rect.right().saturating_sub(cancel_w),
+        y: foot_rect.y,
+        width: cancel_w,
+        height: 1,
+    });
 }
 
 fn render_centered_dialog_footer(

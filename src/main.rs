@@ -35,6 +35,12 @@ fn main() -> io::Result<()> {
     let mut force_alacritty = false;
 
     for arg in &args {
+        if arg == "--ask-hook-bridge" {
+            return sessions::run_ask_hook_bridge_stdio();
+        }
+    }
+
+    for arg in &args {
         match arg.as_str() {
             "--help" | "-h" => {
                 println!(
@@ -47,6 +53,7 @@ fn main() -> io::Result<()> {
                        --window-bordered   (Alacritty) 启用系统四边/四角拖拽拉伸\n\
                        --smoke-test        使用 TestBackend 渲染一帧并退出（适合无 TTY 自检）\n\
                        --no-respawn        禁止无 TTY 时自动拉起新窗口\n\
+                       --ask-hook-bridge   内部 PreToolUse hook 桥接模式\n\
                        -h, --help          显示帮助信息"
                 );
                 return Ok(());
@@ -287,6 +294,14 @@ fn run_tui(app: &mut App) -> io::Result<()> {
 
     app.persist_active_session_if(true);
     let _ = sessions::save_ui_settings(&app.ui_settings);
+    let _ask_bridge_server = match sessions::AskQuestionBridgeServer::start_default() {
+        Ok((srv, rx)) => {
+            app.attach_ask_question_rx(rx);
+            let _ = sessions::ensure_ask_question_hook_registered();
+            Some(srv)
+        }
+        Err(_) => None,
+    };
 
     while !app.should_quit {
         app.on_tick();
@@ -358,6 +373,18 @@ fn handle_paste(app: &mut App, pasted: &str) {
             }
             app.update_file_picker_filter();
             app.note_user_input();
+        }
+        ModalState::AgentQuestion { session_key } => {
+            let sk = session_key.clone();
+            if let Some(pq) = app.pending_agent_questions.get_mut(&sk)
+                && pq.editing_custom
+                && let Some(buf) = pq.custom_inputs.get_mut(pq.current_q)
+            {
+                for ch in pasted.chars().filter(|c| *c != '\r' && *c != '\n') {
+                    buf.insert_char(ch);
+                }
+                app.note_user_input();
+            }
         }
         ModalState::None if app.sidebar_search_active => {
             for ch in pasted.chars().filter(|c| *c != '\r' && *c != '\n') {
@@ -1138,6 +1165,31 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                         app.close_modal();
                     }
                 }
+                ModalState::AgentQuestion { .. } => {
+                    let clicked_top_close =
+                        clicked_modal_top_close(app.hits.center_modal_area, 36, x, y);
+                    if let Some((_, q_idx)) = app
+                        .hits
+                        .agent_question_tab_btns
+                        .iter()
+                        .copied()
+                        .find(|(r, _)| rect_contains(Some(*r), x, y))
+                    {
+                        app.agent_question_switch_tab(q_idx);
+                    } else if let Some((_, row_idx)) = app
+                        .hits
+                        .agent_question_option_rows
+                        .iter()
+                        .copied()
+                        .find(|(r, _)| rect_contains(Some(*r), x, y))
+                    {
+                        app.agent_question_toggle_or_select_row(row_idx);
+                    } else if rect_contains(app.hits.modal_confirm_btn, x, y) {
+                        let _ = app.agent_question_confirm_or_advance();
+                    } else if rect_contains(app.hits.modal_cancel_btn, x, y) || clicked_top_close {
+                        app.agent_question_cancel();
+                    }
+                }
                 ModalState::None => {
                     if !rect_contains(app.hits.composer_rect, x, y) {
                         app.clear_composer_selection();
@@ -1871,6 +1923,67 @@ fn handle_key_with_persistence(app: &mut App, key: KeyEvent, persist: bool) {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')
             ) {
                 app.close_modal();
+            }
+            return;
+        }
+        ModalState::AgentQuestion { .. } => {
+            let is_editing_custom = app
+                .active_agent_question()
+                .is_some_and(|pq| pq.editing_custom);
+            if is_editing_custom {
+                match key.code {
+                    KeyCode::Esc => app.agent_question_cancel(),
+                    KeyCode::Enter => {
+                        let _ = app.agent_question_confirm_or_advance();
+                    }
+                    KeyCode::Up => app.agent_question_step_cursor(-1),
+                    _ => {
+                        let mut edited = false;
+                        if let Some(pq) = app.active_agent_question_mut() {
+                            let q = pq.current_q.min(pq.questions.len().saturating_sub(1));
+                            if let Some(buf) = pq.custom_inputs.get_mut(q) {
+                                edited = edit_single_line_buffer(buf, key);
+                            }
+                        }
+                        if edited {
+                            app.note_user_input();
+                        }
+                    }
+                }
+            } else {
+                match key.code {
+                    KeyCode::Esc => app.agent_question_cancel(),
+                    KeyCode::Up | KeyCode::Char('k') => app.agent_question_step_cursor(-1),
+                    KeyCode::Down | KeyCode::Char('j') => app.agent_question_step_cursor(1),
+                    KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                        app.agent_question_step_tab(1);
+                    }
+                    KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+                        app.agent_question_step_tab(-1);
+                    }
+                    KeyCode::Char(' ') => {
+                        if let Some(cur_row) = app.active_agent_question().map(|pq| {
+                            let q = pq.current_q.min(pq.questions.len().saturating_sub(1));
+                            pq.cursors[q]
+                        }) {
+                            app.agent_question_toggle_or_select_row(cur_row);
+                        }
+                    }
+                    KeyCode::Char(c @ '1'..='9') => {
+                        let idx = (c as usize) - ('1' as usize);
+                        let valid = app.active_agent_question().is_some_and(|pq| {
+                            let q = pq.current_q.min(pq.questions.len().saturating_sub(1));
+                            idx < pq.questions[q].options.len()
+                        });
+                        if valid {
+                            app.agent_question_toggle_or_select_row(idx);
+                        }
+                    }
+                    KeyCode::Enter => {
+                        let _ = app.agent_question_confirm_or_advance();
+                    }
+                    _ => {}
+                }
             }
             return;
         }
@@ -7989,5 +8102,172 @@ mod tests {
         assert!(!app.toggle_archive_session("sess-c", false));
         assert!(!app.is_session_archived("sess-c"));
         assert!(!app.archived_session_folders.contains_key("sess-c"));
+    }
+
+    #[test]
+    fn agent_ask_question_modal_supports_single_multi_custom_background_queue_and_cancel() {
+        use crate::sessions::{
+            AgentQuestionAnswer, AgentQuestionItem, AskBridgeRequest, AskBridgeResponse,
+            IncomingAgentQuestion, SessionItem,
+        };
+        use std::sync::mpsc;
+
+        let backend = TestBackend::new(160, 42);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        let mut app = App::new();
+        app.live_backend = false;
+        app.sessions = vec![
+            SessionItem {
+                id: "sess-fg".into(),
+                title: "前台主会话".into(),
+                preview: "".into(),
+                workspace: "/tmp/ws-ask".into(),
+                updated_at: "2026-12-02 15:00:00".into(),
+            },
+            SessionItem {
+                id: "sess-bg".into(),
+                title: "后台并行会话".into(),
+                preview: "".into(),
+                workspace: "/tmp/ws-ask".into(),
+                updated_at: "2026-12-02 14:00:00".into(),
+            },
+        ];
+        app.selected_session = 0;
+        app.archived_ids.clear();
+        app.collapsed_workspaces.clear();
+        app.rebuild_sidebar_tree();
+
+        let (ask_tx, ask_rx) = mpsc::channel::<IncomingAgentQuestion>();
+        app.attach_ask_question_rx(ask_rx);
+
+        // 1. Background session question queues without interrupting foreground UI and shows `[?]` badge
+        let (bg_reply_tx, bg_reply_rx) = mpsc::channel::<AskBridgeResponse>();
+        ask_tx
+            .send(IncomingAgentQuestion {
+                request: AskBridgeRequest {
+                    request_id: "req-bg".into(),
+                    session_id: "sess-bg".into(),
+                    conversation_id: "sess-bg".into(),
+                    questions: vec![AgentQuestionItem {
+                        question: "后台任务是否覆盖输出目录？".into(),
+                        options: vec!["覆盖".into(), "保留".into()],
+                        is_multi_select: false,
+                    }],
+                },
+                reply_tx: bg_reply_tx,
+            })
+            .unwrap();
+        app.poll_incoming_agent_questions();
+        assert!(matches!(app.modal, ModalState::None));
+        assert!(app.has_pending_question_for_session("sess-bg"));
+
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let sb = app.hits.sidebar_inner.expect("sidebar_inner");
+        let mut bg_row_txt = String::new();
+        for x in sb.x..sb.right() {
+            bg_row_txt.push_str(terminal.backend().buffer()[(x, sb.y + 2)].symbol());
+        }
+        assert!(bg_row_txt.contains("[?]"), "expected [?] badge on background row: {bg_row_txt:?}");
+
+        // 2. Foreground multi-question (single-select + multi-select with custom input) opens modal immediately
+        let (fg_reply_tx, fg_reply_rx) = mpsc::channel::<AskBridgeResponse>();
+        ask_tx
+            .send(IncomingAgentQuestion {
+                request: AskBridgeRequest {
+                    request_id: "req-fg".into(),
+                    session_id: "sess-fg".into(),
+                    conversation_id: "sess-fg".into(),
+                    questions: vec![
+                        AgentQuestionItem {
+                            question: "请选择数据库引擎".into(),
+                            options: vec!["SQLite".into(), "PostgreSQL".into()],
+                            is_multi_select: false,
+                        },
+                        AgentQuestionItem {
+                            question: "需要启用哪些特性？".into(),
+                            options: vec!["全文检索".into(), "审计日志".into()],
+                            is_multi_select: true,
+                        },
+                    ],
+                },
+                reply_tx: fg_reply_tx,
+            })
+            .unwrap();
+        app.poll_incoming_agent_questions();
+        assert!(matches!(
+            app.modal,
+            ModalState::AgentQuestion { ref session_key } if session_key == "sess-fg"
+        ));
+
+        // Render modal & click option 2 ("PostgreSQL") on question 1, then press Enter to advance to question 2
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let opt2_rect = app.hits.agent_question_option_rows[1].0;
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: opt2_rect.x + 3,
+                row: opt2_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
+        assert_eq!(app.active_agent_question().unwrap().current_q, 1);
+
+        // On question 2 (multi-select): toggle option 1 ("全文检索"), then click "其他" and type "限流熔断"
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Char('1')), false);
+        let custom_rect = app
+            .hits
+            .agent_question_option_rows
+            .last()
+            .expect("custom row")
+            .0;
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: custom_rect.x + 3,
+                row: custom_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert!(app.active_agent_question().unwrap().editing_custom);
+        for ch in "限流熔断".chars() {
+            handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Char(ch)), false);
+        }
+        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
+
+        assert!(matches!(app.modal, ModalState::None));
+        assert!(!app.has_pending_question_for_session("sess-fg"));
+        let fg_resp = fg_reply_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(!fg_resp.cancelled);
+        assert_eq!(
+            fg_resp.answers,
+            vec![
+                AgentQuestionAnswer {
+                    question: "请选择数据库引擎".into(),
+                    selected: vec!["PostgreSQL".into()],
+                },
+                AgentQuestionAnswer {
+                    question: "需要启用哪些特性？".into(),
+                    selected: vec!["全文检索".into(), "限流熔断".into()],
+                },
+            ]
+        );
+
+        // 3. Switching to background session auto-opens its queued question; Esc cancels cleanly
+        app.select_session_index(1);
+        assert!(matches!(
+            app.modal,
+            ModalState::AgentQuestion { ref session_key } if session_key == "sess-bg"
+        ));
+        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Esc), false);
+        assert!(matches!(app.modal, ModalState::None));
+        assert!(!app.has_pending_question_for_session("sess-bg"));
+        let bg_resp = bg_reply_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(bg_resp.cancelled);
     }
 }

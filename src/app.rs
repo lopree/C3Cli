@@ -1,8 +1,9 @@
 use crate::markdown::{DocOutlineSection, parse_markdown_doc_sections};
 use crate::sessions::{
-    AgyTurnOutcome, AgyTurnRequest, AgyUpdateOutcome, ArchiveStore, BtwOutcome, BtwRequest,
-    CategorizedSkillEntry, CpuTickSample, DiscoveredAgyModel, ExecutionMode, FxRatesSnapshot,
-    GLOBAL_RULES_TEMPLATE, HUMAN_PROFILE_TEMPLATE, InstalledSkillInfo, LiveTurnActivity,
+    AgentQuestionAnswer, AgentQuestionItem, AgyTurnOutcome, AgyTurnRequest, AgyUpdateOutcome,
+    ArchiveStore, AskBridgeResponse, BtwOutcome, BtwRequest, CategorizedSkillEntry, CpuTickSample,
+    DiscoveredAgyModel, ExecutionMode, FxRatesSnapshot, GLOBAL_RULES_TEMPLATE,
+    HUMAN_PROFILE_TEMPLATE, IncomingAgentQuestion, InstalledSkillInfo, LiveTurnActivity,
     MemUsageSnapshot, ModelFamilySpec, NativeFileDialogOutcome, OrchestratorConfig, QuotaInfo,
     RightFileEntry, RightFileKind, SessionItem, SkillCategory, TodoItem, TokenUsageSummary,
     TranscriptStamp, TurnChildSlot, UiSettings, WindowDimensions, build_model_catalog,
@@ -35,7 +36,7 @@ use crate::theme::{FONT_OPTIONS, FONT_SIZE_OPTIONS, Theme, ThemePreset};
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use ratatui::widgets::ListState;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -898,6 +899,22 @@ pub struct BtwDrawerState {
     pub opened_at: Instant,
 }
 
+/// Interactive `ask_question` prompt intercepted mid-turn via `PreToolUse` hook bridge.
+#[derive(Debug, Clone)]
+pub struct PendingAgentQuestion {
+    #[allow(dead_code)]
+    pub request_id: String,
+    pub session_id: String,
+    pub conversation_id: String,
+    pub questions: Vec<AgentQuestionItem>,
+    pub current_q: usize,
+    pub cursors: Vec<usize>,
+    pub selected_options: Vec<BTreeSet<usize>>,
+    pub custom_inputs: Vec<InputBuffer>,
+    pub editing_custom: bool,
+    pub reply_tx: Option<mpsc::Sender<AskBridgeResponse>>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub enum ModalState {
     #[default]
@@ -1042,6 +1059,9 @@ pub enum ModalState {
         session_id: String,
         turn_idx: usize,
         input: InputBuffer,
+    },
+    AgentQuestion {
+        session_key: String,
     },
     McpPlaceholder,
     ConfirmQuit,
@@ -1641,6 +1661,8 @@ pub struct HitZones {
     pub file_picker_list_inner: Option<Rect>,
     pub context_menu_area: Option<Rect>,
     pub context_menu_items_inner: Option<Rect>,
+    pub agent_question_tab_btns: Vec<(Rect, usize)>,
+    pub agent_question_option_rows: Vec<(Rect, usize)>,
     /// `(rect, raw_text, toast_label)` for `[复制全文]` / `[复制代码]` clickable chat pills.
     pub chat_copy_buttons: Vec<(Rect, String, &'static str)>,
 }
@@ -1800,6 +1822,8 @@ pub struct App {
     agy_models_sync_rx: Option<Receiver<Vec<DiscoveredAgyModel>>>,
     agy_update_rx: Option<Receiver<AgyUpdateOutcome>>,
     active_agy_turns: HashMap<String, ActiveAgyTurn>,
+    ask_question_rx: Option<Receiver<IncomingAgentQuestion>>,
+    pub pending_agent_questions: HashMap<String, PendingAgentQuestion>,
     active_btw_turn: Option<ActiveBtwTurn>,
     pub btw_drawer: Option<BtwDrawerState>,
     pub btw_scrollbar_dragging: bool,
@@ -2064,6 +2088,8 @@ impl App {
             agy_models_sync_rx,
             agy_update_rx: None,
             active_agy_turns: HashMap::new(),
+            ask_question_rx: None,
+            pending_agent_questions: HashMap::new(),
             active_btw_turn: None,
             btw_drawer: None,
             btw_scrollbar_dragging: false,
@@ -3052,6 +3078,7 @@ impl App {
     /// Periodic tick for polling live `agy` background turns, `transcript.jsonl`, right-panel files, and toasts.
     pub fn on_tick(&mut self) {
         self.poll_host_window_state();
+        self.poll_incoming_agent_questions();
 
         if self
             .copy_toast
@@ -3420,12 +3447,13 @@ impl App {
         let mut stopped = false;
         let mut prompt_to_restore: Option<String> = None;
 
-        if let Some(cid) = self.active_session().map(|s| s.id.clone())
-            && let Some(turn) = self.active_agy_turns.remove(&cid)
-        {
-            Self::terminate_turn_handle(&turn);
-            prompt_to_restore = Some(turn.user_prompt);
-            stopped = true;
+        if let Some(cid) = self.active_session().map(|s| s.id.clone()) {
+            self.cancel_pending_question_for_session(&cid);
+            if let Some(turn) = self.active_agy_turns.remove(&cid) {
+                Self::terminate_turn_handle(&turn);
+                prompt_to_restore = Some(turn.user_prompt);
+                stopped = true;
+            }
         }
 
         if self.local_pending_reply.take().is_some() {
@@ -3551,6 +3579,18 @@ impl App {
                     .entry(target_id.clone())
                     .or_default()
                     .extend(old_notices);
+            }
+            if let Some(mut pq) = self
+                .pending_agent_questions
+                .remove(&outcome.requested_session_id)
+            {
+                pq.session_id = target_id.clone();
+                self.pending_agent_questions.insert(target_id.clone(), pq);
+                if let ModalState::AgentQuestion { session_key } = &mut self.modal
+                    && *session_key == outcome.requested_session_id
+                {
+                    *session_key = target_id.clone();
+                }
             }
             if self.live_backend {
                 remove_placeholder_session_in_storage(&outcome.requested_session_id);
@@ -3827,6 +3867,11 @@ impl App {
         }
         self.refresh_right_files();
         self.refresh_token_usage();
+        if matches!(self.modal, ModalState::None)
+            && let Some(key) = self.pending_question_key_for_session(&session.id)
+        {
+            self.modal = ModalState::AgentQuestion { session_key: key };
+        }
     }
 
     pub fn refresh_token_usage(&mut self) {
@@ -5678,6 +5723,7 @@ impl App {
     }
 
     pub fn delete_session_by_id(&mut self, session_id: &str, persist: bool) {
+        self.cancel_pending_question_for_session(session_id);
         if let Some(turn) = self.active_agy_turns.remove(session_id) {
             Self::terminate_turn_handle(&turn);
         }
@@ -6595,6 +6641,297 @@ impl App {
     pub fn open_quit_confirm(&mut self) {
         self.chat_selection = None;
         self.modal = ModalState::ConfirmQuit;
+    }
+
+    pub fn attach_ask_question_rx(&mut self, rx: Receiver<IncomingAgentQuestion>) {
+        self.ask_question_rx = Some(rx);
+    }
+
+    pub fn pending_question_key_for_session(&self, session_id: &str) -> Option<String> {
+        if self.pending_agent_questions.contains_key(session_id) {
+            return Some(session_id.to_string());
+        }
+        self.pending_agent_questions
+            .iter()
+            .find(|(_, pq)| pq.session_id == session_id || pq.conversation_id == session_id)
+            .map(|(k, _)| k.clone())
+    }
+
+    pub fn has_pending_question_for_session(&self, session_id: &str) -> bool {
+        self.pending_question_key_for_session(session_id).is_some()
+    }
+
+    pub fn cancel_pending_question_for_session(&mut self, session_id: &str) {
+        if let Some(key) = self.pending_question_key_for_session(session_id)
+            && let Some(mut pq) = self.pending_agent_questions.remove(&key)
+        {
+            if let Some(tx) = pq.reply_tx.take() {
+                let _ = tx.send(AskBridgeResponse {
+                    cancelled: true,
+                    answers: Vec::new(),
+                });
+            }
+            if let ModalState::AgentQuestion { session_key } = &self.modal
+                && *session_key == key
+            {
+                self.modal = ModalState::None;
+            }
+        }
+    }
+
+    pub fn poll_incoming_agent_questions(&mut self) {
+        let mut received: Vec<IncomingAgentQuestion> = Vec::new();
+        if let Some(rx) = &self.ask_question_rx {
+            while let Ok(item) = rx.try_recv() {
+                received.push(item);
+            }
+        }
+        if received.is_empty() {
+            return;
+        }
+        let active_id = self.active_session().map(|s| s.id.clone());
+        for item in received {
+            let IncomingAgentQuestion { request, reply_tx } = item;
+            let matched_sid = self
+                .sessions
+                .iter()
+                .find(|s| {
+                    s.id == request.session_id
+                        || (!request.conversation_id.is_empty()
+                            && s.id == request.conversation_id)
+                })
+                .map(|s| s.id.clone())
+                .unwrap_or_else(|| {
+                    if !request.session_id.is_empty() {
+                        request.session_id.clone()
+                    } else {
+                        request.conversation_id.clone()
+                    }
+                });
+            if matched_sid.is_empty() || request.questions.is_empty() {
+                let _ = reply_tx.send(AskBridgeResponse {
+                    cancelled: true,
+                    answers: Vec::new(),
+                });
+                continue;
+            }
+            if let Some(mut old) = self.pending_agent_questions.remove(&matched_sid)
+                && let Some(old_tx) = old.reply_tx.take()
+            {
+                let _ = old_tx.send(AskBridgeResponse {
+                    cancelled: true,
+                    answers: Vec::new(),
+                });
+            }
+            let n = request.questions.len();
+            let pq = PendingAgentQuestion {
+                request_id: request.request_id,
+                session_id: matched_sid.clone(),
+                conversation_id: request.conversation_id,
+                questions: request.questions,
+                current_q: 0,
+                cursors: vec![0; n],
+                selected_options: vec![BTreeSet::new(); n],
+                custom_inputs: vec![InputBuffer::default(); n],
+                editing_custom: false,
+                reply_tx: Some(reply_tx),
+            };
+            self.pending_agent_questions.insert(matched_sid.clone(), pq);
+
+            if active_id.as_deref() == Some(matched_sid.as_str()) {
+                if matches!(self.modal, ModalState::None) {
+                    self.chat_selection = None;
+                    self.modal = ModalState::AgentQuestion {
+                        session_key: matched_sid,
+                    };
+                }
+            } else {
+                self.copy_toast = Some((
+                    Instant::now() + Duration::from_millis(2600),
+                    " ? 后台会话正在等待您的选择 ".into(),
+                ));
+            }
+        }
+    }
+
+    pub fn active_agent_question(&self) -> Option<&PendingAgentQuestion> {
+        let ModalState::AgentQuestion { session_key } = &self.modal else {
+            return None;
+        };
+        self.pending_agent_questions.get(session_key)
+    }
+
+    pub fn active_agent_question_mut(&mut self) -> Option<&mut PendingAgentQuestion> {
+        let ModalState::AgentQuestion { session_key } = &self.modal else {
+            return None;
+        };
+        self.pending_agent_questions.get_mut(session_key)
+    }
+
+    pub fn agent_question_step_cursor(&mut self, delta: isize) {
+        if let Some(pq) = self.active_agent_question_mut() {
+            let q = pq.current_q.min(pq.questions.len().saturating_sub(1));
+            let row_count = pq.questions[q].options.len() + 1;
+            let cur = pq.cursors[q].min(row_count.saturating_sub(1));
+            let next = (cur as isize + delta).clamp(0, row_count.saturating_sub(1) as isize) as usize;
+            pq.cursors[q] = next;
+            pq.editing_custom = false;
+        }
+    }
+
+    pub fn agent_question_switch_tab(&mut self, q_idx: usize) {
+        if let Some(pq) = self.active_agent_question_mut()
+            && q_idx < pq.questions.len()
+        {
+            pq.current_q = q_idx;
+            pq.editing_custom = false;
+        }
+    }
+
+    pub fn agent_question_step_tab(&mut self, delta: isize) {
+        if let Some(pq) = self.active_agent_question_mut()
+            && !pq.questions.is_empty()
+        {
+            let total = pq.questions.len() as isize;
+            let next = (pq.current_q as isize + delta).rem_euclid(total) as usize;
+            pq.current_q = next;
+            pq.editing_custom = false;
+        }
+    }
+
+    pub fn agent_question_toggle_or_select_row(&mut self, row_idx: usize) {
+        let mut entered_custom = false;
+        if let Some(pq) = self.active_agent_question_mut() {
+            let q = pq.current_q.min(pq.questions.len().saturating_sub(1));
+            let opt_len = pq.questions[q].options.len();
+            if row_idx > opt_len {
+                return;
+            }
+            pq.cursors[q] = row_idx;
+            if row_idx == opt_len {
+                pq.editing_custom = true;
+                entered_custom = true;
+            } else if pq.questions[q].is_multi_select {
+                pq.editing_custom = false;
+                if !pq.selected_options[q].remove(&row_idx) {
+                    pq.selected_options[q].insert(row_idx);
+                }
+            } else {
+                pq.editing_custom = false;
+                pq.selected_options[q].clear();
+                pq.selected_options[q].insert(row_idx);
+            }
+        }
+        if entered_custom {
+            self.note_user_input();
+        }
+    }
+
+    pub fn agent_question_confirm_or_advance(&mut self) -> bool {
+        let ModalState::AgentQuestion { session_key } = &self.modal else {
+            return false;
+        };
+        let key = session_key.clone();
+        let mut need_input_blink = false;
+        let mut should_submit = false;
+        if let Some(pq) = self.pending_agent_questions.get_mut(&key) {
+            let q = pq.current_q.min(pq.questions.len().saturating_sub(1));
+            let opt_len = pq.questions[q].options.len();
+            let cur = pq.cursors[q].min(opt_len);
+            if cur == opt_len && !pq.editing_custom && pq.custom_inputs[q].text.trim().is_empty()
+            {
+                pq.editing_custom = true;
+                need_input_blink = true;
+            } else {
+                if !pq.questions[q].is_multi_select
+                    && pq.selected_options[q].is_empty()
+                    && cur < opt_len
+                    && pq.custom_inputs[q].text.trim().is_empty()
+                {
+                    pq.selected_options[q].insert(cur);
+                }
+                if pq.current_q + 1 < pq.questions.len() {
+                    pq.current_q += 1;
+                    pq.editing_custom = false;
+                } else {
+                    should_submit = true;
+                }
+            }
+        }
+        if need_input_blink {
+            self.note_user_input();
+            return false;
+        }
+        if !should_submit {
+            return false;
+        }
+
+        if let Some(mut pq) = self.pending_agent_questions.remove(&key) {
+            let mut answers = Vec::with_capacity(pq.questions.len());
+            for (idx, item) in pq.questions.iter().enumerate() {
+                let custom = pq.custom_inputs[idx].text.trim().to_string();
+                let cur = pq.cursors[idx].min(item.options.len());
+                let mut selected: Vec<String> = Vec::new();
+                if item.is_multi_select {
+                    for &opt_idx in &pq.selected_options[idx] {
+                        if let Some(opt_txt) = item.options.get(opt_idx) {
+                            selected.push(opt_txt.clone());
+                        }
+                    }
+                    if !custom.is_empty() {
+                        selected.push(custom);
+                    }
+                } else if cur == item.options.len() && !custom.is_empty() {
+                    selected.push(custom);
+                } else if !pq.selected_options[idx].is_empty() {
+                    for &opt_idx in &pq.selected_options[idx] {
+                        if let Some(opt_txt) = item.options.get(opt_idx) {
+                            selected.push(opt_txt.clone());
+                        }
+                    }
+                } else if !custom.is_empty() {
+                    selected.push(custom);
+                } else if let Some(opt_txt) = item.options.get(cur) {
+                    selected.push(opt_txt.clone());
+                }
+                answers.push(AgentQuestionAnswer {
+                    question: item.question.clone(),
+                    selected,
+                });
+            }
+            if let Some(tx) = pq.reply_tx.take() {
+                let _ = tx.send(AskBridgeResponse {
+                    cancelled: false,
+                    answers,
+                });
+            }
+        }
+        self.modal = ModalState::None;
+        self.copy_toast = Some((
+            Instant::now() + Duration::from_millis(2200),
+            " ✓ 已提交选择，继续执行 ".into(),
+        ));
+        true
+    }
+
+    pub fn agent_question_cancel(&mut self) {
+        let ModalState::AgentQuestion { session_key } = &self.modal else {
+            return;
+        };
+        let key = session_key.clone();
+        if let Some(mut pq) = self.pending_agent_questions.remove(&key)
+            && let Some(tx) = pq.reply_tx.take()
+        {
+            let _ = tx.send(AskBridgeResponse {
+                cancelled: true,
+                answers: Vec::new(),
+            });
+        }
+        self.modal = ModalState::None;
+        self.copy_toast = Some((
+            Instant::now() + Duration::from_millis(2000),
+            " 已跳过本次提问 ".into(),
+        ));
     }
 
     pub fn scroll_help(&mut self, delta: i16) {

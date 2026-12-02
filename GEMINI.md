@@ -45,7 +45,8 @@
 cargo test && cargo clippy --all-targets -- -D warnings && python3 src/macos_shell.py --self-test && ./publish.sh && ~/.local/bin/antigravity --smoke-test
 ```
 
-## 6. 近期已完成功能记录（95 项单测已全部通过并发布）
+## 6. 近期已完成功能记录（97 项单测已全部通过并发布）
+- **模型 `ask_question` 交互选择弹窗**：通过内置 `--ask-hook-bridge` 子模式注册全局 `~/.gemini/config/hooks.json` 的 `PreToolUse` (`matcher: "ask_question"`) 钩子，经本进程专属 `$XDG_RUNTIME_DIR` Unix Socket 将 `agy` 调用 `ask_question` 桥接至 Ratatui 磨砂弹窗（支持单选/多选/多题分页/「其他」自定义输入/`Esc` 跳过），支持后台并行会话 `[?]` 提醒与切换自动弹出；无 `RATATUI_ANTICLI_ASK_SOCK` 环境变量时原生 `agy` 秒级直通 `allow`。
 - **顶部窗口控制与全局配置调整**：将 `[ MCP ]` 从顶部栏迁入左栏「全局配置」（6 行高度：`规则` / `技能` / `MCP` / `About Me`）；将「设置」按钮迁至底部状态栏用户名右侧为 `[  ]` 齿轮按钮；右上角保留 `[ CLI ]` 并改最小化/最大化(还原)/关闭为统一高度与配色的图标按钮 `[ 󰖰 ] [ 󰖯 ]/[ 󰖲 ] [ 󰖭 ]`（联动 `macos_shell.py` 窗口 IPC 与状态回写，避免最大化覆盖用户正常窗口尺寸）。
 - **归档虚拟文件夹与「移动到...」**：`ratatui_archived_sessions.json` 升级为向后兼容的 `ArchiveStore`；底部「归档」支持 `[+]` 与右键新建/重命名/删除虚拟文件夹，已归档会话右键菜单新增「移动到...」（可选归档根目录、已有虚拟文件夹或直接新建虚拟文件夹并移入）。
 - **修复主对话运行期间 `/btw` 侧问失败**：补全 `--dangerously-skip-permissions`、移除冲突的 `--disable-slash-commands`，补充瞬态 EOF 重试与 warning 级别 stderr 过滤。
