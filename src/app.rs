@@ -1,6 +1,6 @@
 use crate::markdown::{DocOutlineSection, parse_markdown_doc_sections};
 use crate::sessions::{
-    AgyTurnOutcome, AgyTurnRequest, AgyUpdateOutcome, BtwOutcome, BtwRequest,
+    AgyTurnOutcome, AgyTurnRequest, AgyUpdateOutcome, ArchiveStore, BtwOutcome, BtwRequest,
     CategorizedSkillEntry, CpuTickSample, DiscoveredAgyModel, ExecutionMode, FxRatesSnapshot,
     GLOBAL_RULES_TEMPLATE, HUMAN_PROFILE_TEMPLATE, InstalledSkillInfo, LiveTurnActivity,
     MemUsageSnapshot, ModelFamilySpec, NativeFileDialogOutcome, OrchestratorConfig, QuotaInfo,
@@ -14,7 +14,7 @@ use crate::sessions::{
     format_token_count, format_uploaded_file_token, generate_session_uuid,
     group_sessions_by_workspace_with_pins, has_real_conversation_db, init_picker_selection,
     is_orchestrator_model, is_quota_refresh_in_flight, is_session_locked_by_other_process,
-    launch_session_cli_in_default_terminal, load_archived_session_ids, load_collapsed_workspaces,
+    launch_session_cli_in_default_terminal, load_archive_store, load_collapsed_workspaces,
     load_custom_outline_labels, load_default_model, load_last_session_id,
     load_orchestrator_config, load_pinned_session_ids, load_quota_info, load_session_models,
     load_session_transcript, load_sessions_from_default_db, load_statusline_snapshot,
@@ -25,12 +25,11 @@ use crate::sessions::{
     read_proc_stat_cpu, remove_placeholder_session_in_storage, rename_artifact_on_disk,
     rename_session_in_storage, resolve_agy_binary, resolve_initial_session_index,
     run_agy_turn_cancellable, run_agy_update, run_btw_side_question_cancellable,
-    save_archived_session_ids, save_collapsed_workspaces, save_custom_outline_labels,
-    save_default_model, save_last_session_id, save_orchestrator_config, save_pinned_session_ids,
-    save_private_mode, save_session_models, save_today_todos, save_ui_settings,
-    save_window_dimensions, shutdown_all_persistent_agy_workers, split_model_and_tier,
-    store_discovered_models_cache, today_local_ymd_str, trigger_background_quota_refresh,
-    validate_artifact_filename,
+    save_archive_store, save_collapsed_workspaces, save_custom_outline_labels, save_default_model,
+    save_last_session_id, save_orchestrator_config, save_pinned_session_ids, save_private_mode,
+    save_session_models, save_today_todos, save_ui_settings, save_window_dimensions,
+    shutdown_all_persistent_agy_workers, split_model_and_tier, store_discovered_models_cache,
+    today_local_ymd_str, trigger_background_quota_refresh, validate_artifact_filename,
 };
 use crate::theme::{FONT_OPTIONS, FONT_SIZE_OPTIONS, Theme, ThemePreset};
 use ratatui::layout::Rect;
@@ -440,11 +439,69 @@ impl WorkspaceMenuAction {
     }
 }
 
+/// Visual row inside the docked bottom「归档」virtual folder tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveTreeRow {
+    FolderHeader {
+        folder_name: String,
+        count: usize,
+        collapsed: bool,
+        contains_active: bool,
+    },
+    SessionLeaf {
+        session_idx: usize,
+        folder_name: Option<String>,
+        is_last_in_group: bool,
+    },
+}
+
+/// Right-click menu actions on the docked bottom `归档` header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveHeaderMenuAction {
+    CreateFolder,
+    ToggleExpand(bool),
+}
+
+impl ArchiveHeaderMenuAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CreateFolder => "新建虚拟文件夹",
+            Self::ToggleExpand(true) => "折叠归档",
+            Self::ToggleExpand(false) => "展开归档",
+        }
+    }
+}
+
+/// Right-click menu actions on a virtual folder inside `归档`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveFolderMenuAction {
+    Rename,
+    Delete,
+}
+
+impl ArchiveFolderMenuAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rename => "重命名文件夹",
+            Self::Delete => "删除文件夹",
+        }
+    }
+}
+
+/// Target choices in the「移动到...」sub-menu for an archived session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveMoveTarget {
+    ArchiveRoot,
+    ExistingFolder(String),
+    CreateNewFolder,
+}
+
 /// Right-click menu actions on an individual session row in the left tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionMenuAction {
     Rename,
     TogglePin(bool),
+    MoveToArchiveFolder,
     ToggleArchive(bool),
     TogglePrivate(bool),
     Delete,
@@ -456,6 +513,7 @@ impl SessionMenuAction {
             Self::Rename => "重命名会话",
             Self::TogglePin(true) => "取消置顶",
             Self::TogglePin(false) => "置顶会话",
+            Self::MoveToArchiveFolder => "移动到...",
             Self::ToggleArchive(true) => "取消归档",
             Self::ToggleArchive(false) => "归档会话",
             Self::TogglePrivate(true) => "关闭私密模式",
@@ -536,11 +594,12 @@ impl LeftBottomTab {
     }
 }
 
-/// Clickable entries in the left-top global configuration card (`规则` / `技能` / `About Me`).
+/// Clickable entries in the left-top global configuration card (`规则` / `技能` / `MCP` / `About Me`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopConfigItem {
     Rules,
     Skills,
+    Mcp,
     AboutMe,
 }
 
@@ -877,6 +936,36 @@ pub enum ModalState {
         anchor_y: u16,
         items: Vec<SessionMenuAction>,
         selected: usize,
+    },
+    ArchiveHeaderContextMenu {
+        anchor_x: u16,
+        anchor_y: u16,
+        items: Vec<ArchiveHeaderMenuAction>,
+        selected: usize,
+    },
+    ArchiveFolderContextMenu {
+        folder_name: String,
+        anchor_x: u16,
+        anchor_y: u16,
+        items: Vec<ArchiveFolderMenuAction>,
+        selected: usize,
+    },
+    MoveArchiveSessionMenu {
+        session_id: String,
+        anchor_x: u16,
+        anchor_y: u16,
+        items: Vec<ArchiveMoveTarget>,
+        selected: usize,
+    },
+    CreateArchiveFolder {
+        move_session_id: Option<String>,
+        input: InputBuffer,
+        error: Option<String>,
+    },
+    RenameArchiveFolder {
+        old_name: String,
+        input: InputBuffer,
+        error: Option<String>,
     },
     RightFileContextMenu {
         file_idx: usize,
@@ -1469,10 +1558,12 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
 pub struct HitZones {
     pub settings_btn: Option<Rect>,
     pub cli_btn: Option<Rect>,
-    pub mcp_btn: Option<Rect>,
+    pub minimize_btn: Option<Rect>,
+    pub maximize_btn: Option<Rect>,
     pub quit_btn: Option<Rect>,
     pub sidebar_inner: Option<Rect>,
     pub sidebar_archive_header: Option<Rect>,
+    pub sidebar_archive_add_folder_btn: Option<Rect>,
     pub sidebar_archive_list: Option<Rect>,
     pub sidebar_search_btn: Option<Rect>,
     pub add_workspace_btn: Option<Rect>,
@@ -1503,6 +1594,7 @@ pub struct HitZones {
     pub left_bottom_schedules_tab: Option<Rect>,
     pub top_config_rules_row: Option<Rect>,
     pub top_config_skills_row: Option<Rect>,
+    pub top_config_mcp_row: Option<Rect>,
     pub top_config_about_me_row: Option<Rect>,
     pub todo_list_inner: Option<Rect>,
     pub todo_scrollbar: Option<Rect>,
@@ -1622,6 +1714,9 @@ pub struct App {
     pub sessions: Vec<SessionItem>,
     pub pinned_ids: HashSet<String>,
     pub archived_ids: HashSet<String>,
+    pub archive_folders: Vec<String>,
+    pub archived_session_folders: HashMap<String, String>,
+    pub collapsed_archive_folders: HashSet<String>,
     pub private_session_ids: HashSet<String>,
     pub private_workspaces: HashSet<String>,
     pub selected_session: usize,
@@ -1631,6 +1726,7 @@ pub struct App {
     pub sidebar_search_query: InputBuffer,
     pub sidebar_tree_rows: Vec<SidebarTreeRow>,
     pub archived_tree_indices: Vec<usize>,
+    pub archive_tree_rows: Vec<ArchiveTreeRow>,
     pub session_list_state: ListState,
     pub sidebar_scroll_offset: usize,
     pub archive_scroll_offset: usize,
@@ -1714,6 +1810,10 @@ pub struct App {
     pub anim_started_at: Instant,
     pub window_dims: WindowDimensions,
     pub window_move_offset: (i32, i32),
+    pub window_maximized: bool,
+    pub window_action_seq: u64,
+    pub last_window_action: Option<&'static str>,
+    last_synced_window_state: String,
     last_kb_resize_at: Option<Instant>,
     boot_time: Instant,
     last_input_at: Instant,
@@ -1751,11 +1851,15 @@ impl App {
         let status_snap = load_statusline_snapshot();
         let quota = status_snap.quota;
         let pinned_ids = load_pinned_session_ids();
-        let archived_ids = if cfg!(test) {
-            HashSet::new()
+        let archive_store = if cfg!(test) {
+            ArchiveStore::default()
         } else {
-            load_archived_session_ids()
+            load_archive_store()
         };
+        let archived_ids: HashSet<String> = archive_store.archived_ids.into_iter().collect();
+        let archive_folders = archive_store.folders;
+        let archived_session_folders: HashMap<String, String> =
+            archive_store.session_folders.into_iter().collect();
         #[cfg(not(test))]
         let (private_session_ids, private_workspaces) = crate::sessions::load_private_mode();
         #[cfg(test)]
@@ -1869,6 +1973,9 @@ impl App {
             sessions,
             pinned_ids,
             archived_ids,
+            archive_folders,
+            archived_session_folders,
+            collapsed_archive_folders: HashSet::new(),
             private_session_ids,
             private_workspaces,
             selected_session,
@@ -1882,6 +1989,7 @@ impl App {
             sidebar_search_query: InputBuffer::default(),
             sidebar_tree_rows: Vec::new(),
             archived_tree_indices: Vec::new(),
+            archive_tree_rows: Vec::new(),
             session_list_state: ListState::default(),
             sidebar_scroll_offset: 0,
             archive_scroll_offset: 0,
@@ -1966,6 +2074,10 @@ impl App {
             anim_started_at: now,
             window_dims: load_window_dimensions_or_default(),
             window_move_offset: (0, 0),
+            window_maximized: false,
+            window_action_seq: 0,
+            last_window_action: None,
+            last_synced_window_state: String::new(),
             last_kb_resize_at: None,
             boot_time: now,
             last_input_at: now - Duration::from_secs(2),
@@ -2513,6 +2625,7 @@ impl App {
     pub fn rebuild_sidebar_tree(&mut self) {
         self.sidebar_tree_rows.clear();
         self.archived_tree_indices.clear();
+        self.archive_tree_rows.clear();
         if self.sessions.is_empty() {
             self.session_list_state.select(None);
             self.archive_scroll_offset = 0;
@@ -2552,9 +2665,67 @@ impl App {
                 .then_with(|| b.updated_at.cmp(&a.updated_at))
                 .then_with(|| a_idx.cmp(&b_idx))
         });
+
+        let valid_folders: HashSet<&str> =
+            self.archive_folders.iter().map(String::as_str).collect();
+        let mut folder_buckets: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut root_sessions: Vec<usize> = Vec::new();
+        for &idx in &self.archived_tree_indices {
+            let sid = &self.sessions[idx].id;
+            if let Some(folder_name) = self.archived_session_folders.get(sid)
+                && valid_folders.contains(folder_name.as_str())
+            {
+                folder_buckets
+                    .entry(folder_name.clone())
+                    .or_default()
+                    .push(idx);
+            } else {
+                root_sessions.push(idx);
+            }
+        }
+
+        for folder_name in self.archive_folders.clone() {
+            let indices = folder_buckets.remove(&folder_name).unwrap_or_default();
+            if searching && indices.is_empty() {
+                continue;
+            }
+            let collapsed = if searching {
+                false
+            } else {
+                self.collapsed_archive_folders.contains(&folder_name)
+            };
+            let contains_active = indices.contains(&self.selected_session);
+            let count = indices.len();
+            self.archive_tree_rows.push(ArchiveTreeRow::FolderHeader {
+                folder_name: folder_name.clone(),
+                count,
+                collapsed,
+                contains_active,
+            });
+            if !collapsed {
+                let len = indices.len();
+                for (pos, session_idx) in indices.into_iter().enumerate() {
+                    self.archive_tree_rows.push(ArchiveTreeRow::SessionLeaf {
+                        session_idx,
+                        folder_name: Some(folder_name.clone()),
+                        is_last_in_group: pos + 1 == len,
+                    });
+                }
+            }
+        }
+
+        let root_len = root_sessions.len();
+        for (pos, session_idx) in root_sessions.into_iter().enumerate() {
+            self.archive_tree_rows.push(ArchiveTreeRow::SessionLeaf {
+                session_idx,
+                folder_name: None,
+                is_last_in_group: pos + 1 == root_len,
+            });
+        }
+
         self.archive_scroll_offset = self
             .archive_scroll_offset
-            .min(self.archived_tree_indices.len().saturating_sub(1));
+            .min(self.archive_tree_rows.len().saturating_sub(1));
 
         if groups.is_empty() {
             self.session_list_state.select(None);
@@ -2635,13 +2806,21 @@ impl App {
         }
     }
 
+    pub fn toggle_archive_folder_collapse(&mut self, folder_name: &str) {
+        if !self.collapsed_archive_folders.remove(folder_name) {
+            self.collapsed_archive_folders
+                .insert(folder_name.to_string());
+        }
+        self.rebuild_sidebar_tree();
+    }
+
     pub fn scroll_archive_up(&mut self, lines: usize) {
         self.archive_scroll_offset = self.archive_scroll_offset.saturating_sub(lines);
     }
 
     pub fn scroll_archive_down(&mut self, lines: usize, visible_h: usize) {
         let max_s = self
-            .archived_tree_indices
+            .archive_tree_rows
             .len()
             .saturating_sub(visible_h.max(1));
         self.archive_scroll_offset = self.archive_scroll_offset.saturating_add(lines).min(max_s);
@@ -2703,9 +2882,13 @@ impl App {
 
     pub fn select_session_index(&mut self, idx: usize) {
         if idx < self.sessions.len() {
-            let is_archived = self.archived_ids.contains(&self.sessions[idx].id);
+            let sid = self.sessions[idx].id.clone();
+            let is_archived = self.archived_ids.contains(&sid);
             if is_archived {
                 self.archive_collapsed = false;
+                if let Some(folder) = self.archived_session_folders.get(&sid).cloned() {
+                    self.collapsed_archive_folders.remove(&folder);
+                }
             } else {
                 let ws = self.sessions[idx].workspace.clone();
                 if self.collapsed_workspaces.remove(&ws) {
@@ -2736,7 +2919,11 @@ impl App {
             .map(|(idx, _)| idx)
             .collect();
         if !self.archive_collapsed || searching {
-            visible.extend(self.archived_tree_indices.iter().copied());
+            for row in &self.archive_tree_rows {
+                if let ArchiveTreeRow::SessionLeaf { session_idx, .. } = row {
+                    visible.push(*session_idx);
+                }
+            }
         }
         visible
     }
@@ -2750,7 +2937,12 @@ impl App {
             // If all workspaces were collapsed, uncollapse active workspace/archive
             if let Some(s) = self.active_session() {
                 if self.is_session_archived(&s.id) {
+                    let sid = s.id.clone();
                     self.archive_collapsed = false;
+                    if let Some(folder) = self.archived_session_folders.get(&sid).cloned() {
+                        self.collapsed_archive_folders.remove(&folder);
+                    }
+                    self.rebuild_sidebar_tree();
                 } else {
                     let ws = s.workspace.clone();
                     self.collapsed_workspaces.remove(&ws);
@@ -2779,7 +2971,12 @@ impl App {
         if visible.is_empty() {
             if let Some(s) = self.active_session() {
                 if self.is_session_archived(&s.id) {
+                    let sid = s.id.clone();
                     self.archive_collapsed = false;
+                    if let Some(folder) = self.archived_session_folders.get(&sid).cloned() {
+                        self.collapsed_archive_folders.remove(&folder);
+                    }
+                    self.rebuild_sidebar_tree();
                 } else {
                     let ws = s.workspace.clone();
                     self.collapsed_workspaces.remove(&ws);
@@ -2854,6 +3051,8 @@ impl App {
 
     /// Periodic tick for polling live `agy` background turns, `transcript.jsonl`, right-panel files, and toasts.
     pub fn on_tick(&mut self) {
+        self.poll_host_window_state();
+
         if self
             .copy_toast
             .as_ref()
@@ -3326,9 +3525,13 @@ impl App {
             }
             if self.archived_ids.remove(&outcome.requested_session_id) {
                 self.archived_ids.insert(target_id.clone());
-                if self.live_backend {
-                    let _ = save_archived_session_ids(&self.archived_ids);
+                if let Some(folder) = self
+                    .archived_session_folders
+                    .remove(&outcome.requested_session_id)
+                {
+                    self.archived_session_folders.insert(target_id.clone(), folder);
                 }
+                self.persist_archive_store(self.live_backend);
             }
             if self.private_session_ids.remove(&outcome.requested_session_id) {
                 self.private_session_ids.insert(target_id.clone());
@@ -4312,7 +4515,10 @@ impl App {
             let (ps, pw) = crate::sessions::load_private_mode();
             self.private_session_ids = ps;
             self.private_workspaces = pw;
-            self.archived_ids = load_archived_session_ids();
+            let archive_store = load_archive_store();
+            self.archived_ids = archive_store.archived_ids.into_iter().collect();
+            self.archive_folders = archive_store.folders;
+            self.archived_session_folders = archive_store.session_folders.into_iter().collect();
             self.session_models = load_session_models();
         }
         self.sessions =
@@ -4389,6 +4595,22 @@ impl App {
         self.modal = ModalState::ConfirmDeleteSession { session_id, title };
     }
 
+    fn persist_archive_store(&self, persist: bool) {
+        if !persist {
+            return;
+        }
+        let store = ArchiveStore {
+            archived_ids: self.archived_ids.iter().cloned().collect(),
+            folders: self.archive_folders.clone(),
+            session_folders: self
+                .archived_session_folders
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        };
+        let _ = save_archive_store(&store);
+    }
+
     pub fn open_session_context_menu(
         &mut self,
         session_idx: usize,
@@ -4401,18 +4623,22 @@ impl App {
             let archived = self.is_session_archived(&s.id);
             let is_priv = self.is_session_private(s);
             let display_title = self.display_session_title(s);
+            let mut items = vec![
+                SessionMenuAction::Rename,
+                SessionMenuAction::TogglePin(pinned),
+            ];
+            if archived {
+                items.push(SessionMenuAction::MoveToArchiveFolder);
+            }
+            items.push(SessionMenuAction::ToggleArchive(archived));
+            items.push(SessionMenuAction::TogglePrivate(is_priv));
+            items.push(SessionMenuAction::Delete);
             self.modal = ModalState::SessionContextMenu {
                 session_id: s.id.clone(),
                 session_title: display_title,
                 anchor_x,
                 anchor_y,
-                items: vec![
-                    SessionMenuAction::Rename,
-                    SessionMenuAction::TogglePin(pinned),
-                    SessionMenuAction::ToggleArchive(archived),
-                    SessionMenuAction::TogglePrivate(is_priv),
-                    SessionMenuAction::Delete,
-                ],
+                items,
                 selected: 0,
             };
         }
@@ -4423,6 +4649,7 @@ impl App {
         session_id: String,
         session_title: String,
         action: SessionMenuAction,
+        anchor: (u16, u16),
         persist: bool,
     ) {
         match action {
@@ -4444,6 +4671,9 @@ impl App {
             SessionMenuAction::TogglePin(_) => {
                 self.toggle_pin_session(&session_id, persist);
             }
+            SessionMenuAction::MoveToArchiveFolder => {
+                self.open_move_archive_session_menu(session_id, anchor.0, anchor.1);
+            }
             SessionMenuAction::ToggleArchive(_) => {
                 self.toggle_archive_session(&session_id, persist);
             }
@@ -4456,14 +4686,13 @@ impl App {
 
     pub fn toggle_archive_session(&mut self, session_id: &str, persist: bool) -> bool {
         let now_archived = if self.archived_ids.remove(session_id) {
+            self.archived_session_folders.remove(session_id);
             false
         } else {
             self.archived_ids.insert(session_id.to_string());
             true
         };
-        if persist {
-            let _ = save_archived_session_ids(&self.archived_ids);
-        }
+        self.persist_archive_store(persist);
         if !now_archived
             && let Some(ws) = self
                 .sessions
@@ -4482,6 +4711,278 @@ impl App {
         };
         self.copy_toast = Some((Instant::now() + Duration::from_millis(2200), msg.into()));
         now_archived
+    }
+
+    pub fn open_archive_header_context_menu(&mut self, anchor_x: u16, anchor_y: u16) {
+        self.chat_selection = None;
+        self.modal = ModalState::ArchiveHeaderContextMenu {
+            anchor_x,
+            anchor_y,
+            items: vec![
+                ArchiveHeaderMenuAction::CreateFolder,
+                ArchiveHeaderMenuAction::ToggleExpand(!self.archive_collapsed),
+            ],
+            selected: 0,
+        };
+    }
+
+    pub fn execute_archive_header_menu_action(&mut self, action: ArchiveHeaderMenuAction) {
+        match action {
+            ArchiveHeaderMenuAction::CreateFolder => self.open_create_archive_folder_modal(None),
+            ArchiveHeaderMenuAction::ToggleExpand(_) => self.toggle_archive_collapse(),
+        }
+    }
+
+    pub fn open_archive_folder_context_menu(
+        &mut self,
+        folder_name: String,
+        anchor_x: u16,
+        anchor_y: u16,
+    ) {
+        self.chat_selection = None;
+        self.modal = ModalState::ArchiveFolderContextMenu {
+            folder_name,
+            anchor_x,
+            anchor_y,
+            items: vec![
+                ArchiveFolderMenuAction::Rename,
+                ArchiveFolderMenuAction::Delete,
+            ],
+            selected: 0,
+        };
+    }
+
+    pub fn execute_archive_folder_menu_action(
+        &mut self,
+        folder_name: String,
+        action: ArchiveFolderMenuAction,
+        persist: bool,
+    ) {
+        match action {
+            ArchiveFolderMenuAction::Rename => self.open_rename_archive_folder_modal(folder_name),
+            ArchiveFolderMenuAction::Delete => self.delete_archive_folder(&folder_name, persist),
+        }
+    }
+
+    pub fn open_move_archive_session_menu(
+        &mut self,
+        session_id: String,
+        anchor_x: u16,
+        anchor_y: u16,
+    ) {
+        if !self.archived_ids.contains(&session_id) {
+            return;
+        }
+        self.chat_selection = None;
+        let mut items = Vec::new();
+        if self.archived_session_folders.contains_key(&session_id) {
+            items.push(ArchiveMoveTarget::ArchiveRoot);
+        }
+        for f in &self.archive_folders {
+            items.push(ArchiveMoveTarget::ExistingFolder(f.clone()));
+        }
+        items.push(ArchiveMoveTarget::CreateNewFolder);
+        self.modal = ModalState::MoveArchiveSessionMenu {
+            session_id,
+            anchor_x,
+            anchor_y,
+            items,
+            selected: 0,
+        };
+    }
+
+    pub fn execute_move_archive_session_target(
+        &mut self,
+        session_id: String,
+        target: ArchiveMoveTarget,
+        persist: bool,
+    ) {
+        match target {
+            ArchiveMoveTarget::ArchiveRoot => {
+                let _ = self.move_archived_session_to_folder(&session_id, None, persist);
+            }
+            ArchiveMoveTarget::ExistingFolder(folder) => {
+                let _ = self.move_archived_session_to_folder(&session_id, Some(&folder), persist);
+            }
+            ArchiveMoveTarget::CreateNewFolder => {
+                self.open_create_archive_folder_modal(Some(session_id));
+            }
+        }
+    }
+
+    pub fn move_archived_session_to_folder(
+        &mut self,
+        session_id: &str,
+        folder: Option<&str>,
+        persist: bool,
+    ) -> bool {
+        if !self.archived_ids.contains(session_id) {
+            return false;
+        }
+        match folder.map(str::trim).filter(|f| !f.is_empty()) {
+            Some(f) => {
+                if !self.archive_folders.iter().any(|existing| existing == f) {
+                    self.archive_folders.push(f.to_string());
+                }
+                if self
+                    .archived_session_folders
+                    .get(session_id)
+                    .is_some_and(|cur| cur == f)
+                {
+                    self.copy_toast = Some((
+                        Instant::now() + Duration::from_millis(1800),
+                        " 该会话已在此文件夹中 ".into(),
+                    ));
+                    return false;
+                }
+                self.archived_session_folders
+                    .insert(session_id.to_string(), f.to_string());
+                self.archive_collapsed = false;
+                self.collapsed_archive_folders.remove(f);
+                self.persist_archive_store(persist);
+                self.rebuild_sidebar_tree();
+                self.copy_toast = Some((
+                    Instant::now() + Duration::from_millis(2200),
+                    format!(" ✓ 已移动至「{f}」 "),
+                ));
+                true
+            }
+            None => {
+                if self.archived_session_folders.remove(session_id).is_none() {
+                    return false;
+                }
+                self.archive_collapsed = false;
+                self.persist_archive_store(persist);
+                self.rebuild_sidebar_tree();
+                self.copy_toast = Some((
+                    Instant::now() + Duration::from_millis(2200),
+                    " ✓ 已移回归档根目录 ".into(),
+                ));
+                true
+            }
+        }
+    }
+
+    pub fn open_create_archive_folder_modal(&mut self, move_session_id: Option<String>) {
+        self.chat_selection = None;
+        self.note_user_input();
+        self.modal = ModalState::CreateArchiveFolder {
+            move_session_id,
+            input: InputBuffer::default(),
+            error: None,
+        };
+    }
+
+    pub fn confirm_create_archive_folder_modal(&mut self, persist: bool) -> bool {
+        let ModalState::CreateArchiveFolder {
+            move_session_id,
+            input,
+            error,
+        } = &mut self.modal
+        else {
+            return false;
+        };
+        let name = input.text.trim().to_string();
+        if name.is_empty() {
+            *error = Some("文件夹名称不能为空".to_string());
+            return false;
+        }
+        if self.archive_folders.iter().any(|f| f == &name) {
+            *error = Some("已存在同名虚拟文件夹".to_string());
+            return false;
+        }
+        let move_sid = move_session_id.clone();
+        self.archive_folders.push(name.clone());
+        self.archive_collapsed = false;
+        self.collapsed_archive_folders.remove(&name);
+        let moved = if let Some(sid) = move_sid
+            && self.archived_ids.contains(&sid)
+        {
+            self.archived_session_folders.insert(sid, name.clone());
+            true
+        } else {
+            false
+        };
+        self.persist_archive_store(persist);
+        self.rebuild_sidebar_tree();
+        self.close_modal();
+        let msg = if moved {
+            format!(" ✓ 已创建「{name}」并移入会话 ")
+        } else {
+            format!(" ✓ 已新建归档文件夹「{name}」 ")
+        };
+        self.copy_toast = Some((Instant::now() + Duration::from_millis(2200), msg));
+        true
+    }
+
+    pub fn open_rename_archive_folder_modal(&mut self, old_name: String) {
+        self.chat_selection = None;
+        self.note_user_input();
+        let input = InputBuffer::from_text(&old_name);
+        self.modal = ModalState::RenameArchiveFolder {
+            old_name,
+            input,
+            error: None,
+        };
+    }
+
+    pub fn confirm_rename_archive_folder_modal(&mut self, persist: bool) -> bool {
+        let ModalState::RenameArchiveFolder {
+            old_name,
+            input,
+            error,
+        } = &mut self.modal
+        else {
+            return false;
+        };
+        let new_name = input.text.trim().to_string();
+        if new_name.is_empty() {
+            *error = Some("文件夹名称不能为空".to_string());
+            return false;
+        }
+        let old_name = old_name.clone();
+        if new_name == old_name {
+            self.close_modal();
+            return true;
+        }
+        if self.archive_folders.iter().any(|f| f == &new_name) {
+            *error = Some("已存在同名虚拟文件夹".to_string());
+            return false;
+        }
+        if let Some(slot) = self.archive_folders.iter_mut().find(|f| **f == old_name) {
+            *slot = new_name.clone();
+        } else {
+            self.archive_folders.push(new_name.clone());
+        }
+        for folder_val in self.archived_session_folders.values_mut() {
+            if *folder_val == old_name {
+                *folder_val = new_name.clone();
+            }
+        }
+        if self.collapsed_archive_folders.remove(&old_name) {
+            self.collapsed_archive_folders.insert(new_name.clone());
+        }
+        self.persist_archive_store(persist);
+        self.rebuild_sidebar_tree();
+        self.close_modal();
+        self.copy_toast = Some((
+            Instant::now() + Duration::from_millis(2200),
+            format!(" ✓ 已重命名为「{new_name}」 "),
+        ));
+        true
+    }
+
+    pub fn delete_archive_folder(&mut self, folder_name: &str, persist: bool) {
+        self.archive_folders.retain(|f| f != folder_name);
+        self.collapsed_archive_folders.remove(folder_name);
+        self.archived_session_folders
+            .retain(|_, v| v != folder_name);
+        self.persist_archive_store(persist);
+        self.rebuild_sidebar_tree();
+        self.copy_toast = Some((
+            Instant::now() + Duration::from_millis(2200),
+            " ✓ 已删除虚拟文件夹，会话已移回归档根目录 ".into(),
+        ));
     }
 
     pub fn toggle_session_private(&mut self, session_id: &str, persist: bool) -> bool {
@@ -4836,6 +5337,10 @@ impl App {
                 };
                 true
             }
+            TopConfigItem::Mcp => {
+                self.open_mcp_placeholder();
+                true
+            }
         }
     }
 
@@ -4855,7 +5360,7 @@ impl App {
         let toast = match item {
             TopConfigItem::Rules => " ✓ 已打开源文件编辑：GEMINI.md ",
             TopConfigItem::AboutMe => " ✓ 已打开源文件编辑：HUMAN.md ",
-            TopConfigItem::Skills => " ✓ 已打开源文件编辑 ",
+            TopConfigItem::Skills | TopConfigItem::Mcp => " ✓ 已打开源文件编辑 ",
         };
         self.copy_toast = Some((
             Instant::now() + Duration::from_millis(2400),
@@ -5184,8 +5689,10 @@ impl App {
         if self.pinned_ids.remove(session_id) && persist {
             let _ = save_pinned_session_ids(&self.pinned_ids);
         }
-        if self.archived_ids.remove(session_id) && persist {
-            let _ = save_archived_session_ids(&self.archived_ids);
+        let removed_archive = self.archived_ids.remove(session_id);
+        let removed_folder = self.archived_session_folders.remove(session_id).is_some();
+        if removed_archive || removed_folder {
+            self.persist_archive_store(persist);
         }
         if self.private_session_ids.remove(session_id) && persist {
             let _ = save_private_mode(&self.private_session_ids, &self.private_workspaces);
@@ -6150,6 +6657,50 @@ impl App {
         }
     }
 
+    pub fn trigger_window_minimize(&mut self, persist: bool) {
+        self.last_window_action = Some("minimize");
+        self.window_action_seq = self.window_action_seq.saturating_add(1);
+        if persist && !cfg!(test) {
+            emit_host_window_action("minimize", self.window_action_seq, self.window_maximized);
+        }
+    }
+
+    pub fn trigger_window_toggle_maximize(&mut self, persist: bool) {
+        self.window_maximized = !self.window_maximized;
+        self.last_window_action = Some("toggle_maximize");
+        self.window_action_seq = self.window_action_seq.saturating_add(1);
+        if persist && !cfg!(test) {
+            emit_host_window_action(
+                "toggle_maximize",
+                self.window_action_seq,
+                self.window_maximized,
+            );
+        }
+    }
+
+    pub fn poll_host_window_state(&mut self) {
+        if cfg!(test) || !self.live_backend {
+            return;
+        }
+        let Some(path) =
+            std::env::var_os("RATATUI_ANTICLI_WINDOW_STATE_FILE").filter(|v| !v.is_empty())
+        else {
+            return;
+        };
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return;
+        };
+        if raw == self.last_synced_window_state {
+            return;
+        }
+        self.last_synced_window_state = raw.clone();
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(maximized) = val.get("maximized").and_then(|v| v.as_bool())
+        {
+            self.window_maximized = maximized;
+        }
+    }
+
     /// Records OS window resize (e.g. mouse border drag) once transient keyboard resize settles.
     pub fn on_terminal_resized(&mut self, cols: u16, lines: u16, persist: bool) {
         if self
@@ -6157,7 +6708,7 @@ impl App {
             .is_none_or(|t| t.elapsed() >= Duration::from_millis(260))
         {
             self.window_dims = WindowDimensions::clamped(cols, lines);
-            if persist {
+            if persist && !self.window_maximized {
                 let _ = save_window_dimensions(self.window_dims);
             }
         }
@@ -7765,6 +8316,39 @@ fn workspace_parent_and_base(ws: &str) -> String {
     } else {
         base
     }
+}
+
+fn emit_host_window_action(action: &str, seq: u64, maximized: bool) {
+    if let Some(path) =
+        std::env::var_os("RATATUI_ANTICLI_WINDOW_ACTION_FILE").filter(|v| !v.is_empty())
+    {
+        let target = PathBuf::from(path);
+        let tmp = target.with_extension("json.tmp");
+        let payload = serde_json::json!({
+            "seq": seq,
+            "action": action,
+        })
+        .to_string();
+        if std::fs::write(&tmp, payload.as_bytes()).is_ok() {
+            let _ = std::fs::rename(&tmp, &target);
+        }
+        return;
+    }
+
+    let csi = match action {
+        "minimize" => "\x1b[2t",
+        "toggle_maximize" => {
+            if maximized {
+                "\x1b[9;1t"
+            } else {
+                "\x1b[9;0t"
+            }
+        }
+        _ => return,
+    };
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(csi.as_bytes());
+    let _ = stdout.flush();
 }
 
 #[cfg(test)]

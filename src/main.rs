@@ -6,8 +6,8 @@ mod theme;
 mod ui;
 
 use app::{
-    App, InputBuffer, LeftBottomTab, ModalState, RightSidebarTab, SettingsTab, SidebarTreeRow,
-    SkillsFilterTab,
+    App, ArchiveTreeRow, InputBuffer, LeftBottomTab, ModalState, RightSidebarTab, SettingsTab,
+    SidebarTreeRow, SkillsFilterTab,
 };
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -342,7 +342,10 @@ fn handle_paste(app: &mut App, pasted: &str) {
             }
             app.note_user_input();
         }
-        ModalState::AddWorkspace { input, error } | ModalState::RenameArtifact { input, error, .. } => {
+        ModalState::AddWorkspace { input, error }
+        | ModalState::RenameArtifact { input, error, .. }
+        | ModalState::CreateArchiveFolder { input, error, .. }
+        | ModalState::RenameArchiveFolder { input, error, .. } => {
             for ch in pasted.chars().filter(|c| *c != '\r' && *c != '\n') {
                 input.insert_char(ch);
             }
@@ -523,6 +526,9 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                     | ModalState::RightFileContextMenu { .. }
                     | ModalState::WorkspaceContextMenu { .. }
                     | ModalState::SessionContextMenu { .. }
+                    | ModalState::ArchiveHeaderContextMenu { .. }
+                    | ModalState::ArchiveFolderContextMenu { .. }
+                    | ModalState::MoveArchiveSessionMenu { .. }
                     | ModalState::TodoContextMenu { .. }
                     | ModalState::ComposerContextMenu { .. }
                     | ModalState::OutlineContextMenu { .. }
@@ -577,12 +583,20 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                         }
                         None => {}
                     }
+                } else if rect_contains(app.hits.sidebar_archive_header, x, y) {
+                    app.open_archive_header_context_menu(x, y);
                 } else if let Some(arch_rect) = app.hits.sidebar_archive_list
                     && rect_contains(Some(arch_rect), x, y)
                 {
                     let idx_in_arch = app.archive_scroll_offset + (y - arch_rect.y) as usize;
-                    if let Some(&session_idx) = app.archived_tree_indices.get(idx_in_arch) {
-                        app.open_session_context_menu(session_idx, x, y);
+                    match app.archive_tree_rows.get(idx_in_arch).cloned() {
+                        Some(ArchiveTreeRow::FolderHeader { folder_name, .. }) => {
+                            app.open_archive_folder_context_menu(folder_name, x, y);
+                        }
+                        Some(ArchiveTreeRow::SessionLeaf { session_idx, .. }) => {
+                            app.open_session_context_menu(session_idx, x, y);
+                        }
+                        None => {}
                     }
                 }
             }
@@ -686,6 +700,20 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                 ModalState::RenameArtifact { .. } => {
                     if rect_contains(app.hits.modal_confirm_btn, x, y) {
                         let _ = app.confirm_rename_artifact_modal(persist);
+                    } else if rect_contains(app.hits.modal_cancel_btn, x, y) {
+                        app.close_modal();
+                    }
+                }
+                ModalState::CreateArchiveFolder { .. } => {
+                    if rect_contains(app.hits.modal_confirm_btn, x, y) {
+                        let _ = app.confirm_create_archive_folder_modal(persist);
+                    } else if rect_contains(app.hits.modal_cancel_btn, x, y) {
+                        app.close_modal();
+                    }
+                }
+                ModalState::RenameArchiveFolder { .. } => {
+                    if rect_contains(app.hits.modal_confirm_btn, x, y) {
+                        let _ = app.confirm_rename_archive_folder_modal(persist);
                     } else if rect_contains(app.hits.modal_cancel_btn, x, y) {
                         app.close_modal();
                     }
@@ -979,6 +1007,8 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                 ModalState::SessionContextMenu {
                     session_id,
                     session_title,
+                    anchor_x,
+                    anchor_y,
                     items,
                     ..
                 } => {
@@ -989,8 +1019,54 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                         if let Some(action) = items.get(idx).copied() {
                             let sid = session_id.clone();
                             let stitle = session_title.clone();
+                            let anchor = (*anchor_x, *anchor_y);
                             app.close_modal();
-                            app.execute_session_menu_action(sid, stitle, action, persist);
+                            app.execute_session_menu_action(sid, stitle, action, anchor, persist);
+                        }
+                    } else if !rect_contains(app.hits.context_menu_area, x, y) {
+                        app.close_modal();
+                    }
+                }
+                ModalState::ArchiveHeaderContextMenu { items, .. } => {
+                    if let Some(inner) = app.hits.context_menu_items_inner
+                        && rect_contains(Some(inner), x, y)
+                    {
+                        let idx = (y - inner.y) as usize;
+                        if let Some(action) = items.get(idx).copied() {
+                            app.close_modal();
+                            app.execute_archive_header_menu_action(action);
+                        }
+                    } else if !rect_contains(app.hits.context_menu_area, x, y) {
+                        app.close_modal();
+                    }
+                }
+                ModalState::ArchiveFolderContextMenu {
+                    folder_name, items, ..
+                } => {
+                    if let Some(inner) = app.hits.context_menu_items_inner
+                        && rect_contains(Some(inner), x, y)
+                    {
+                        let idx = (y - inner.y) as usize;
+                        if let Some(action) = items.get(idx).copied() {
+                            let fname = folder_name.clone();
+                            app.close_modal();
+                            app.execute_archive_folder_menu_action(fname, action, persist);
+                        }
+                    } else if !rect_contains(app.hits.context_menu_area, x, y) {
+                        app.close_modal();
+                    }
+                }
+                ModalState::MoveArchiveSessionMenu {
+                    session_id, items, ..
+                } => {
+                    if let Some(inner) = app.hits.context_menu_items_inner
+                        && rect_contains(Some(inner), x, y)
+                    {
+                        let idx = (y - inner.y) as usize;
+                        if let Some(target) = items.get(idx).cloned() {
+                            let sid = session_id.clone();
+                            app.close_modal();
+                            app.execute_move_archive_session_target(sid, target, persist);
                         }
                     } else if !rect_contains(app.hits.context_menu_area, x, y) {
                         app.close_modal();
@@ -1079,10 +1155,12 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                         app.chat_selection = None;
                     } else if rect_contains(app.hits.quit_btn, x, y) {
                         app.open_quit_confirm();
+                    } else if rect_contains(app.hits.maximize_btn, x, y) {
+                        app.trigger_window_toggle_maximize(persist);
+                    } else if rect_contains(app.hits.minimize_btn, x, y) {
+                        app.trigger_window_minimize(persist);
                     } else if rect_contains(app.hits.settings_btn, x, y) {
                         app.open_settings_modal();
-                    } else if rect_contains(app.hits.mcp_btn, x, y) {
-                        app.open_mcp_placeholder();
                     } else if rect_contains(app.hits.cli_btn, x, y) {
                         app.chat_selection = None;
                         let _ = app.open_active_session_in_cli(persist);
@@ -1125,6 +1203,9 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                         } else if rect_contains(app.hits.top_config_skills_row, x, y) {
                             let _ = app
                                 .open_top_config_item(crate::app::TopConfigItem::Skills, persist);
+                        } else if rect_contains(app.hits.top_config_mcp_row, x, y) {
+                            let _ =
+                                app.open_top_config_item(crate::app::TopConfigItem::Mcp, persist);
                         } else if rect_contains(app.hits.top_config_about_me_row, x, y) {
                             let _ = app
                                 .open_top_config_item(crate::app::TopConfigItem::AboutMe, persist);
@@ -1192,15 +1273,23 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                                     }
                                 }
                             }
+                        } else if rect_contains(app.hits.sidebar_archive_add_folder_btn, x, y) {
+                            app.open_create_archive_folder_modal(None);
                         } else if rect_contains(app.hits.sidebar_archive_header, x, y) {
                             app.toggle_archive_collapse();
                         } else if let Some(arch_rect) = app.hits.sidebar_archive_list
                             && rect_contains(Some(arch_rect), x, y)
                         {
                             let idx_in_arch = app.archive_scroll_offset + (y - arch_rect.y) as usize;
-                            if let Some(&session_idx) = app.archived_tree_indices.get(idx_in_arch) {
-                                app.select_session_index(session_idx);
-                                app.persist_active_session_if(persist);
+                            match app.archive_tree_rows.get(idx_in_arch).cloned() {
+                                Some(ArchiveTreeRow::FolderHeader { folder_name, .. }) => {
+                                    app.toggle_archive_folder_collapse(&folder_name);
+                                }
+                                Some(ArchiveTreeRow::SessionLeaf { session_idx, .. }) => {
+                                    app.select_session_index(session_idx);
+                                    app.persist_active_session_if(persist);
+                                }
+                                None => {}
                             }
                         } else if let Some(sb_rect) = app.hits.outline_scrollbar
                             && rect_contains(Some(sb_rect), x, y)
@@ -1432,6 +1521,36 @@ fn handle_key_with_persistence(app: &mut App, key: KeyEvent, persist: bool) {
             }
             return;
         }
+        ModalState::CreateArchiveFolder { input, error, .. } => {
+            match key.code {
+                KeyCode::Esc => app.close_modal(),
+                KeyCode::Enter => {
+                    let _ = app.confirm_create_archive_folder_modal(persist);
+                }
+                _ => {
+                    if edit_single_line_buffer(input, key) {
+                        *error = None;
+                        app.note_user_input();
+                    }
+                }
+            }
+            return;
+        }
+        ModalState::RenameArchiveFolder { input, error, .. } => {
+            match key.code {
+                KeyCode::Esc => app.close_modal(),
+                KeyCode::Enter => {
+                    let _ = app.confirm_rename_archive_folder_modal(persist);
+                }
+                _ => {
+                    if edit_single_line_buffer(input, key) {
+                        *error = None;
+                        app.note_user_input();
+                    }
+                }
+            }
+            return;
+        }
         ModalState::FilePicker { filter, .. } => {
             let vis_h = app
                 .hits
@@ -1552,6 +1671,61 @@ fn handle_key_with_persistence(app: &mut App, key: KeyEvent, persist: bool) {
         ModalState::SessionContextMenu {
             session_id,
             session_title,
+            anchor_x,
+            anchor_y,
+            items,
+            selected,
+        } => {
+            match key.code {
+                KeyCode::Esc => app.close_modal(),
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if *selected > 0 {
+                        *selected -= 1;
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if *selected + 1 < items.len() {
+                        *selected += 1;
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(act) = items.get(*selected).copied() {
+                        let sid = session_id.clone();
+                        let stitle = session_title.clone();
+                        let anchor = (*anchor_x, *anchor_y);
+                        app.close_modal();
+                        app.execute_session_menu_action(sid, stitle, act, anchor, persist);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        ModalState::ArchiveHeaderContextMenu { items, selected, .. } => {
+            match key.code {
+                KeyCode::Esc => app.close_modal(),
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if *selected > 0 {
+                        *selected -= 1;
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if *selected + 1 < items.len() {
+                        *selected += 1;
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(act) = items.get(*selected).copied() {
+                        app.close_modal();
+                        app.execute_archive_header_menu_action(act);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        ModalState::ArchiveFolderContextMenu {
+            folder_name,
             items,
             selected,
             ..
@@ -1570,10 +1744,38 @@ fn handle_key_with_persistence(app: &mut App, key: KeyEvent, persist: bool) {
                 }
                 KeyCode::Enter => {
                     if let Some(act) = items.get(*selected).copied() {
-                        let sid = session_id.clone();
-                        let stitle = session_title.clone();
+                        let fname = folder_name.clone();
                         app.close_modal();
-                        app.execute_session_menu_action(sid, stitle, act, persist);
+                        app.execute_archive_folder_menu_action(fname, act, persist);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        ModalState::MoveArchiveSessionMenu {
+            session_id,
+            items,
+            selected,
+            ..
+        } => {
+            match key.code {
+                KeyCode::Esc => app.close_modal(),
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if *selected > 0 {
+                        *selected -= 1;
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if *selected + 1 < items.len() {
+                        *selected += 1;
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(target) = items.get(*selected).cloned() {
+                        let sid = session_id.clone();
+                        app.close_modal();
+                        app.execute_move_archive_session_target(sid, target, persist);
                     }
                 }
                 _ => {}
@@ -3322,15 +3524,26 @@ mod tests {
             "对话大纲 should not display parentheses item count"
         );
         assert!(screen.contains("改动与产物("), "missing 改动与产物");
-        assert!(screen.contains("[ MCP ]"), "missing [ MCP ] button");
-        assert!(screen.contains("[ 设置 ]"), "missing [ 设置 ] button");
+        assert!(screen.contains("[ CLI ]"), "missing [ CLI ] button");
+        assert!(screen.contains("[ \u{F05B0} ]"), "missing minimize icon button");
+        assert!(screen.contains("[ \u{F05AF} ]"), "missing maximize icon button");
+        assert!(screen.contains("[ \u{F05AD} ]"), "missing close icon button");
+        assert!(screen.contains("[ \u{F013} ]"), "missing gear settings button");
+        assert!(!screen.contains("[ MCP ]"), "[ MCP ] should move out of top bar");
+        assert!(!screen.contains("[ 设置 ]"), "[ 设置 ] should become footer [ \u{F013} ]");
+        assert!(!screen.contains("[ 最小化 ]"), "[ 最小化 ] should become icon");
+        assert!(!screen.contains("[ 最大化 ]"), "[ 最大化 ] should become icon");
+        assert!(!screen.contains("[ 关闭 ]"), "[ 关闭 ] should become icon");
 
-        // Top-bar buttons must NOT have a gray `bg_surface` backing plate when inactive
-        let mcp_hit = app.hits.mcp_btn.expect("mcp_btn hit rect");
+        // Top-bar & footer buttons must NOT have a gray `bg_surface` backing plate when inactive
+        let min_hit = app.hits.minimize_btn.expect("minimize_btn hit rect");
+        let max_hit = app.hits.maximize_btn.expect("maximize_btn hit rect");
         let settings_hit = app.hits.settings_btn.expect("settings_btn hit rect");
-        assert_eq!(buf[(mcp_hit.x + 1, mcp_hit.y)].bg, app.theme.bg_panel);
-        assert_ne!(buf[(mcp_hit.x + 1, mcp_hit.y)].bg, app.theme.bg_surface);
-        assert_eq!(buf[(settings_hit.x + 1, settings_hit.y)].bg, app.theme.bg_panel);
+        assert_eq!(buf[(min_hit.x + 1, min_hit.y)].bg, app.theme.bg_panel);
+        assert_ne!(buf[(min_hit.x + 1, min_hit.y)].bg, app.theme.bg_surface);
+        assert_eq!(buf[(max_hit.x + 1, max_hit.y)].bg, app.theme.bg_panel);
+        assert_ne!(buf[(max_hit.x + 1, max_hit.y)].bg, app.theme.bg_surface);
+        assert_eq!(buf[(settings_hit.x + 1, settings_hit.y)].bg, app.theme.bg_base);
         assert_ne!(buf[(settings_hit.x + 1, settings_hit.y)].bg, app.theme.bg_surface);
 
         // 2. All bottom-right hints removed
@@ -3375,6 +3588,7 @@ mod tests {
         assert!(
             top_config_text.contains("规则")
                 && top_config_text.contains("技能")
+                && top_config_text.contains("MCP")
                 && top_config_text.contains("About Me"),
             "top_config_text={top_config_text}"
         );
@@ -3570,14 +3784,17 @@ mod tests {
         );
         assert!(matches!(app.modal, ModalState::None));
 
-        // 6. Clicking `[ MCP ]` opens centered McpPlaceholder modal and Esc closes it
-        let mcp_btn = app.hits.mcp_btn.expect("mcp_btn hit rect");
+        // 6. Clicking `MCP` inside left-top `全局配置` opens centered McpPlaceholder modal and Esc closes it
+        let mcp_row = app
+            .hits
+            .top_config_mcp_row
+            .expect("top_config_mcp_row hit rect");
         handle_mouse_with_persistence(
             &mut app,
             MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
-                column: mcp_btn.x + 1,
-                row: mcp_btn.y,
+                column: mcp_row.x + 2,
+                row: mcp_row.y,
                 modifiers: KeyModifiers::NONE,
             },
             false,
@@ -3733,10 +3950,10 @@ mod tests {
         assert_eq!(app.window_dims, initial_dims);
         assert!(app.input.text.is_empty());
 
-        // 4. `[ 关闭 ]` sits right of `[ 设置 ]` with bg == bg_panel, opens ConfirmQuit modal
+        // 4. `[×]` sits at top-right (above footer `[ ⚙ ]`) with bg == bg_panel, opens ConfirmQuit modal
         let settings_btn = app.hits.settings_btn.expect("settings_btn");
         let quit_btn = app.hits.quit_btn.expect("quit_btn");
-        assert!(quit_btn.x > settings_btn.x);
+        assert!(quit_btn.y < settings_btn.y);
         assert_eq!(t160.backend().buffer()[(quit_btn.x + 1, quit_btn.y)].bg, app.theme.bg_panel);
         assert_ne!(t160.backend().buffer()[(quit_btn.x + 1, quit_btn.y)].bg, app.theme.bg_surface);
 
@@ -4262,9 +4479,12 @@ mod tests {
             "footer={footer}"
         );
         assert!(
-            footer.trim_end().ends_with("tester.account@gmail.com"),
-            "expected right-aligned logged-in account in bottom-right corner: {footer}"
+            footer.trim_end().ends_with("tester.account@gmail.com [ \u{F013} ]"),
+            "expected right-aligned logged-in account followed by [ \u{F013} ] gear in bottom-right corner: {footer}"
         );
+        let settings_hit = app.hits.settings_btn.expect("footer settings_btn hit zone");
+        assert_eq!(settings_hit.y, 45);
+        assert!(footer.find("tester.account@gmail.com").unwrap() < settings_hit.x as usize);
 
         // Verify persist == false guard compiles and executes safely without touching real user state
         app.persist_active_session_if(false);
@@ -5888,23 +6108,36 @@ mod tests {
             assert_eq!(cur_idx, before_idx, "wheel {kind:?} must not switch models");
         }
 
-        // Top-right `[ CLI ]`, `[ MCP ]`, and `[ 设置 ]` labels share identical foreground color
+        // Top-right `[ CLI ]`, `[−]`, `[□ ]`, `[×]` and bottom-right `[ ⚙ ]` ordering and colors
         app.close_modal();
         terminal.draw(|f| ui::render(f, &mut app)).unwrap();
         let header_buf = terminal.backend().buffer();
         let cli_btn = app.hits.cli_btn.expect("cli_btn");
-        let mcp_btn = app.hits.mcp_btn.expect("mcp_btn");
+        let min_btn = app.hits.minimize_btn.expect("minimize_btn");
+        let max_btn = app.hits.maximize_btn.expect("maximize_btn");
+        let quit_btn = app.hits.quit_btn.expect("quit_btn");
         let settings_btn = app.hits.settings_btn.expect("settings_btn");
-        assert!(cli_btn.x < mcp_btn.x && mcp_btn.x < settings_btn.x);
+        assert!(
+            cli_btn.x < min_btn.x
+                && min_btn.x < max_btn.x
+                && max_btn.x < quit_btn.x
+                && cli_btn.y == quit_btn.y
+        );
+        assert!(settings_btn.y > quit_btn.y);
         assert_eq!(
             header_buf[(cli_btn.x + 2, cli_btn.y)].fg,
-            header_buf[(mcp_btn.x + 2, mcp_btn.y)].fg,
-            "[ CLI ] and [ MCP ] must share the same foreground color"
+            header_buf[(settings_btn.x + 2, settings_btn.y)].fg,
+            "[ CLI ] and [ \u{F013} ] must share the same foreground color"
         );
         assert_eq!(
-            header_buf[(mcp_btn.x + 2, mcp_btn.y)].fg,
-            header_buf[(settings_btn.x + 2, settings_btn.y)].fg,
-            "[ MCP ] and [ 设置 ] must share the same foreground color"
+            header_buf[(min_btn.x + 2, min_btn.y)].fg,
+            header_buf[(max_btn.x + 2, max_btn.y)].fg,
+            "minimize and maximize buttons must share the same foreground color"
+        );
+        assert_eq!(
+            header_buf[(max_btn.x + 2, max_btn.y)].fg,
+            header_buf[(quit_btn.x + 2, quit_btn.y)].fg,
+            "maximize and close buttons must share the same foreground color"
         );
 
         // Clicking `[ CLI ]` opens current session in default terminal (offline check with persist=false)
@@ -6568,6 +6801,9 @@ mod tests {
         assert!(app.input.text.is_empty());
 
         // 5. Heatmap weekday headers (`一..日`) and every `■` square share exact x columns!
+        // Pin a completed historical month (`2026-01`) so the assertion is deterministic on days 1..=27 of any month.
+        app.token_usage.daily_totals.insert("2026-01-15".to_string(), 120_000);
+        app.heatmap_month = Some((2026, 1));
         app.token_stats_tab = crate::app::TokenStatsTab::Heatmap;
         terminal.draw(|f| ui::render(f, &mut app)).unwrap();
         let stats_panel = app
@@ -7114,5 +7350,644 @@ mod tests {
         terminal.draw(|f| ui::render(f, &mut app)).unwrap();
         assert_eq!(app.custom_outline_label_for_active(1), None);
         assert_eq!(app.chat_cache.outline[1].summary, "原始第二轮提问");
+    }
+
+    #[test]
+    fn top_bar_window_controls_minimize_and_toggle_maximize_and_mcp_in_global_config() {
+        let backend = TestBackend::new(160, 42);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        let mut app = App::new();
+        app.live_backend = false;
+
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let cli_btn = app.hits.cli_btn.expect("cli_btn");
+        let min_btn = app.hits.minimize_btn.expect("minimize_btn");
+        let max_btn = app.hits.maximize_btn.expect("maximize_btn");
+        let quit_btn = app.hits.quit_btn.expect("quit_btn");
+        let settings_btn = app.hits.settings_btn.expect("settings_btn");
+        assert!(
+            cli_btn.x < min_btn.x
+                && min_btn.x < max_btn.x
+                && max_btn.x < quit_btn.x
+                && cli_btn.y == quit_btn.y
+        );
+        assert_eq!(settings_btn.y, 41);
+
+        let read_row = |b: &ratatui::buffer::Buffer, y: u16| -> String {
+            use unicode_width::UnicodeWidthStr;
+            let mut out = String::new();
+            let mut x = 0u16;
+            while x < b.area.width {
+                let sym = b[(x, y)].symbol();
+                out.push_str(sym);
+                x += sym.width().max(1) as u16;
+            }
+            out
+        };
+        let top_row = read_row(terminal.backend().buffer(), min_btn.y);
+        assert!(top_row.contains("[ CLI ]"));
+        assert!(top_row.contains("[ \u{F05B0} ]"));
+        assert!(top_row.contains("[ \u{F05AF} ]"));
+        assert!(top_row.contains("[ \u{F05AD} ]"));
+        assert!(!top_row.contains("[ MCP ]"));
+        assert!(!top_row.contains("[ 设置 ]"));
+        assert!(!top_row.contains("[ 最小化 ]"));
+        assert!(!top_row.contains("[ 最大化 ]"));
+        assert!(!top_row.contains("[ 关闭 ]"));
+
+        let top_buf = terminal.backend().buffer();
+        assert_eq!(
+            top_buf[(min_btn.x + 2, min_btn.y)].fg,
+            top_buf[(max_btn.x + 2, max_btn.y)].fg,
+            "minimize and maximize buttons must share unified color"
+        );
+        assert_eq!(
+            top_buf[(max_btn.x + 2, max_btn.y)].fg,
+            top_buf[(quit_btn.x + 2, quit_btn.y)].fg,
+            "maximize and close buttons must share unified color"
+        );
+
+        let footer_row = read_row(terminal.backend().buffer(), settings_btn.y);
+        assert!(footer_row.trim_end().ends_with("[ \u{F013} ]"));
+
+        // Click minimize icon button
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: min_btn.x + 2,
+                row: min_btn.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert_eq!(app.last_window_action, Some("minimize"));
+        assert_eq!(app.window_action_seq, 1);
+
+        // Click maximize icon button -> toggles maximized and updates label to restore icon
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: max_btn.x + 2,
+                row: max_btn.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert!(app.window_maximized);
+        assert_eq!(app.last_window_action, Some("toggle_maximize"));
+        assert_eq!(app.window_action_seq, 2);
+
+        app.on_terminal_resized(220, 60, false);
+        assert_eq!(app.window_dims.columns, 220);
+        assert_eq!(app.window_dims.lines, 60);
+
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let top_row_max = read_row(terminal.backend().buffer(), max_btn.y);
+        assert!(top_row_max.contains("[ \u{F05B2} ]"));
+        assert!(!top_row_max.contains("[ \u{F05AF} ]"));
+
+        let restore_btn = app.hits.maximize_btn.expect("restore maximize_btn");
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: restore_btn.x + 2,
+                row: restore_btn.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert!(!app.window_maximized);
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let top_row_restored = read_row(terminal.backend().buffer(), restore_btn.y);
+        assert!(top_row_restored.contains("[ \u{F05AF} ]"));
+
+        // Clicking `[ ⚙ ]` gear button in bottom-right footer opens Settings modal
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: settings_btn.x + 2,
+                row: settings_btn.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert!(matches!(app.modal, ModalState::Settings { .. }));
+        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Esc), false);
+        assert!(matches!(app.modal, ModalState::None));
+
+        // Clicking `MCP` in left-top `全局配置` opens McpPlaceholder modal
+        let mcp_row = app.hits.top_config_mcp_row.expect("top_config_mcp_row");
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: mcp_row.x + 2,
+                row: mcp_row.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert!(matches!(app.modal, ModalState::McpPlaceholder));
+        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Esc), false);
+        assert!(matches!(app.modal, ModalState::None));
+    }
+
+    #[test]
+    fn archive_virtual_folders_create_move_to_existing_or_new_rename_and_delete() {
+        use crate::app::{
+            ArchiveFolderMenuAction, ArchiveHeaderMenuAction, ArchiveMoveTarget, ArchiveTreeRow,
+            ChatMessage, MessageRole, SessionMenuAction, SidebarTreeRow,
+        };
+        use crate::sessions::SessionItem;
+
+        let backend = TestBackend::new(160, 42);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        let mut app = App::new();
+        app.live_backend = false;
+        app.sessions = vec![
+            SessionItem {
+                id: "sess-a".into(),
+                title: "活跃主会话".into(),
+                preview: "".into(),
+                workspace: "/tmp/ws-alpha".into(),
+                updated_at: "2026-11-30 12:00:00".into(),
+            },
+            SessionItem {
+                id: "sess-b".into(),
+                title: "待归档会话B".into(),
+                preview: "".into(),
+                workspace: "/tmp/ws-alpha".into(),
+                updated_at: "2026-11-30 11:00:00".into(),
+            },
+            SessionItem {
+                id: "sess-c".into(),
+                title: "待归档会话C".into(),
+                preview: "".into(),
+                workspace: "/tmp/ws-alpha".into(),
+                updated_at: "2026-11-30 10:00:00".into(),
+            },
+        ];
+        app.selected_session = 0;
+        app.archived_ids.clear();
+        app.archive_folders.clear();
+        app.archived_session_folders.clear();
+        app.collapsed_workspaces.clear();
+        app.archive_collapsed = true;
+        app.rebuild_sidebar_tree();
+        app.messages = vec![ChatMessage {
+            role: MessageRole::User,
+            timestamp: "12:00".into(),
+            thinking: None,
+            content: "hi".into(),
+        }];
+
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let sb = app.hits.sidebar_inner.expect("sidebar_inner");
+
+        // 1. Unarchived session right-click does NOT include `移动到...`
+        let leaf_b_row = app
+            .sidebar_tree_rows
+            .iter()
+            .position(|r| matches!(r, SidebarTreeRow::SessionLeaf { session_idx: 1, .. }))
+            .expect("sess-b leaf") as u16;
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: sb.x + 4,
+                row: sb.y + leaf_b_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        match &app.modal {
+            ModalState::SessionContextMenu { items, .. } => {
+                assert!(!items.contains(&SessionMenuAction::MoveToArchiveFolder));
+            }
+            other => panic!("expected SessionContextMenu, got {other:?}"),
+        }
+        app.close_modal();
+
+        // 2. Click `[+]` on archive header -> opens CreateArchiveFolder -> create `"项目归档"`
+        let add_folder_btn = app
+            .hits
+            .sidebar_archive_add_folder_btn
+            .expect("sidebar_archive_add_folder_btn");
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: add_folder_btn.x + 1,
+                row: add_folder_btn.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert!(matches!(
+            app.modal,
+            ModalState::CreateArchiveFolder {
+                move_session_id: None,
+                ..
+            }
+        ));
+        for ch in "项目归档".chars() {
+            handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Char(ch)), false);
+        }
+        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
+        assert!(matches!(app.modal, ModalState::None));
+        assert_eq!(app.archive_folders, vec!["项目归档".to_string()]);
+        assert!(!app.archive_collapsed);
+        assert!(app.archive_tree_rows.iter().any(|r| matches!(
+            r,
+            ArchiveTreeRow::FolderHeader {
+                folder_name,
+                count: 0,
+                ..
+            } if folder_name == "项目归档"
+        )));
+
+        // 3. Right-click archive header -> opens ArchiveHeaderContextMenu
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let arch_hdr = app
+            .hits
+            .sidebar_archive_header
+            .expect("sidebar_archive_header");
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: arch_hdr.x + 2,
+                row: arch_hdr.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        match &app.modal {
+            ModalState::ArchiveHeaderContextMenu { items, .. } => {
+                assert!(items.contains(&ArchiveHeaderMenuAction::CreateFolder));
+            }
+            other => panic!("expected ArchiveHeaderContextMenu, got {other:?}"),
+        }
+        app.close_modal();
+
+        // 4. Archive sess-b and sess-c, then right-click sess-b -> `移动到...` -> `"项目归档"`
+        assert!(app.toggle_archive_session("sess-b", false));
+        assert!(app.toggle_archive_session("sess-c", false));
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+
+        let arch_list = app.hits.sidebar_archive_list.expect("sidebar_archive_list");
+        let b_arch_row = app
+            .archive_tree_rows
+            .iter()
+            .position(|r| matches!(r, ArchiveTreeRow::SessionLeaf { session_idx: 1, .. }))
+            .expect("sess-b in archive") as u16;
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: arch_list.x + 4,
+                row: arch_list.y + b_arch_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        let move_idx = match &app.modal {
+            ModalState::SessionContextMenu { items, .. } => items
+                .iter()
+                .position(|it| *it == SessionMenuAction::MoveToArchiveFolder)
+                .expect("MoveToArchiveFolder in archived session context menu"),
+            other => panic!("expected SessionContextMenu, got {other:?}"),
+        };
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let menu_inner = app.hits.context_menu_items_inner.expect("menu items");
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: menu_inner.x + 2,
+                row: menu_inner.y + move_idx as u16,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        let existing_idx = match &app.modal {
+            ModalState::MoveArchiveSessionMenu {
+                session_id, items, ..
+            } => {
+                assert_eq!(session_id, "sess-b");
+                assert!(items.contains(&ArchiveMoveTarget::CreateNewFolder));
+                items
+                    .iter()
+                    .position(|t| matches!(t, ArchiveMoveTarget::ExistingFolder(f) if f == "项目归档"))
+                    .expect("ExistingFolder 项目归档")
+            }
+            other => panic!("expected MoveArchiveSessionMenu, got {other:?}"),
+        };
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let move_menu_inner = app.hits.context_menu_items_inner.expect("move menu items");
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: move_menu_inner.x + 2,
+                row: move_menu_inner.y + existing_idx as u16,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert_eq!(
+            app.archived_session_folders.get("sess-b").map(String::as_str),
+            Some("项目归档")
+        );
+
+        // 5. Collapse and re-expand `项目归档` folder by left-clicking its header
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let arch_list = app.hits.sidebar_archive_list.expect("archive list");
+        let folder_row = app
+            .archive_tree_rows
+            .iter()
+            .position(|r| matches!(r, ArchiveTreeRow::FolderHeader { folder_name, .. } if folder_name == "项目归档"))
+            .expect("folder row") as u16;
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: arch_list.x + 3,
+                row: arch_list.y + folder_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert!(app.collapsed_archive_folders.contains("项目归档"));
+        assert!(!app.archive_tree_rows.iter().any(|r| {
+            matches!(
+                r,
+                ArchiveTreeRow::SessionLeaf {
+                    session_idx: 1,
+                    ..
+                }
+            )
+        }));
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: arch_list.x + 3,
+                row: arch_list.y + folder_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert!(!app.collapsed_archive_folders.contains("项目归档"));
+        assert!(app.archive_tree_rows.iter().any(|r| {
+            matches!(
+                r,
+                ArchiveTreeRow::SessionLeaf {
+                    session_idx: 1,
+                    folder_name: Some(f),
+                    ..
+                } if f == "项目归档"
+            )
+        }));
+
+        // 6. Move sess-c into a brand-new virtual folder `"重要客户"` via `+ 新建虚拟文件夹...`
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let arch_list = app.hits.sidebar_archive_list.expect("archive list");
+        let c_arch_row = app
+            .archive_tree_rows
+            .iter()
+            .position(|r| matches!(r, ArchiveTreeRow::SessionLeaf { session_idx: 2, .. }))
+            .expect("sess-c in archive") as u16;
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: arch_list.x + 4,
+                row: arch_list.y + c_arch_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        let move_idx_c = match &app.modal {
+            ModalState::SessionContextMenu { items, .. } => items
+                .iter()
+                .position(|it| *it == SessionMenuAction::MoveToArchiveFolder)
+                .unwrap(),
+            other => panic!("expected SessionContextMenu, got {other:?}"),
+        };
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let menu_inner_c = app.hits.context_menu_items_inner.expect("menu items");
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: menu_inner_c.x + 2,
+                row: menu_inner_c.y + move_idx_c as u16,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        let create_new_idx = match &app.modal {
+            ModalState::MoveArchiveSessionMenu { items, .. } => items
+                .iter()
+                .position(|t| *t == ArchiveMoveTarget::CreateNewFolder)
+                .expect("CreateNewFolder"),
+            other => panic!("expected MoveArchiveSessionMenu, got {other:?}"),
+        };
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let move_inner_c = app.hits.context_menu_items_inner.expect("move menu");
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: move_inner_c.x + 2,
+                row: move_inner_c.y + create_new_idx as u16,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert!(matches!(
+            app.modal,
+            ModalState::CreateArchiveFolder {
+                move_session_id: Some(ref sid),
+                ..
+            } if sid == "sess-c"
+        ));
+        for ch in "重要客户".chars() {
+            handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Char(ch)), false);
+        }
+        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
+        assert_eq!(
+            app.archived_session_folders.get("sess-c").map(String::as_str),
+            Some("重要客户")
+        );
+
+        // 7. Move sess-b back to `归档根目录`
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let arch_list = app.hits.sidebar_archive_list.expect("archive list");
+        let b_arch_row2 = app
+            .archive_tree_rows
+            .iter()
+            .position(|r| matches!(r, ArchiveTreeRow::SessionLeaf { session_idx: 1, .. }))
+            .expect("sess-b row") as u16;
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: arch_list.x + 4,
+                row: arch_list.y + b_arch_row2,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        let move_idx_b2 = match &app.modal {
+            ModalState::SessionContextMenu { items, .. } => items
+                .iter()
+                .position(|it| *it == SessionMenuAction::MoveToArchiveFolder)
+                .unwrap(),
+            other => panic!("expected SessionContextMenu, got {other:?}"),
+        };
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let menu_inner_b2 = app.hits.context_menu_items_inner.expect("menu items");
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: menu_inner_b2.x + 2,
+                row: menu_inner_b2.y + move_idx_b2 as u16,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        let root_idx = match &app.modal {
+            ModalState::MoveArchiveSessionMenu { items, .. } => items
+                .iter()
+                .position(|t| *t == ArchiveMoveTarget::ArchiveRoot)
+                .expect("ArchiveRoot"),
+            other => panic!("expected MoveArchiveSessionMenu, got {other:?}"),
+        };
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let move_inner_b2 = app.hits.context_menu_items_inner.expect("move menu");
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: move_inner_b2.x + 2,
+                row: move_inner_b2.y + root_idx as u16,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert!(!app.archived_session_folders.contains_key("sess-b"));
+
+        // 8. Right-click `重要客户` -> rename to `VIP客户`, then delete folder -> sess-c remains archived in root
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let arch_list = app.hits.sidebar_archive_list.expect("archive list");
+        let vip_src_row = app
+            .archive_tree_rows
+            .iter()
+            .position(|r| matches!(r, ArchiveTreeRow::FolderHeader { folder_name, .. } if folder_name == "重要客户"))
+            .expect("重要客户 header") as u16;
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: arch_list.x + 3,
+                row: arch_list.y + vip_src_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        let rename_idx = match &app.modal {
+            ModalState::ArchiveFolderContextMenu {
+                folder_name, items, ..
+            } => {
+                assert_eq!(folder_name, "重要客户");
+                items
+                    .iter()
+                    .position(|a| *a == ArchiveFolderMenuAction::Rename)
+                    .unwrap()
+            }
+            other => panic!("expected ArchiveFolderContextMenu, got {other:?}"),
+        };
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let fmenu = app.hits.context_menu_items_inner.expect("folder menu");
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: fmenu.x + 2,
+                row: fmenu.y + rename_idx as u16,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        if let ModalState::RenameArchiveFolder { input, .. } = &mut app.modal {
+            *input = InputBuffer::from_text("VIP客户");
+        } else {
+            panic!("expected RenameArchiveFolder");
+        }
+        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
+        assert!(app.archive_folders.contains(&"VIP客户".to_string()));
+        assert!(!app.archive_folders.contains(&"重要客户".to_string()));
+        assert_eq!(
+            app.archived_session_folders.get("sess-c").map(String::as_str),
+            Some("VIP客户")
+        );
+
+        // Delete `VIP客户` -> sess-c remains archived at root
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let arch_list = app.hits.sidebar_archive_list.expect("archive list");
+        let vip_row = app
+            .archive_tree_rows
+            .iter()
+            .position(|r| matches!(r, ArchiveTreeRow::FolderHeader { folder_name, .. } if folder_name == "VIP客户"))
+            .expect("VIP客户 header") as u16;
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: arch_list.x + 3,
+                row: arch_list.y + vip_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        let del_idx = match &app.modal {
+            ModalState::ArchiveFolderContextMenu { items, .. } => items
+                .iter()
+                .position(|a| *a == ArchiveFolderMenuAction::Delete)
+                .unwrap(),
+            other => panic!("expected ArchiveFolderContextMenu, got {other:?}"),
+        };
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let fmenu2 = app.hits.context_menu_items_inner.expect("folder menu");
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: fmenu2.x + 2,
+                row: fmenu2.y + del_idx as u16,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert!(!app.archive_folders.contains(&"VIP客户".to_string()));
+        assert!(app.is_session_archived("sess-c"));
+        assert!(!app.archived_session_folders.contains_key("sess-c"));
+
+        // 9. Moving into folder then unarchiving cleans up folder mapping
+        assert!(app.move_archived_session_to_folder("sess-c", Some("项目归档"), false));
+        assert_eq!(
+            app.archived_session_folders.get("sess-c").map(String::as_str),
+            Some("项目归档")
+        );
+        assert!(!app.toggle_archive_session("sess-c", false));
+        assert!(!app.is_session_archived("sess-c"));
+        assert!(!app.archived_session_folders.contains_key("sess-c"));
     }
 }

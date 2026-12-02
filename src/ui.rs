@@ -1,10 +1,11 @@
 pub mod aged_paper;
 
 use crate::app::{
-    App, ChatSelection, CopyTarget, InputBuffer, LeftBottomTab, MessageRole, ModalState,
-    OutlineEntry, OutlineMenuAction, RightSidebarTab, SessionMenuAction, SettingsTab,
-    SidebarTreeRow, SkillRepoGroup, SkillsFilterTab, SlashCommandSource, SlashPopupState,
-    TodoMenuAction, TodoVisualRowHit, TokenStatsTab, TopConfigItem, compute_skill_repo_groups,
+    App, ArchiveFolderMenuAction, ArchiveMoveTarget, ArchiveTreeRow, ChatSelection, CopyTarget,
+    InputBuffer, LeftBottomTab, MessageRole, ModalState, OutlineEntry, OutlineMenuAction,
+    RightSidebarTab, SessionMenuAction, SettingsTab, SidebarTreeRow, SkillRepoGroup,
+    SkillsFilterTab, SlashCommandSource, SlashPopupState, TodoMenuAction, TodoVisualRowHit,
+    TokenStatsTab, TopConfigItem, compute_skill_repo_groups,
 };
 use crate::sessions::{
     CategorizedSkillEntry, LiveStepState, ModelTokenSummary, RightFileKind, SessionTokenSummary,
@@ -130,7 +131,7 @@ fn panel_border_style(app: &App, primary_panel: bool) -> Style {
     }
 }
 
-fn render_bottom_date_bar(frame: &mut Frame, app: &App, area: Rect) {
+fn render_bottom_date_bar(frame: &mut Frame, app: &mut App, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -180,39 +181,75 @@ fn render_bottom_date_bar(frame: &mut Frame, app: &App, area: Rect) {
     ];
 
     let total_w = area.width as usize;
+    let settings_inner = " \u{F013} ";
+    let settings_lbl = "[ \u{F013} ]";
+    let settings_w = settings_lbl.width();
+    let show_settings = total_w >= settings_w + 3;
     let right_account = app
         .logged_in_account
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty() && area.width >= 32)
         .map(|acct| {
-            let max_acct_w = (total_w / 2).max(16);
+            let max_acct_w = (total_w / 2).saturating_sub(settings_w + 1).max(12);
             truncate_str(acct, max_acct_w)
         });
 
-    let max_left_w = if let Some(ref acct) = right_account {
-        total_w.saturating_sub(acct.width() + 4)
+    let acct_part_w = right_account.as_ref().map_or(0, |a| a.width() + 1);
+    let right_block_w = if show_settings {
+        acct_part_w + settings_w + 1
     } else {
-        total_w.saturating_sub(2)
+        acct_part_w + 1
     };
+    let max_left_w = total_w.saturating_sub(right_block_w + 2);
     let mut clipped_spans = truncate_spans(raw_spans, max_left_w);
     let left_w: usize = clipped_spans.iter().map(|s| s.content.width()).sum();
 
-    let mut spans = Vec::with_capacity(clipped_spans.len() + 4);
+    let mut spans = Vec::with_capacity(clipped_spans.len() + 8);
     spans.push(Span::styled(" ", apply_bg(Style::default())));
     spans.append(&mut clipped_spans);
+
+    let used = 1 + left_w + right_block_w;
+    if total_w >= used {
+        let gap = total_w - used;
+        if gap > 0 {
+            spans.push(Span::styled(" ".repeat(gap), apply_bg(Style::default())));
+        }
+    }
     if let Some(acct) = right_account {
-        let acct_w = acct.width();
-        let used = 1 + left_w + acct_w + 1;
-        if total_w > used {
-            spans.push(Span::styled(
-                " ".repeat(total_w - used),
-                apply_bg(Style::default()),
-            ));
-        } else if total_w >= 1 + left_w + acct_w {
+        spans.push(Span::styled(acct, base_style));
+        if show_settings {
             spans.push(Span::styled(" ", apply_bg(Style::default())));
         }
-        spans.push(Span::styled(acct, base_style));
+    }
+    if show_settings {
+        let settings_active = matches!(app.modal, ModalState::Settings { .. });
+        if settings_active {
+            let st = Style::default()
+                .fg(app.theme.bg_base)
+                .bg(app.theme.accent_brand)
+                .add_modifier(Modifier::BOLD);
+            spans.push(Span::styled(settings_lbl, st));
+        } else {
+            let bracket_st = apply_bg(Style::default().fg(app.theme.border_dim));
+            let label_st = apply_bg(
+                Style::default()
+                    .fg(app.theme.accent_amber)
+                    .add_modifier(Modifier::BOLD),
+            );
+            spans.push(Span::styled("[", bracket_st));
+            spans.push(Span::styled(settings_inner, label_st));
+            spans.push(Span::styled("]", bracket_st));
+        }
+        spans.push(Span::styled(" ", apply_bg(Style::default())));
+        let settings_x = area.right().saturating_sub((settings_w + 1) as u16);
+        app.hits.settings_btn = Some(Rect {
+            x: settings_x,
+            y: area.y,
+            width: settings_w as u16,
+            height: 1,
+        });
+    } else if !spans.is_empty() {
         spans.push(Span::styled(" ", apply_bg(Style::default())));
     }
 
@@ -396,7 +433,7 @@ fn render_panel_scrollbar(
     sb_area
 }
 
-/// Top box with `AntiGravity` on the left and `[ CLI ]` `[ MCP ]` `[ 设置 ]` `[ 关闭 ]` buttons on the right.
+/// Top box with `AntiGravity` on the left and `[ CLI ]` `[ 󰖰 ]` `[ 󰖯 ]`/`[ 󰖲 ]` `[ 󰖭 ]` buttons on the right.
 fn render_top_brand_box(frame: &mut Frame, app: &mut App, area: Rect) {
     let textured = app.is_aged_paper_textured();
     let block = Block::default()
@@ -426,34 +463,41 @@ fn render_top_brand_box(frame: &mut Frame, app: &mut App, area: Rect) {
         frame.render_widget(Paragraph::new(title), brand_rect);
 
         let cli_lbl = "[ CLI ]";
-        let mcp_lbl = "[ MCP ]";
-        let settings_lbl = "[ 设置 ]";
-        let quit_lbl = "[ 关闭 ]";
+        let min_inner = " \u{F05B0} ";
+        let min_lbl = "[ \u{F05B0} ]";
+        let max_inner = if app.window_maximized {
+            " \u{F05B2} "
+        } else {
+            " \u{F05AF} "
+        };
+        let max_lbl = format!("[{max_inner}]");
+        let quit_inner = " \u{F05AD} ";
+        let quit_lbl = "[ \u{F05AD} ]";
         let cli_w = cli_lbl.width() as u16;
-        let mcp_w = mcp_lbl.width() as u16;
-        let settings_w = settings_lbl.width() as u16;
+        let min_w = min_lbl.width() as u16;
+        let max_w = max_lbl.width() as u16;
         let quit_w = quit_lbl.width() as u16;
-        if inner.width >= brand_w + cli_w + mcp_w + settings_w + quit_w + 8 {
+        if inner.width >= brand_w + cli_w + min_w + max_w + quit_w + 6 {
             let quit_x = inner.right().saturating_sub(quit_w);
-            let settings_x = quit_x.saturating_sub(2 + settings_w);
-            let mcp_x = settings_x.saturating_sub(2 + mcp_w);
-            let cli_x = mcp_x.saturating_sub(2 + cli_w);
+            let max_x = quit_x.saturating_sub(1 + max_w);
+            let min_x = max_x.saturating_sub(1 + min_w);
+            let cli_x = min_x.saturating_sub(2 + cli_w);
             let cli_rect = Rect {
                 x: cli_x,
                 y: inner.y,
                 width: cli_w,
                 height: 1,
             };
-            let mcp_rect = Rect {
-                x: mcp_x,
+            let min_rect = Rect {
+                x: min_x,
                 y: inner.y,
-                width: mcp_w,
+                width: min_w,
                 height: 1,
             };
-            let settings_rect = Rect {
-                x: settings_x,
+            let max_rect = Rect {
+                x: max_x,
                 y: inner.y,
-                width: settings_w,
+                width: max_w,
                 height: 1,
             };
             let quit_rect = Rect {
@@ -463,8 +507,6 @@ fn render_top_brand_box(frame: &mut Frame, app: &mut App, area: Rect) {
                 height: 1,
             };
 
-            let mcp_active = matches!(app.modal, ModalState::McpPlaceholder);
-            let settings_active = matches!(app.modal, ModalState::Settings { .. });
             let quit_active = matches!(app.modal, ModalState::ConfirmQuit);
             let make_pill =
                 |inner_label: &str, accent_fg: Color, active_bg: Color, active: bool| -> Line<'static> {
@@ -502,34 +544,34 @@ fn render_top_brand_box(frame: &mut Frame, app: &mut App, area: Rect) {
             );
             frame.render_widget(
                 Paragraph::new(make_pill(
-                    " MCP ",
-                    app.theme.accent_amber,
-                    app.theme.accent_brand,
-                    mcp_active,
+                    min_inner,
+                    app.theme.accent_soft,
+                    app.theme.accent_soft,
+                    false,
                 )),
-                mcp_rect,
+                min_rect,
             );
             frame.render_widget(
                 Paragraph::new(make_pill(
-                    " 设置 ",
-                    app.theme.accent_amber,
-                    app.theme.accent_brand,
-                    settings_active,
+                    max_inner,
+                    app.theme.accent_soft,
+                    app.theme.accent_soft,
+                    false,
                 )),
-                settings_rect,
+                max_rect,
             );
             frame.render_widget(
                 Paragraph::new(make_pill(
-                    " 关闭 ",
-                    app.theme.accent_red,
+                    quit_inner,
+                    app.theme.accent_soft,
                     app.theme.accent_red,
                     quit_active,
                 )),
                 quit_rect,
             );
             app.hits.cli_btn = Some(cli_rect);
-            app.hits.mcp_btn = Some(mcp_rect);
-            app.hits.settings_btn = Some(settings_rect);
+            app.hits.minimize_btn = Some(min_rect);
+            app.hits.maximize_btn = Some(max_rect);
             app.hits.quit_btn = Some(quit_rect);
         }
     }
@@ -617,11 +659,11 @@ fn render_left_column(
         return;
     }
 
-    let top_h = 5u16.min(area.height.saturating_sub(bottom_h.saturating_add(6)));
+    let top_h = 6u16.min(area.height.saturating_sub(bottom_h.saturating_add(6)));
     let left_rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(top_h),    // Top: 全局配置 (规则 / 技能 / About Me)
+            Constraint::Length(top_h),    // Top: 全局配置 (规则 / 技能 / MCP / About Me)
             Constraint::Min(6),           // Middle: 会话(N) tree
             Constraint::Length(bottom_h), // Bottom: TODO / 汇率 / 定时任务 Tabs
         ])
@@ -647,13 +689,14 @@ fn render_top_config_panel(frame: &mut Frame, app: &mut App, area: Rect) {
         app.installed_skills.len()
     };
     let skills_hint = format!("{skills_count} 项");
-    let rows: [(&str, &str, Color); 3] = [
+    let rows: [(&str, &str, Color); 4] = [
         ("规则", "GEMINI.md", app.theme.accent_amber),
         ("技能", skills_hint.as_str(), app.theme.accent_green),
+        ("MCP", "服务管理", app.theme.accent_soft),
         ("About Me", "HUMAN.md", app.theme.accent_brand),
     ];
 
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(3);
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(4);
     for (idx, (label, hint, dot_color)) in rows.iter().enumerate() {
         if idx >= inner.height as usize {
             break;
@@ -689,7 +732,8 @@ fn render_top_config_panel(frame: &mut Frame, app: &mut App, area: Rect) {
         match idx {
             0 => app.hits.top_config_rules_row = Some(hit_rect),
             1 => app.hits.top_config_skills_row = Some(hit_rect),
-            2 => app.hits.top_config_about_me_row = Some(hit_rect),
+            2 => app.hits.top_config_mcp_row = Some(hit_rect),
+            3 => app.hits.top_config_about_me_row = Some(hit_rect),
             _ => {}
         }
     }
@@ -1533,8 +1577,9 @@ fn render_sidebar(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut Pape
 
     let searching = !app.sidebar_search_query.text.trim().is_empty();
     let archive_expanded =
-        !app.archive_collapsed || (searching && !app.archived_tree_indices.is_empty());
+        !app.archive_collapsed || (searching && !app.archive_tree_rows.is_empty());
     let archive_count = app.archived_tree_indices.len();
+    let archive_row_count = app.archive_tree_rows.len();
     let archive_contains_active = app
         .active_session()
         .is_some_and(|s| app.is_session_archived(&s.id));
@@ -1543,7 +1588,7 @@ fn render_sidebar(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut Pape
         let has_divider = list_area.height >= 4;
         let archive_body_h: u16 = if !archive_expanded {
             0
-        } else if archive_count == 0 {
+        } else if archive_row_count == 0 {
             1
         } else {
             let max_body = ((list_area
@@ -1551,7 +1596,7 @@ fn render_sidebar(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut Pape
                 .saturating_sub(if has_divider { 3 } else { 2 }))
                 / 2)
             .max(2);
-            (archive_count as u16).min(max_body)
+            (archive_row_count as u16).min(max_body)
         };
         let archive_total_h = ((if has_divider { 1 } else { 0 }) + 1 + archive_body_h)
             .min(list_area.height.saturating_sub(1));
@@ -1658,10 +1703,12 @@ fn render_sidebar(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut Pape
         }
 
         let header_y = dock.y + u16::from(show_divider);
+        let add_lbl = "[+]";
+        let add_w = add_lbl.width() as u16;
         let header_rect = Rect {
             x: dock.x,
             y: header_y,
-            width: dock.width,
+            width: dock.width.saturating_sub(if dock.width >= 14 { add_w + 1 } else { 0 }),
             height: 1,
         };
         app.hits.sidebar_archive_header = Some(Rect {
@@ -1699,6 +1746,23 @@ fn render_sidebar(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut Pape
         }
         frame.render_widget(Paragraph::new(Line::from(hdr_spans)), header_rect);
 
+        if dock.width >= 14 {
+            let add_rect = Rect {
+                x: dock.right().saturating_sub(add_w),
+                y: header_y,
+                width: add_w,
+                height: 1,
+            };
+            let mut add_st = Style::default()
+                .fg(app.theme.accent_green)
+                .add_modifier(Modifier::BOLD);
+            if !paper.textured {
+                add_st = add_st.bg(app.theme.bg_panel);
+            }
+            frame.render_widget(Paragraph::new(Span::styled(add_lbl, add_st)), add_rect);
+            app.hits.sidebar_archive_add_folder_btn = Some(add_rect);
+        }
+
         let body_y = header_y.saturating_add(1);
         let actual_body_h = dock.bottom().saturating_sub(body_y);
         if archive_expanded && actual_body_h > 0 {
@@ -1708,7 +1772,7 @@ fn render_sidebar(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut Pape
                 width: area.width.saturating_sub(2),
                 height: actual_body_h,
             });
-            if app.archived_tree_indices.is_empty() {
+            if app.archive_tree_rows.is_empty() {
                 let empty_rect = Rect {
                     x: dock.x,
                     y: body_y,
@@ -1723,26 +1787,72 @@ fn render_sidebar(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut Pape
                     empty_rect,
                 );
             } else {
-                let max_scroll = archive_count.saturating_sub(actual_body_h as usize);
+                let max_scroll = archive_row_count.saturating_sub(actual_body_h as usize);
                 app.archive_scroll_offset = app.archive_scroll_offset.min(max_scroll);
                 let start = app.archive_scroll_offset;
-                let end = (start + actual_body_h as usize).min(archive_count);
-                for (row_offset, &session_idx) in
-                    app.archived_tree_indices[start..end].iter().enumerate()
-                {
-                    let is_last = start + row_offset + 1 == archive_count;
-                    let line = build_sidebar_session_leaf_line(app, session_idx, is_last);
+                let end = (start + actual_body_h as usize).min(archive_row_count);
+                for (row_offset, row_item) in app.archive_tree_rows[start..end].iter().enumerate() {
                     let row_rect = Rect {
                         x: dock.x,
                         y: body_y + row_offset as u16,
                         width: dock.width,
                         height: 1,
                     };
-                    let mut p = Paragraph::new(line);
-                    if session_idx == app.selected_session {
-                        p = p.style(Style::default().bg(app.theme.bg_highlight));
+                    match row_item {
+                        ArchiveTreeRow::FolderHeader {
+                            folder_name,
+                            count,
+                            collapsed,
+                            contains_active,
+                        } => {
+                            let f_arrow = if *collapsed { "▸ " } else { "▾ " };
+                            let mut f_spans = vec![
+                                Span::raw("  "),
+                                Span::styled(
+                                    f_arrow,
+                                    Style::default()
+                                        .fg(app.theme.accent_brand)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::styled(
+                                    folder_name.clone(),
+                                    Style::default()
+                                        .fg(app.theme.accent_amber)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::styled(
+                                    format!(" ({count})"),
+                                    Style::default().fg(app.theme.fg_muted),
+                                ),
+                            ];
+                            if *collapsed && *contains_active {
+                                f_spans.push(Span::styled(
+                                    " ●",
+                                    Style::default()
+                                        .fg(app.theme.accent_brand)
+                                        .add_modifier(Modifier::BOLD),
+                                ));
+                            }
+                            frame.render_widget(Paragraph::new(Line::from(f_spans)), row_rect);
+                        }
+                        ArchiveTreeRow::SessionLeaf {
+                            session_idx,
+                            folder_name,
+                            is_last_in_group,
+                        } => {
+                            let line = build_sidebar_session_leaf_line_nested(
+                                app,
+                                *session_idx,
+                                *is_last_in_group,
+                                folder_name.is_some(),
+                            );
+                            let mut p = Paragraph::new(line);
+                            if *session_idx == app.selected_session {
+                                p = p.style(Style::default().bg(app.theme.bg_highlight));
+                            }
+                            frame.render_widget(p, row_rect);
+                        }
                     }
-                    frame.render_widget(p, row_rect);
                 }
             }
         }
@@ -1754,10 +1864,20 @@ fn build_sidebar_session_leaf_line(
     session_idx: usize,
     is_last_in_group: bool,
 ) -> Line<'static> {
-    let connector = if is_last_in_group {
-        "  └─ "
-    } else {
-        "  ├─ "
+    build_sidebar_session_leaf_line_nested(app, session_idx, is_last_in_group, false)
+}
+
+fn build_sidebar_session_leaf_line_nested(
+    app: &App,
+    session_idx: usize,
+    is_last_in_group: bool,
+    nested: bool,
+) -> Line<'static> {
+    let connector = match (nested, is_last_in_group) {
+        (true, true) => "    └─ ",
+        (true, false) => "    ├─ ",
+        (false, true) => "  └─ ",
+        (false, false) => "  ├─ ",
     };
     let is_active = session_idx == app.selected_session;
     let session_opt = app.sessions.get(session_idx);
@@ -4270,6 +4390,134 @@ fn render_modal(frame: &mut Frame, app: &mut App, full_area: Rect) {
                 *selected,
             );
         }
+        ModalState::ArchiveHeaderContextMenu {
+            anchor_x,
+            anchor_y,
+            items,
+            selected,
+        } => {
+            let entries: Vec<(&str, bool)> = items.iter().map(|it| (it.label(), false)).collect();
+            render_flat_context_menu(
+                frame,
+                app,
+                full_area,
+                "归档",
+                app.theme.accent_soft,
+                (*anchor_x, *anchor_y),
+                (20, 32),
+                &entries,
+                *selected,
+            );
+        }
+        ModalState::ArchiveFolderContextMenu {
+            folder_name,
+            anchor_x,
+            anchor_y,
+            items,
+            selected,
+        } => {
+            let entries: Vec<(&str, bool)> = items
+                .iter()
+                .map(|it| (it.label(), matches!(it, ArchiveFolderMenuAction::Delete)))
+                .collect();
+            render_flat_context_menu(
+                frame,
+                app,
+                full_area,
+                &truncate_str(folder_name, 20),
+                app.theme.accent_amber,
+                (*anchor_x, *anchor_y),
+                (20, 32),
+                &entries,
+                *selected,
+            );
+        }
+        ModalState::MoveArchiveSessionMenu {
+            session_id,
+            anchor_x,
+            anchor_y,
+            items,
+            selected,
+            ..
+        } => {
+            let cur_folder = app.archived_session_folders.get(session_id).cloned();
+            let owned_labels: Vec<String> = items
+                .iter()
+                .map(|t| match t {
+                    ArchiveMoveTarget::ArchiveRoot => "归档根目录".to_string(),
+                    ArchiveMoveTarget::ExistingFolder(name) => {
+                        if cur_folder.as_deref() == Some(name.as_str()) {
+                            format!("✓ {name}")
+                        } else {
+                            name.clone()
+                        }
+                    }
+                    ArchiveMoveTarget::CreateNewFolder => "+ 新建虚拟文件夹...".to_string(),
+                })
+                .collect();
+            let entries: Vec<(&str, bool)> =
+                owned_labels.iter().map(|s| (s.as_str(), false)).collect();
+            render_flat_context_menu(
+                frame,
+                app,
+                full_area,
+                "移动到...",
+                app.theme.accent_brand,
+                (*anchor_x, *anchor_y),
+                (22, 36),
+                &entries,
+                *selected,
+            );
+        }
+        ModalState::CreateArchiveFolder {
+            move_session_id,
+            input,
+            error,
+        } => {
+            let input = input.clone();
+            let error = error.clone();
+            let hint = if move_session_id.is_some() {
+                "输入虚拟文件夹名称，创建后将立即移入当前会话"
+            } else {
+                "输入新建归档虚拟文件夹名称，按 Enter 确认创建"
+            };
+            render_text_input_modal(
+                frame,
+                app,
+                full_area,
+                blink_on,
+                TextInputModalSpec {
+                    width: 60,
+                    title: " 新建归档虚拟文件夹 ",
+                    title_color: app.theme.accent_green,
+                    hint,
+                    confirm_label: " [Enter 创建] ",
+                    confirm_color: app.theme.accent_green,
+                },
+                &input,
+                error.as_deref(),
+            );
+        }
+        ModalState::RenameArchiveFolder { input, error, .. } => {
+            let input = input.clone();
+            let error = error.clone();
+            render_text_input_modal(
+                frame,
+                app,
+                full_area,
+                blink_on,
+                TextInputModalSpec {
+                    width: 60,
+                    title: " 重命名归档文件夹 ",
+                    title_color: app.theme.accent_brand,
+                    hint: "输入新的虚拟文件夹名称，按 Enter 确认保存",
+                    confirm_label: " [Enter 保存] ",
+                    confirm_color: app.theme.accent_brand,
+                },
+                &input,
+                error.as_deref(),
+            );
+        }
         ModalState::RightFileContextMenu {
             title,
             anchor_x,
@@ -5213,7 +5461,7 @@ fn render_global_config_doc_modal(frame: &mut Frame, app: &mut App, full_area: R
     let prefix_lbl = match item {
         TopConfigItem::Rules => "规则文件: ",
         TopConfigItem::AboutMe => "个人档案: ",
-        TopConfigItem::Skills => "路径: ",
+        TopConfigItem::Skills | TopConfigItem::Mcp => "路径: ",
     };
     let max_path_w = (inner.width as usize)
         .saturating_sub(prefix_lbl.width() + count_badge.width() + 2)
@@ -7059,9 +7307,9 @@ fn help_modal_lines(theme: Theme) -> Vec<Line<'static>> {
         row("Ctrl + ↑ / ↓", "减小或增加窗口高度 (±3 行，同鼠标拖边框实时缩放)"),
         row("Ctrl + Alt + 方向键", "整体平移终端窗口位置（松手不越界）"),
         row("鼠标拖拽窗口边缘", "系统四边/四角自由拉伸，下次按上次尺寸启动"),
-        row("[ 设置 ] / F1", "打开统一设置面板（字体 / Claude 主题 / Help / 模型）"),
+        row("[ \u{F013} ] / F1", "打开统一设置面板（字体 / Claude 主题 / Help / 模型）"),
         row("/update / [↻ 更新]", "在线更新底层 agy CLI 并自动同步新模型（设置内按 u）"),
-        row("[ 关闭 ] / Esc", "关闭当前弹窗，或在主界面弹出确认退出框"),
+        row("[ \u{F05AD} ] / Esc", "关闭当前弹窗，或在主界面弹出确认退出框"),
         row("F5", "立即刷新工作区会话与产物变更状态"),
         row("Ctrl+C", "复制已选中对话文本或当前输入框内容（不退出程序）"),
         blank(),
@@ -8038,19 +8286,33 @@ mod tests {
             .draw(|frame| render(frame, &mut app_normal))
             .expect("normal header render");
         let cli_btn = app_normal.hits.cli_btn.expect("cli_btn hit zone");
-        let mcp_btn = app_normal.hits.mcp_btn.expect("mcp_btn hit zone");
+        let min_btn = app_normal.hits.minimize_btn.expect("minimize_btn hit zone");
+        let max_btn = app_normal.hits.maximize_btn.expect("maximize_btn hit zone");
+        let quit_btn = app_normal.hits.quit_btn.expect("quit_btn hit zone");
         let settings_btn = app_normal.hits.settings_btn.expect("settings_btn hit zone");
-        assert!(cli_btn.x < mcp_btn.x && mcp_btn.x < settings_btn.x);
+        assert!(
+            cli_btn.x < min_btn.x
+                && min_btn.x < max_btn.x
+                && max_btn.x < quit_btn.x
+                && cli_btn.y == quit_btn.y
+        );
+        assert!(settings_btn.y > quit_btn.y);
+        assert!(app_normal.hits.top_config_mcp_row.is_some());
         let normal_buf = terminal.backend().buffer();
         assert_eq!(
             normal_buf[(cli_btn.x + 2, cli_btn.y)].fg,
-            normal_buf[(mcp_btn.x + 2, mcp_btn.y)].fg,
-            "[ CLI ] and [ MCP ] labels must share identical foreground color"
+            normal_buf[(settings_btn.x + 2, settings_btn.y)].fg,
+            "[ CLI ] and [ \u{F013} ] labels must share identical foreground color"
         );
         assert_eq!(
-            normal_buf[(mcp_btn.x + 2, mcp_btn.y)].fg,
-            normal_buf[(settings_btn.x + 2, settings_btn.y)].fg,
-            "[ MCP ] and [ 设置 ] labels must share identical foreground color"
+            normal_buf[(min_btn.x + 2, min_btn.y)].fg,
+            normal_buf[(max_btn.x + 2, max_btn.y)].fg,
+            "[ \u{F05B0} ] and [ \u{F05AF} ] labels must share identical foreground color"
+        );
+        assert_eq!(
+            normal_buf[(max_btn.x + 2, max_btn.y)].fg,
+            normal_buf[(quit_btn.x + 2, quit_btn.y)].fg,
+            "[ \u{F05AF} ] and [ \u{F05AD} ] labels must share identical foreground color"
         );
 
         app.open_settings_modal();
@@ -8058,7 +8320,7 @@ mod tests {
             .draw(|frame| render(frame, &mut app))
             .expect("font tab render again");
         let txt = buffer_text(terminal.backend().buffer());
-        assert!(txt.contains("[ 设置 ]"));
+        assert!(txt.contains("[ \u{F013} ]"));
         assert!(txt.contains("霞鹜文楷等宽"));
         assert!(!txt.contains("LXGW WenKai Mono"));
         assert!(!txt.contains("文泉驿"));

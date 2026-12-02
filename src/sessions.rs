@@ -4574,20 +4574,110 @@ pub fn save_collapsed_workspaces(collapsed: &HashSet<String>) -> io::Result<()> 
     write_collapsed_workspaces_to_path(&path, collapsed)
 }
 
-/// Returns `ratatui_archived_sessions.json` path storing archived session IDs for the bottom virtual folder.
+/// Returns `ratatui_archived_sessions.json` path storing archived session IDs and virtual folders.
 pub fn archived_sessions_path() -> Option<PathBuf> {
     antigravity_cli_dir().map(|d| d.join("ratatui_archived_sessions.json"))
 }
 
-pub fn read_archived_session_ids_from_path(path: &Path) -> HashSet<String> {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return HashSet::new();
-    };
-    serde_json::from_str::<Vec<String>>(&raw)
-        .map(|v| v.into_iter().collect())
-        .unwrap_or_default()
+/// Persistent archive store supporting both legacy `Vec<String>` JSON arrays and structured
+/// virtual folders (`folders` + `session_folders`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveStore {
+    #[serde(default)]
+    pub archived_ids: BTreeSet<String>,
+    #[serde(default)]
+    pub folders: Vec<String>,
+    #[serde(default)]
+    pub session_folders: BTreeMap<String, String>,
 }
 
+impl ArchiveStore {
+    /// Trims folder names, removes empty/duplicate folder entries, and retains only
+    /// folder mappings belonging to currently archived sessions.
+    pub fn normalize(&mut self) {
+        let mut seen_folders: HashSet<String> = HashSet::new();
+        let mut clean_folders: Vec<String> = Vec::with_capacity(self.folders.len());
+        for raw in &self.folders {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen_folders.insert(trimmed.to_string()) {
+                clean_folders.push(trimmed.to_string());
+            }
+        }
+
+        let archived_ids = &self.archived_ids;
+        let mut clean_map: BTreeMap<String, String> = BTreeMap::new();
+        for (sid, folder_raw) in &self.session_folders {
+            if !archived_ids.contains(sid) {
+                continue;
+            }
+            let trimmed = folder_raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let folder = trimmed.to_string();
+            if seen_folders.insert(folder.clone()) {
+                clean_folders.push(folder.clone());
+            }
+            clean_map.insert(sid.clone(), folder);
+        }
+
+        self.folders = clean_folders;
+        self.session_folders = clean_map;
+    }
+}
+
+pub fn read_archive_store_from_path(path: &Path) -> ArchiveStore {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return ArchiveStore::default();
+    };
+    if let Ok(mut store) = serde_json::from_str::<ArchiveStore>(&raw) {
+        store.normalize();
+        return store;
+    }
+    if let Ok(ids) = serde_json::from_str::<Vec<String>>(&raw) {
+        return ArchiveStore {
+            archived_ids: ids.into_iter().collect(),
+            folders: Vec::new(),
+            session_folders: BTreeMap::new(),
+        };
+    }
+    ArchiveStore::default()
+}
+
+pub fn write_archive_store_to_path(path: &Path, store: &ArchiveStore) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut normalized = store.clone();
+    normalized.normalize();
+    let json = serde_json::to_string_pretty(&normalized).map_err(io::Error::other)?;
+    fs::write(path, format!("{json}\n"))
+}
+
+/// Loads `ArchiveStore` from `~/.gemini/antigravity-cli/ratatui_archived_sessions.json`.
+pub fn load_archive_store() -> ArchiveStore {
+    let Some(path) = archived_sessions_path() else {
+        return ArchiveStore::default();
+    };
+    read_archive_store_from_path(&path)
+}
+
+/// Persists `ArchiveStore` into `~/.gemini/antigravity-cli/ratatui_archived_sessions.json`.
+pub fn save_archive_store(store: &ArchiveStore) -> io::Result<()> {
+    let path = archived_sessions_path()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "无法定位 HOME 目录"))?;
+    write_archive_store_to_path(&path, store)
+}
+
+#[cfg(test)]
+pub fn read_archived_session_ids_from_path(path: &Path) -> HashSet<String> {
+    read_archive_store_from_path(path)
+        .archived_ids
+        .into_iter()
+        .collect()
+}
+
+#[cfg(test)]
 pub fn write_archived_session_ids_to_path(
     path: &Path,
     archived: &HashSet<String>,
@@ -4598,21 +4688,6 @@ pub fn write_archived_session_ids_to_path(
     let ordered: BTreeSet<&String> = archived.iter().collect();
     let json = serde_json::to_string_pretty(&ordered).map_err(io::Error::other)?;
     fs::write(path, format!("{json}\n"))
-}
-
-/// Loads archived session IDs from `~/.gemini/antigravity-cli/ratatui_archived_sessions.json`.
-pub fn load_archived_session_ids() -> HashSet<String> {
-    let Some(path) = archived_sessions_path() else {
-        return HashSet::new();
-    };
-    read_archived_session_ids_from_path(&path)
-}
-
-/// Persists archived session IDs atomically into `~/.gemini/antigravity-cli/ratatui_archived_sessions.json`.
-pub fn save_archived_session_ids(archived: &HashSet<String>) -> io::Result<()> {
-    let path = archived_sessions_path()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "无法定位 HOME 目录"))?;
-    write_archived_session_ids_to_path(&path, archived)
 }
 
 /// Returns `ratatui_session_models.json` path storing per-session explicit model selections.
@@ -11994,6 +12069,58 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
         archived_set.insert("sess-arch-1".to_string());
         archived_set.insert("sess-arch-2".to_string());
         write_archived_session_ids_to_path(&archived_p, &archived_set).unwrap();
+        assert_eq!(
+            read_archived_session_ids_from_path(&archived_p),
+            archived_set
+        );
+
+        // ArchiveStore virtual folders + legacy array migration + normalization
+        let mut store = read_archive_store_from_path(&archived_p);
+        assert_eq!(store.archived_ids.len(), 2);
+        assert!(store.folders.is_empty());
+        assert!(store.session_folders.is_empty());
+
+        store.folders = vec![
+            "  工作归档  ".to_string(),
+            "".to_string(),
+            "工作归档".to_string(),
+            "学习笔记".to_string(),
+        ];
+        store
+            .session_folders
+            .insert("sess-arch-1".to_string(), "工作归档".to_string());
+        store
+            .session_folders
+            .insert("sess-stale".to_string(), "工作归档".to_string());
+        store
+            .session_folders
+            .insert("sess-arch-2".to_string(), "隐式新建".to_string());
+        write_archive_store_to_path(&archived_p, &store).unwrap();
+
+        let reloaded_store = read_archive_store_from_path(&archived_p);
+        assert_eq!(
+            reloaded_store.folders,
+            vec![
+                "工作归档".to_string(),
+                "学习笔记".to_string(),
+                "隐式新建".to_string()
+            ]
+        );
+        assert_eq!(
+            reloaded_store
+                .session_folders
+                .get("sess-arch-1")
+                .map(String::as_str),
+            Some("工作归档")
+        );
+        assert_eq!(
+            reloaded_store
+                .session_folders
+                .get("sess-arch-2")
+                .map(String::as_str),
+            Some("隐式新建")
+        );
+        assert!(!reloaded_store.session_folders.contains_key("sess-stale"));
         assert_eq!(
             read_archived_session_ids_from_path(&archived_p),
             archived_set

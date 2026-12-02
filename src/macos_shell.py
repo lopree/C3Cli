@@ -589,6 +589,36 @@ def build_window(
     win._apply_modal_state = apply_modal_state  # type: ignore[attr-defined]
     win._sync_live_files = None  # type: ignore[attr-defined]
 
+    win_state = {"maximized": False}
+    win._window_state = win_state  # type: ignore[attr-defined]
+    win._on_window_state_changed = None  # type: ignore[attr-defined]
+
+    def on_window_state_event(_widget: Gtk.Widget, event: Gdk.EventWindowState) -> bool:
+        is_max = bool(event.new_window_state & Gdk.WindowState.MAXIMIZED)
+        if is_max != win_state["maximized"]:
+            win_state["maximized"] = is_max
+            cb = getattr(win, "_on_window_state_changed", None)
+            if callable(cb):
+                cb(is_max)
+        return False
+
+    def apply_window_action(action: str) -> None:
+        act = (action or "").strip()
+        if act == "minimize":
+            win.iconify()
+        elif act == "toggle_maximize":
+            if win_state["maximized"]:
+                win.unmaximize()
+            else:
+                win.maximize()
+        elif act == "maximize":
+            win.maximize()
+        elif act == "unmaximize":
+            win.unmaximize()
+
+    win._apply_window_action = apply_window_action  # type: ignore[attr-defined]
+    win.connect("window-state-event", on_window_state_event)
+
     cursor_cache: dict[str, Gdk.Cursor | None] = {}
 
     def apply_bezel_cursor(name: str | None) -> None:
@@ -690,11 +720,11 @@ def build_window(
         alloc = vte.get_allocation()
         cw = max(4, int(vte.get_char_width()))
         ch = max(8, int(vte.get_char_height()))
-        # Top brand bar left/center drag area (keep right 42 cols free for [CLI][MCP][设置][关闭])
+        # Top brand bar left/center drag area (keep right 32 cols free for [CLI] [ 󰖰 ] [ 󰖯 ] [ 󰖭 ])
         in_header_drag = (
             vte.get_row_count() >= 34
             and 0 <= event.y < 3 * ch
-            and 0 <= event.x < max(0, alloc.width - 42 * cw)
+            and 0 <= event.x < max(0, alloc.width - 32 * cw)
         )
         if alt or in_header_drag:
             gdk_win = win.get_window()
@@ -992,6 +1022,10 @@ def run_self_test() -> int:
         assert mpx(int(mx_t + rect_w / 2), int(my_t + rect_h / 2)) == (243, 231, 204)
         assert mpx(int(mx_t + 2 * cw_t), int(my_t + ch_t / 2)) == (243, 231, 204)
 
+    # 11. Verify window minimize / toggle_maximize actions execute cleanly on realized window
+    win._apply_window_action("minimize")  # type: ignore[attr-defined]
+    win._apply_window_action("toggle_maximize")  # type: ignore[attr-defined]
+
     win.destroy()
 
     print("SELF_TEST_OK")
@@ -1029,7 +1063,21 @@ def main() -> int:
 
     runtime_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
     modal_file = runtime_dir / f"ratatui_anticli_modal_{os.getpid()}.json"
+    win_action_file = runtime_dir / f"ratatui_anticli_win_action_{os.getpid()}.json"
+    win_state_file = runtime_dir / f"ratatui_anticli_win_state_{os.getpid()}.json"
     last_modal_mtime = [-1]
+    last_action_mtime = [-1]
+    last_action_seq = [0]
+
+    def write_window_state_file(is_max: bool) -> None:
+        tmp = win_state_file.with_suffix(".json.tmp")
+        try:
+            tmp.write_text(json.dumps({"maximized": bool(is_max)}), encoding="utf-8")
+            os.replace(tmp, win_state_file)
+        except OSError:
+            pass
+
+    win._on_window_state_changed = write_window_state_file  # type: ignore[attr-defined]
 
     def sync_live_files(from_contents: bool = False) -> None:
         try:
@@ -1052,6 +1100,23 @@ def main() -> int:
                     win._apply_modal_state(raw_modal)  # type: ignore[attr-defined]
             except Exception:
                 pass
+
+        try:
+            a_mtime = win_action_file.stat().st_mtime_ns
+        except OSError:
+            a_mtime = -1
+        if a_mtime != last_action_mtime[0]:
+            last_action_mtime[0] = a_mtime
+            try:
+                raw_act = json.loads(win_action_file.read_text(encoding="utf-8"))
+                if isinstance(raw_act, dict):
+                    seq = int(raw_act.get("seq") or 0)
+                    if seq > last_action_seq[0]:
+                        last_action_seq[0] = seq
+                        win._apply_window_action(str(raw_act.get("action") or ""))  # type: ignore[attr-defined]
+            except Exception:
+                pass
+
         if from_contents:
             win.queue_draw()
 
@@ -1067,29 +1132,32 @@ def main() -> int:
     env_map = os.environ.copy()
     env_map["RATATUI_ANTICLI_ROUNDED_HOST"] = "1"
     env_map["RATATUI_ANTICLI_MODAL_STATE_FILE"] = str(modal_file)
+    env_map["RATATUI_ANTICLI_WINDOW_ACTION_FILE"] = str(win_action_file)
+    env_map["RATATUI_ANTICLI_WINDOW_STATE_FILE"] = str(win_state_file)
     env_map.setdefault("COLORTERM", "truecolor")
     env_map.setdefault("TERM", "xterm-256color")
     envv = [f"{k}={v}" for k, v in env_map.items()]
 
-    def cleanup_modal_file() -> None:
-        try:
-            modal_file.unlink(missing_ok=True)
-        except OSError:
-            pass
+    def cleanup_runtime_files() -> None:
+        for p in (modal_file, win_action_file, win_state_file):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def on_child_exited(_term: Vte.Terminal, status: int) -> None:
-        cleanup_modal_file()
+        cleanup_runtime_files()
         Gtk.main_quit()
         sys.exit(0 if status == 0 else 1)
 
     def on_spawned(_term: Vte.Terminal, _pid: int, error: GLib.Error | None) -> None:
         if error is not None:
             print(f"spawn failed: {error}", file=sys.stderr)
-            cleanup_modal_file()
+            cleanup_runtime_files()
             Gtk.main_quit()
 
     def on_destroy(*_args) -> None:
-        cleanup_modal_file()
+        cleanup_runtime_files()
         Gtk.main_quit()
 
     win.connect("destroy", on_destroy)
@@ -1114,7 +1182,7 @@ def main() -> int:
     try:
         Gtk.main()
     finally:
-        cleanup_modal_file()
+        cleanup_runtime_files()
     return 0
 
 

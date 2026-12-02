@@ -14,17 +14,17 @@
 - `publish.sh`：编译 release 并安装到 `~/.local/share/ratatui-anticli/ratatui-anticli`（入口 `~/.local/bin/antigravity`）。
 
 ## 2. 当前界面布局约定（160×42 基准）
-- **顶部栏**：左侧 `AntiGravity` 品牌；右侧 `[ CLI ]  [ MCP ]  [ 设置 ]  [ 关闭 ]`（前三者前景色一致，`macos_shell.py` 拖拽避让区为右侧 `42 * cw`）。
+- **顶部栏**：左侧 `AntiGravity` 品牌；右侧 `[ CLI ]  [ 󰖰 ] [ 󰖯 ]/[ 󰖲 ] [ 󰖭 ]`（三枚窗口控制按钮统一图标高度与配色；`macos_shell.py` 拖拽避让区为右侧 `32 * cw`，支持 Wayland 宿主壳最小化/最大化/还原及状态同步）。
 - **左栏（固定宽 38）**：
-  1. 顶部 5 行「全局配置」：`规则` (`GEMINI.md`)、`技能`、`About Me` (`~/.gemini/config/HUMAN.md`)；点击「规则」/「About Me」弹出左大纲右正文双栏 Markdown 弹窗（左侧大纲点击直达对应章节，底部 `[ 编辑 ]` 打开源文件），点击「技能」弹出双栏技能列表弹窗（第三方技能按安装来源 GitHub 仓库/本地分组，底部 `[ 打开文件夹 ]` 打开目录）。
-  2. 中部「会话(N)」：工作区分组树；顶栏图标 `[🔍]` `[+]` `[󰈲]`（静态上长下短三横杠，不转向）；底部固定停靠「归档 (M)」虚拟文件夹（默认折叠，所有会话右键均可归档/取消归档）。
+  1. 顶部 6 行「全局配置」：`规则` (`GEMINI.md`)、`技能`、`MCP`、`About Me` (`~/.gemini/config/HUMAN.md`)；点击「规则」/「About Me」弹出左大纲右正文双栏 Markdown 弹窗（左侧大纲点击直达对应章节，底部 `[ 编辑 ]` 打开源文件），点击「技能」弹出双栏技能列表弹窗（第三方技能按安装来源 GitHub 仓库/本地分组，底部 `[ 打开文件夹 ]` 打开目录），点击「MCP」打开 MCP 服务管理弹窗。
+  2. 中部「会话(N)」：工作区分组树；顶栏图标 `[🔍]` `[+]` `[󰈲]`（静态上长下短三横杠，不转向）；底部固定停靠「归档 (M)」虚拟文件夹（默认折叠，右侧 `[+]` 与右键菜单支持新建虚拟文件夹，支持文件夹重命名/删除与折叠；已归档会话右键新增「移动到...」可移入已有文件夹、归档根目录或直接新建虚拟文件夹）。
   3. 底部标签页：`TODO │ 汇率 │ 定时任务`（`汇率` 页内部严禁出现中文字符）。
-- **中栏（自适应宽）**：主对话流 + 底部输入框（与左栏底部高度对齐）；状态栏严禁出现大写 `"Token"` 字样。
+- **中栏（自适应宽）**：主对话流（等待态实时展示纯本地 `transcript.jsonl` 解析的「执行步骤」，含 `update_steps` 检查清单、工具调用、子智能体与思考状态；已移除 `progress-companion` 后台模型吐槽/Tip）+ 底部输入框（与左栏底部高度对齐，支持鼠标拖拽多选、右键菜单复制/剪切/粘贴/全选、`Ctrl+A/C/X/V`、`Shift+方向键` 与粘贴替换）；状态栏严禁出现大写 `"Token"` 字样。
 - **右栏（固定宽 40）**：
-  1. 顶部 12 行「Token统计」4 标签页：`热力`（单月 7 列日历 + 底部 `[ ◀ ] YYYY年MM月 [ ▶ ]`，无图例/峰值/累计）、`当前`、`今日`、`总计`（中文计数 `千/万/亿`）。
+  1. 顶部 12 行「Token统计」4 标签页：`热力`（单月 7 列日历 + 底部 `[ ◀ ] YYYY年MM月 [ ▶ ]`，`■` 方块与星期表头 `一..日` 逐列像素对齐，无图例/峰值/累计）、`当前`、`今日`、`总计`（中文计数 `千/万/亿`）。
   2. 中部「对话大纲 │ 改动与产物(N)」（大纲点击跳转到对应轮次，支持右键菜单/双击/行内 `[编辑]` 自定义大纲标题）。
   3. 底部按需拉出「顺便问一下」非阻塞 `/btw` 圆角卡片（右上角 `[⧉ ]` `[□ ]` `[×]`，点 `[□ ]` 可临时展开宽屏，点 `[×]` 收起）。
-- **底部状态栏**：左侧日期/农历 + CPU/内存；右侧当前登录账号邮箱。
+- **底部状态栏**：左侧日期/农历 + CPU/内存；右侧当前登录账号邮箱紧跟 `[  ]` 设置齿轮按钮（未登录或窄屏下仍保留右侧 `[  ]` 入口）。
 
 ## 3. 持久化文件（均位于 `~/.gemini/antigravity-cli/`）
 - `ui_settings.json`（主题/字号）、`ratatui_window_size.json`、`ratatui_last_session.json`
@@ -37,7 +37,7 @@
 1. **底层协议**：严禁使用 `agy acp`；主对话走常驻 `agy --input-format stream-json --output-format stream-json` 进程池，`/btw` 走隔离只读 `--dangerously-skip-permissions --mode plan -p=<prompt>`（`-p=` 必须紧贴参数值；必须传 `--dangerously-skip-permissions` 避免无头模式工具审批触发 `soft-denying` 中止，且不得与 `--disable-slash-commands` 混用以免 `--mode plan` 失效）并在结束后清理临时会话。
 2. **字体与宽字符防重叠**：全局字体固定 `LXGW WenKai Mono`（`/usr/local/share/fonts/l/LXGWWenKaiMono_Regular.ttf`）。凡是字形宽度为 `1000/1000 em` 的东亚歧义宽度符号（如 `□`、`⧉`、`⇄`、`↗`、`▼`、`▶`），放入中括号时**必须在符号后补一个空格**（如 `[□ ]`、`[⧉ ]`、`[⇄ ]`），否则会与右侧 `]` 重叠；新增图标前务必先用 `fontTools` 核查字形覆盖与 `adv`/`xMax`。
 3. **单测必须 100% Hermetic**：测试中始终使用 `persist = false`、`live_backend = false` 与 `std::env::temp_dir()`，严禁读写用户真实的 `~/.gemini/antigravity-cli/` 配置或拉起真实 `agy`/外部进程。
-4. **内部临时工作区过滤**：伴随子 Agent（`ratatui-anticli-companion`）与 `/btw`（`ratatui-anticli-btw`）会话必须在侧边栏列表加载时过滤掉，严禁污染左侧会话树。
+4. **内部临时工作区与零额外风控**：已彻底移除 `progress-companion` 后台模型调用，执行步骤完全基于本地只读解析 `transcript.jsonl`；侧边栏仍保留对 `ratatui-anticli-companion` 与 `ratatui-anticli-btw` 工作区的过滤，避免污染左侧会话树。
 
 ## 5. 每次改动后的标准验证与发布命令
 改动完成后一次性执行全套检查并发布正式版：
@@ -45,5 +45,15 @@
 cargo test && cargo clippy --all-targets -- -D warnings && python3 src/macos_shell.py --self-test && ./publish.sh && ~/.local/bin/antigravity --smoke-test
 ```
 
-## 6. 后续待办方向
+## 6. 近期已完成功能记录（95 项单测已全部通过并发布）
+- **顶部窗口控制与全局配置调整**：将 `[ MCP ]` 从顶部栏迁入左栏「全局配置」（6 行高度：`规则` / `技能` / `MCP` / `About Me`）；将「设置」按钮迁至底部状态栏用户名右侧为 `[  ]` 齿轮按钮；右上角保留 `[ CLI ]` 并改最小化/最大化(还原)/关闭为统一高度与配色的图标按钮 `[ 󰖰 ] [ 󰖯 ]/[ 󰖲 ] [ 󰖭 ]`（联动 `macos_shell.py` 窗口 IPC 与状态回写，避免最大化覆盖用户正常窗口尺寸）。
+- **归档虚拟文件夹与「移动到...」**：`ratatui_archived_sessions.json` 升级为向后兼容的 `ArchiveStore`；底部「归档」支持 `[+]` 与右键新建/重命名/删除虚拟文件夹，已归档会话右键菜单新增「移动到...」（可选归档根目录、已有虚拟文件夹或直接新建虚拟文件夹并移入）。
+- **修复主对话运行期间 `/btw` 侧问失败**：补全 `--dangerously-skip-permissions`、移除冲突的 `--disable-slash-commands`，补充瞬态 EOF 重试与 warning 级别 stderr 过滤。
+- **会话归档功能**：左栏「会话(N)」底部固定停靠可折叠虚拟文件夹「归档 (M)」（默认折叠），所有会话右键菜单支持归档/取消归档（持久化至 `ratatui_archived_sessions.json`）。
+- **执行步骤实时面板**：移除 `progress-companion` 吐槽/Tip，在等待响应框内纯本地实时解析并展示 CLI `update_steps`、工具调用、结果与子智能体进度。
+- **输入框多选编辑与热力图对齐**：输入框支持鼠标拖拽选区、右键菜单（复制/剪切/粘贴/全选）及快捷编辑键；修复热力图星期表头与 `■` 方块逐列对齐。
+- **左上角「全局配置」双栏弹窗升级**：`规则` (`GEMINI.md`) 与 `About Me` (`HUMAN.md`) 采用左大纲右正文双栏 Markdown 渲染并支持 `[ 编辑 ]` 打开源文件；`技能` 弹窗支持按 GitHub 安装来源仓库分组（`.git/config` / `.skill-lock.json` / `package.json` / `SKILL.md` / 套件指纹）与 `[ 打开文件夹 ]`。
+- **右栏「对话大纲」点击跳转与编辑**：修复点击跳转后的精确高亮锁定（含底部轮次），新增行内 `[编辑]` 按钮、双击及右键菜单自定义大纲标题与恢复默认摘要（持久化至 `ratatui_outline_labels.json`）。
+
+## 7. 后续待办方向
 - `/swarm` 蜂群显示模式：读取 `~/.gemini/antigravity-cli/brain/<coordinator_id>/.system_generated/swarm/` 下的 `members.json`、`board.jsonl`、`plan.json`、`view.json` 及各成员 `transcript.jsonl`，在中间区提供蜂群视图与像素蜜蜂状态展示。
