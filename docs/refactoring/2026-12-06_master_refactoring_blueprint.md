@@ -1,7 +1,7 @@
 # RatatuiAntiCli 五阶段总控重构蓝图
 
 - **制定日期**：2026-12-06
-- **目标仓库**：`/mnt/mydata/RustProjects/RatatuiAntiCli`
+- **目标仓库**：`C3Cli` (`ratatui-anticli`)
 - **评估基线**：全仓 **46,185 行**（102 项集成与单元测试全绿）
   - Rust 生产代码：**33,102 行**（三大巨石文件占比 **82.7%**：`src/sessions.rs` 9,756、`src/app.rs` 9,038、`src/ui.rs` 8,580；其余：`src/main.rs` 2,429、`src/markdown.rs` 2,183、`src/avatars.rs` 414、`src/ui/aged_paper.rs` 356、`src/theme.rs` 346）
   - Rust 单元测试：**11,450 行**（其中 `src/main.rs` 占 6,766、`src/sessions.rs` 占 3,218、`src/ui.rs` 占 703、`src/markdown.rs` 占 341、`src/app.rs` 占 240、`src/ui/aged_paper.rs` 占 98、`src/avatars.rs` 占 84）

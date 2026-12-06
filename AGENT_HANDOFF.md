@@ -198,9 +198,9 @@ python3 ./src/macos_shell.py --self-test
 
 如果你的用户不是单纯使用，而是希望你**修改界面、汉化/英文化文案、修 Bug 或新增功能**：
 
-1. **第一步必读 [`GEMINI.md`](./GEMINI.md)**：里面完整定义了 8 个源码模块职责、160×42 三栏布局铁律、持久化 JSON 清单、`agy --input-format stream-json` 底层协议红线，以及宽字符补空格防重叠规范（如 `[□ ]`、`[⧉ ]`）。
-2. **单元测试必须 100% Hermetic（完全隔离）**：测试代码必须设置 `persist = false`、`live_backend = false` 并使用 `std::env::temp_dir()`，严禁污染真实 `~/.gemini/antigravity-cli/`。
+1. **第一步必读 [`GEMINI.md`](./GEMINI.md)**：里面完整定义了分层源码目录职责（`src/domain/`、`src/state/`、`src/runtime/`、`src/ui/`、`src/text/` 等）、160×42 三栏布局铁律、原子持久化 `JsonStore` 清单、`agy --input-format stream-json` 底层协议红线，以及宽字符补空格防重叠规范（如 `[□ ]`、`[⧉ ]`）。
+2. **单元测试与架构 Lint 必须 100% 通过**：测试保持完全 Hermetic 隔离（`persist = false`、`live_backend = false`、`std::env::temp_dir()`），且生产代码落盘必须统一走原子写入原语以通过内置架构 Lint 单测。
 3. **提交或发布前必跑完整流水线**：
    ```bash
-   cargo test && cargo clippy --all-targets -- -D warnings && python3 src/macos_shell.py --self-test && ./publish.sh && ~/.local/bin/antigravity --smoke-test
+   cargo fmt --all -- --check && cargo test && cargo clippy --all-targets -- -D warnings && python3 src/macos_shell.py --self-test && ./publish.sh && ~/.local/bin/antigravity --smoke-test
    ```

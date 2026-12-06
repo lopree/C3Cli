@@ -3,7 +3,7 @@
 - **所属蓝图**：[2026-12-06_master_refactoring_blueprint.md](./2026-12-06_master_refactoring_blueprint.md)（五阶段重构 · **阶段 1 / 5**）
 - **文档日期**：2026-12-06
 - **目标读者**：全新启动、无本会话历史上下文的独立开发会话
-- **目标仓库**：`/mnt/mydata/RustProjects/RatatuiAntiCli`
+- **目标仓库**：`C3Cli` (`ratatui-anticli`)
 
 ---
 
