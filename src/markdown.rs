@@ -86,23 +86,7 @@ pub fn markdown_to_plain_text(content: &str) -> String {
 
 /// Truncates text to `max_w` terminal display columns with `…` if needed (single-line safe).
 pub fn truncate_display_width(s: &str, max_w: usize) -> String {
-    let clean = s.replace(['\r', '\n'], " ");
-    if clean.width() <= max_w {
-        return clean;
-    }
-    let keep = max_w.saturating_sub(1);
-    let mut out = String::new();
-    let mut cur = 0usize;
-    for ch in clean.chars() {
-        let cw = ch.width().unwrap_or(0);
-        if cur + cw > keep {
-            break;
-        }
-        out.push(ch);
-        cur += cw;
-    }
-    out.push('…');
-    out
+    crate::text::truncate_to_display_width(s, max_w)
 }
 
 /// One major Markdown heading section parsed for two-pane Global Config doc modals.

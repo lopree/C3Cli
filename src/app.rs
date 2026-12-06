@@ -335,7 +335,7 @@ impl InputBuffer {
             self.preferred_visual_col = None;
             return;
         }
-        let prev_char = self.char_cursor - 1;
+        let prev_char = crate::text::prev_grapheme_char_idx(&self.text, self.char_cursor);
         let start = self.byte_index_at(prev_char);
         let end = self.byte_index_at(self.char_cursor);
         self.text.replace_range(start..end, "");
@@ -349,21 +349,22 @@ impl InputBuffer {
             self.preferred_visual_col = None;
             return;
         }
+        let next_char = crate::text::next_grapheme_char_idx(&self.text, self.char_cursor);
         let start = self.byte_index_at(self.char_cursor);
-        let end = self.byte_index_at(self.char_cursor + 1);
+        let end = self.byte_index_at(next_char);
         self.text.replace_range(start..end, "");
         self.preferred_visual_col = None;
     }
 
     pub fn move_left(&mut self) {
-        self.char_cursor = self.char_cursor.saturating_sub(1);
+        self.char_cursor = crate::text::prev_grapheme_char_idx(&self.text, self.char_cursor);
         self.preferred_visual_col = None;
     }
 
     pub fn move_right(&mut self) {
         let len = self.char_len();
         if self.char_cursor < len {
-            self.char_cursor += 1;
+            self.char_cursor = crate::text::next_grapheme_char_idx(&self.text, self.char_cursor);
         }
         self.preferred_visual_col = None;
     }
@@ -941,108 +942,148 @@ pub struct PendingAgentQuestion {
     pub reply_tx: Option<mpsc::Sender<AskBridgeResponse>>,
 }
 
+#[derive(Debug, Clone)]
+pub enum PopupMenuKind {
+    Workspace {
+        workspace: String,
+        workspace_label: String,
+        items: Vec<WorkspaceMenuAction>,
+    },
+    SidebarFilter,
+    Session {
+        session_id: String,
+        session_title: String,
+        items: Vec<SessionMenuAction>,
+    },
+    ArchiveHeader {
+        items: Vec<ArchiveHeaderMenuAction>,
+    },
+    ArchiveFolder {
+        folder_name: String,
+        items: Vec<ArchiveFolderMenuAction>,
+    },
+    MoveArchiveSession {
+        session_id: String,
+        items: Vec<ArchiveMoveTarget>,
+    },
+    RightFile {
+        file_idx: usize,
+        title: String,
+        items: Vec<RightFileMenuAction>,
+    },
+    Todo {
+        todo_id: u64,
+        todo_title: String,
+        items: Vec<TodoMenuAction>,
+    },
+    Composer {
+        items: Vec<ComposerMenuAction>,
+    },
+    Outline {
+        turn_idx: usize,
+        title: String,
+        items: Vec<OutlineMenuAction>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct PopupMenuState {
+    pub anchor_x: u16,
+    pub anchor_y: u16,
+    pub selected: usize,
+    pub kind: PopupMenuKind,
+}
+
+impl PopupMenuState {
+    pub fn new(anchor_x: u16, anchor_y: u16, selected: usize, kind: PopupMenuKind) -> Self {
+        Self {
+            anchor_x,
+            anchor_y,
+            selected,
+            kind,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match &self.kind {
+            PopupMenuKind::Workspace { items, .. } => items.len(),
+            PopupMenuKind::SidebarFilter => SidebarSessionFilter::ALL_ITEMS.len(),
+            PopupMenuKind::Session { items, .. } => items.len(),
+            PopupMenuKind::ArchiveHeader { items } => items.len(),
+            PopupMenuKind::ArchiveFolder { items, .. } => items.len(),
+            PopupMenuKind::MoveArchiveSession { items, .. } => items.len(),
+            PopupMenuKind::RightFile { items, .. } => items.len(),
+            PopupMenuKind::Todo { items, .. } => items.len(),
+            PopupMenuKind::Composer { items } => items.len(),
+            PopupMenuKind::Outline { items, .. } => items.len(),
+        }
+    }
+
+    pub fn step_up(&mut self) {
+        if self.selected > 0 {
+            self.selected -= 1;
+        }
+    }
+
+    pub fn step_down(&mut self) {
+        if self.selected + 1 < self.len() {
+            self.selected += 1;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum PromptKind {
+    RenameSession {
+        session_id: String,
+    },
+    AddWorkspace,
+    CreateArchiveFolder {
+        move_session_id: Option<String>,
+    },
+    RenameArchiveFolder {
+        old_name: String,
+    },
+    RenameArtifact {
+        file_idx: usize,
+        old_path: PathBuf,
+        old_label: String,
+    },
+    EditOutlineItem {
+        session_id: String,
+        turn_idx: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct PromptModalState {
+    pub input: InputBuffer,
+    pub error: Option<String>,
+    pub kind: PromptKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum ConfirmKind {
+    DeleteSession { session_id: String, title: String },
+    Quit,
+}
+
 #[derive(Debug, Clone, Default)]
 pub enum ModalState {
     #[default]
     None,
-    RenameSession {
-        session_id: String,
-        input: InputBuffer,
-    },
-    ConfirmDeleteSession {
-        session_id: String,
-        title: String,
-    },
-    AddWorkspace {
-        input: InputBuffer,
-        error: Option<String>,
-    },
+    /// Unified popup/context/filter menu replacing 10 homogeneous menu variants.
+    PopupMenu(PopupMenuState),
+    /// Unified single-line text input modal replacing 6 homogeneous prompt variants.
+    Prompt(PromptModalState),
+    /// Unified confirmation modal replacing `ConfirmDeleteSession` & `ConfirmQuit`.
+    Confirm(ConfirmKind),
     FilePicker {
         all_files: Vec<String>,
         filter: InputBuffer,
         filtered: Vec<String>,
         selected: usize,
         list_scroll: usize,
-    },
-    WorkspaceContextMenu {
-        workspace: String,
-        workspace_label: String,
-        anchor_x: u16,
-        anchor_y: u16,
-        items: Vec<WorkspaceMenuAction>,
-        selected: usize,
-    },
-    SidebarFilterMenu {
-        anchor_x: u16,
-        anchor_y: u16,
-        selected: usize,
-    },
-    SessionContextMenu {
-        session_id: String,
-        session_title: String,
-        anchor_x: u16,
-        anchor_y: u16,
-        items: Vec<SessionMenuAction>,
-        selected: usize,
-    },
-    ArchiveHeaderContextMenu {
-        anchor_x: u16,
-        anchor_y: u16,
-        items: Vec<ArchiveHeaderMenuAction>,
-        selected: usize,
-    },
-    ArchiveFolderContextMenu {
-        folder_name: String,
-        anchor_x: u16,
-        anchor_y: u16,
-        items: Vec<ArchiveFolderMenuAction>,
-        selected: usize,
-    },
-    MoveArchiveSessionMenu {
-        session_id: String,
-        anchor_x: u16,
-        anchor_y: u16,
-        items: Vec<ArchiveMoveTarget>,
-        selected: usize,
-    },
-    CreateArchiveFolder {
-        move_session_id: Option<String>,
-        input: InputBuffer,
-        error: Option<String>,
-    },
-    RenameArchiveFolder {
-        old_name: String,
-        input: InputBuffer,
-        error: Option<String>,
-    },
-    RightFileContextMenu {
-        file_idx: usize,
-        title: String,
-        anchor_x: u16,
-        anchor_y: u16,
-        items: Vec<RightFileMenuAction>,
-        selected: usize,
-    },
-    TodoContextMenu {
-        todo_id: u64,
-        todo_title: String,
-        anchor_x: u16,
-        anchor_y: u16,
-        items: Vec<TodoMenuAction>,
-        selected: usize,
-    },
-    ComposerContextMenu {
-        anchor_x: u16,
-        anchor_y: u16,
-        items: Vec<ComposerMenuAction>,
-        selected: usize,
-    },
-    RenameArtifact {
-        file_idx: usize,
-        old_path: PathBuf,
-        old_label: String,
-        input: InputBuffer,
-        error: Option<String>,
     },
     /// Unified top-right `[ 设置 ]` modal with 4 switchable sub-pages.
     Settings {
@@ -1078,24 +1119,10 @@ pub enum ModalState {
         scroll: u16,
         max_scroll: u16,
     },
-    OutlineContextMenu {
-        turn_idx: usize,
-        title: String,
-        anchor_x: u16,
-        anchor_y: u16,
-        items: Vec<OutlineMenuAction>,
-        selected: usize,
-    },
-    EditOutlineItem {
-        session_id: String,
-        turn_idx: usize,
-        input: InputBuffer,
-    },
     AgentQuestion {
         session_key: String,
     },
     McpPlaceholder,
-    ConfirmQuit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1604,9 +1631,60 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     },
 ];
 
+/// Z-order layer for declarative hit-test resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[allow(dead_code)]
+pub enum HitLayer {
+    Base = 0,
+    Drawer = 1,
+    Chrome = 2,
+    Modal = 3,
+}
+
+/// Declarative mouse click action registered during rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum UiHitAction {
+    OpenSettings,
+    OpenCli,
+    WindowMinimize,
+    WindowToggleMaximize,
+    OpenQuitConfirm,
+    ToggleSidebarSearch,
+    OpenAddWorkspace,
+    OpenSidebarFilterMenu,
+    ClearSidebarFilter,
+    ToggleAllWorkspaces,
+    TopConfig(TopConfigItem),
+    LeftBottomTab(LeftBottomTab),
+    RightSidebarTab(RightSidebarTab),
+    TokenStatsTab(TokenStatsTab),
+    HeatmapPrevMonth,
+    HeatmapNextMonth,
+    FxInvert,
+    FxRefresh,
+    UploadFile,
+    OpenModelPicker,
+    ToggleExecMode,
+    StopActiveTurn,
+    BtwCopy,
+    BtwExpand,
+    BtwClose,
+    ArchiveAddFolder,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HitEntry {
+    pub rect: Rect,
+    pub layer: HitLayer,
+    pub action: UiHitAction,
+}
+
 /// Interactive click regions recorded on each render pass for mouse hit-testing.
 #[derive(Debug, Default, Clone)]
 pub struct HitZones {
+    /// Declarative Z-order hit registry populated during render for unified mouse dispatch.
+    pub registry: Vec<HitEntry>,
     pub settings_btn: Option<Rect>,
     pub cli_btn: Option<Rect>,
     pub minimize_btn: Option<Rect>,
@@ -1704,6 +1782,215 @@ pub struct HitZones {
 impl HitZones {
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    pub fn register(&mut self, layer: HitLayer, rect: Rect, action: UiHitAction) {
+        if rect.width > 0 && rect.height > 0 {
+            self.registry.push(HitEntry {
+                rect,
+                layer,
+                action,
+            });
+        }
+    }
+
+    /// Populates the declarative Z-order hit registry from the rendered layout zones.
+    pub fn rebuild_registry(&mut self) {
+        self.registry.clear();
+        let static_entries: [(HitLayer, Option<Rect>, UiHitAction); 32] = [
+            // Base layer: panel tabs & inline controls
+            (
+                HitLayer::Base,
+                self.sidebar_search_btn,
+                UiHitAction::ToggleSidebarSearch,
+            ),
+            (
+                HitLayer::Base,
+                self.add_workspace_btn,
+                UiHitAction::OpenAddWorkspace,
+            ),
+            (
+                HitLayer::Base,
+                self.sidebar_filter_btn,
+                UiHitAction::OpenSidebarFilterMenu,
+            ),
+            (
+                HitLayer::Base,
+                self.sidebar_filter_clear_btn,
+                UiHitAction::ClearSidebarFilter,
+            ),
+            (
+                HitLayer::Base,
+                self.sidebar_filter_show_all_btn,
+                UiHitAction::ClearSidebarFilter,
+            ),
+            (
+                HitLayer::Base,
+                self.toggle_all_workspaces_btn,
+                UiHitAction::ToggleAllWorkspaces,
+            ),
+            (
+                HitLayer::Base,
+                self.left_bottom_todo_tab,
+                UiHitAction::LeftBottomTab(LeftBottomTab::Todo),
+            ),
+            (
+                HitLayer::Base,
+                self.left_bottom_fx_tab,
+                UiHitAction::LeftBottomTab(LeftBottomTab::FxRates),
+            ),
+            (
+                HitLayer::Base,
+                self.left_bottom_schedules_tab,
+                UiHitAction::LeftBottomTab(LeftBottomTab::Schedules),
+            ),
+            (
+                HitLayer::Base,
+                self.top_config_rules_row,
+                UiHitAction::TopConfig(TopConfigItem::Rules),
+            ),
+            (
+                HitLayer::Base,
+                self.top_config_skills_row,
+                UiHitAction::TopConfig(TopConfigItem::Skills),
+            ),
+            (
+                HitLayer::Base,
+                self.top_config_mcp_row,
+                UiHitAction::TopConfig(TopConfigItem::Mcp),
+            ),
+            (
+                HitLayer::Base,
+                self.top_config_about_me_row,
+                UiHitAction::TopConfig(TopConfigItem::AboutMe),
+            ),
+            (
+                HitLayer::Base,
+                self.heatmap_prev_month_btn,
+                UiHitAction::HeatmapPrevMonth,
+            ),
+            (
+                HitLayer::Base,
+                self.heatmap_next_month_btn,
+                UiHitAction::HeatmapNextMonth,
+            ),
+            (
+                HitLayer::Base,
+                self.right_outline_tab,
+                UiHitAction::RightSidebarTab(RightSidebarTab::Outline),
+            ),
+            (
+                HitLayer::Base,
+                self.right_files_tab,
+                UiHitAction::RightSidebarTab(RightSidebarTab::Files),
+            ),
+            (
+                HitLayer::Base,
+                self.sidebar_archive_add_folder_btn,
+                UiHitAction::ArchiveAddFolder,
+            ),
+            (HitLayer::Base, self.fx_invert_btn, UiHitAction::FxInvert),
+            (HitLayer::Base, self.fx_refresh_btn, UiHitAction::FxRefresh),
+            (HitLayer::Base, self.mode_btn, UiHitAction::ToggleExecMode),
+            (HitLayer::Base, self.model_btn, UiHitAction::OpenModelPicker),
+            (
+                HitLayer::Base,
+                self.upload_file_btn,
+                UiHitAction::UploadFile,
+            ),
+            // Drawer layer: `/btw` floating drawer buttons
+            (HitLayer::Drawer, self.btw_copy_btn, UiHitAction::BtwCopy),
+            (
+                HitLayer::Drawer,
+                self.btw_expand_btn,
+                UiHitAction::BtwExpand,
+            ),
+            (HitLayer::Drawer, self.btw_close_btn, UiHitAction::BtwClose),
+            // Chrome layer: top bar window controls, settings gear, CLI & active-turn stop button
+            (
+                HitLayer::Chrome,
+                self.stop_turn_btn,
+                UiHitAction::StopActiveTurn,
+            ),
+            (HitLayer::Chrome, self.cli_btn, UiHitAction::OpenCli),
+            (
+                HitLayer::Chrome,
+                self.settings_btn,
+                UiHitAction::OpenSettings,
+            ),
+            (
+                HitLayer::Chrome,
+                self.minimize_btn,
+                UiHitAction::WindowMinimize,
+            ),
+            (
+                HitLayer::Chrome,
+                self.maximize_btn,
+                UiHitAction::WindowToggleMaximize,
+            ),
+            (
+                HitLayer::Chrome,
+                self.quit_btn,
+                UiHitAction::OpenQuitConfirm,
+            ),
+        ];
+        for (layer, rect, action) in static_entries {
+            if let Some(r) = rect {
+                self.register(layer, r, action);
+            }
+        }
+        let token_tabs = self.token_stats_tab_btns.clone();
+        for (r, tab) in token_tabs {
+            self.register(HitLayer::Base, r, UiHitAction::TokenStatsTab(tab));
+        }
+    }
+
+    /// Resolves the topmost registered action covering `(col, row)` using Z-order (`HitLayer`)
+    /// with reverse registration order tie-breaking.
+    pub fn hit_test(&self, col: u16, row: u16) -> Option<UiHitAction> {
+        let mut best: Option<(HitLayer, usize, UiHitAction)> = None;
+        for (idx, entry) in self.registry.iter().enumerate() {
+            let r = entry.rect;
+            if col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height {
+                let replace = match best {
+                    None => true,
+                    Some((best_layer, best_idx, _)) => {
+                        entry.layer > best_layer || (entry.layer == best_layer && idx > best_idx)
+                    }
+                };
+                if replace {
+                    best = Some((entry.layer, idx, entry.action));
+                }
+            }
+        }
+        best.map(|(_, _, action)| action)
+    }
+
+    pub fn hit_test_at_min_layer(
+        &self,
+        col: u16,
+        row: u16,
+        min_layer: HitLayer,
+    ) -> Option<UiHitAction> {
+        let mut best: Option<(HitLayer, usize, UiHitAction)> = None;
+        for (idx, entry) in self.registry.iter().enumerate() {
+            if entry.layer < min_layer {
+                continue;
+            }
+            let r = entry.rect;
+            if col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height {
+                let replace = match best {
+                    None => true,
+                    Some((best_layer, best_idx, _)) => {
+                        entry.layer > best_layer || (entry.layer == best_layer && idx > best_idx)
+                    }
+                };
+                if replace {
+                    best = Some((entry.layer, idx, entry.action));
+                }
+            }
+        }
+        best.map(|(_, _, action)| action)
     }
 }
 
@@ -2517,12 +2804,12 @@ impl App {
                 ComposerMenuAction::SelectAll,
             ]
         };
-        self.modal = ModalState::ComposerContextMenu {
+        self.modal = ModalState::PopupMenu(PopupMenuState::new(
             anchor_x,
             anchor_y,
-            items,
-            selected: 0,
-        };
+            0,
+            PopupMenuKind::Composer { items },
+        ));
     }
 
     pub fn execute_composer_menu_action(&mut self, action: ComposerMenuAction, persist: bool) {
@@ -2851,11 +3138,12 @@ impl App {
             .iter()
             .position(|&f| f == self.sidebar_filter)
             .unwrap_or(0);
-        self.modal = ModalState::SidebarFilterMenu {
+        self.modal = ModalState::PopupMenu(PopupMenuState::new(
             anchor_x,
             anchor_y,
             selected,
-        };
+            PopupMenuKind::SidebarFilter,
+        ));
     }
 
     pub fn scroll_sidebar_up(&mut self, lines: usize) {
@@ -3450,20 +3738,189 @@ impl App {
 
     pub fn has_blinking_cursor(&self) -> bool {
         match &self.modal {
-            ModalState::None => true,
-            ModalState::RenameSession { .. }
-            | ModalState::AddWorkspace { .. }
-            | ModalState::FilePicker { .. }
-            | ModalState::CreateArchiveFolder { .. }
-            | ModalState::RenameArchiveFolder { .. }
-            | ModalState::RenameArtifact { .. }
-            | ModalState::EditOutlineItem { .. } => true,
+            ModalState::None | ModalState::Prompt(_) | ModalState::FilePicker { .. } => true,
             ModalState::AgentQuestion { session_key } => self
                 .pending_agent_questions
                 .get(session_key)
                 .and_then(VecDeque::front)
                 .is_some_and(|pq| pq.editing_custom),
             _ => false,
+        }
+    }
+
+    /// Dispatches a declarative `UiHitAction` resolved from `HitZones::hit_test`.
+    pub fn dispatch_ui_hit_action(&mut self, action: UiHitAction, persist: bool) {
+        match action {
+            UiHitAction::OpenSettings => self.open_settings_modal(),
+            UiHitAction::OpenCli => {
+                self.chat_selection = None;
+                let _ = self.open_active_session_in_cli(persist);
+            }
+            UiHitAction::WindowMinimize => self.trigger_window_minimize(persist),
+            UiHitAction::WindowToggleMaximize => self.trigger_window_toggle_maximize(persist),
+            UiHitAction::OpenQuitConfirm => self.open_quit_confirm(),
+            UiHitAction::ToggleSidebarSearch => self.toggle_sidebar_search(),
+            UiHitAction::OpenAddWorkspace => {
+                self.sidebar_search_active = false;
+                self.open_add_workspace_modal();
+            }
+            UiHitAction::OpenSidebarFilterMenu => {
+                let (ax, ay) = self
+                    .hits
+                    .sidebar_filter_btn
+                    .map(|r| (r.right().saturating_sub(21), r.y.saturating_add(1)))
+                    .unwrap_or((16, 4));
+                self.open_sidebar_filter_menu(ax, ay);
+            }
+            UiHitAction::ClearSidebarFilter => self.set_sidebar_filter(SidebarSessionFilter::All),
+            UiHitAction::ToggleAllWorkspaces => {
+                self.sidebar_search_active = false;
+                self.toggle_all_workspaces_collapse();
+            }
+            UiHitAction::TopConfig(item) => {
+                let _ = self.open_top_config_item(item, persist);
+            }
+            UiHitAction::LeftBottomTab(tab) => self.switch_left_bottom_tab(tab),
+            UiHitAction::RightSidebarTab(tab) => self.switch_right_sidebar_tab(tab),
+            UiHitAction::TokenStatsTab(tab) => self.switch_token_stats_tab(tab),
+            UiHitAction::HeatmapPrevMonth => self.step_heatmap_month(-1),
+            UiHitAction::HeatmapNextMonth => self.step_heatmap_month(1),
+            UiHitAction::FxInvert => self.toggle_fx_inverted(),
+            UiHitAction::FxRefresh => self.request_live_fx_refresh(true),
+            UiHitAction::UploadFile => self.open_local_file_upload(persist),
+            UiHitAction::OpenModelPicker => self.open_model_picker(),
+            UiHitAction::ToggleExecMode => self.toggle_exec_mode(),
+            UiHitAction::StopActiveTurn => {
+                self.chat_selection = None;
+                let _ = self.cancel_active_turn(true);
+            }
+            UiHitAction::BtwCopy => {
+                let _ = self.copy_btw_answer(persist);
+            }
+            UiHitAction::BtwExpand => self.expand_btw_drawer(),
+            UiHitAction::BtwClose => self.close_btw_drawer(),
+            UiHitAction::ArchiveAddFolder => self.open_create_archive_folder_modal(None),
+        }
+    }
+
+    /// Confirms item `idx` of the currently open `ModalState::PopupMenu`.
+    pub fn confirm_popup_menu_index(&mut self, idx: usize, persist: bool) {
+        let ModalState::PopupMenu(menu) = std::mem::replace(&mut self.modal, ModalState::None)
+        else {
+            return;
+        };
+        let anchor = (menu.anchor_x, menu.anchor_y);
+        match menu.kind {
+            PopupMenuKind::Workspace {
+                workspace, items, ..
+            } => {
+                if let Some(act) = items.get(idx).copied() {
+                    self.execute_workspace_menu_action(&workspace, act, persist);
+                }
+            }
+            PopupMenuKind::SidebarFilter => {
+                let filter = SidebarSessionFilter::ALL_ITEMS
+                    .get(idx)
+                    .copied()
+                    .unwrap_or_default();
+                self.set_sidebar_filter(filter);
+            }
+            PopupMenuKind::Session {
+                session_id,
+                session_title,
+                items,
+            } => {
+                if let Some(act) = items.get(idx).copied() {
+                    self.execute_session_menu_action(
+                        session_id,
+                        session_title,
+                        act,
+                        anchor,
+                        persist,
+                    );
+                }
+            }
+            PopupMenuKind::ArchiveHeader { items } => {
+                if let Some(act) = items.get(idx).copied() {
+                    self.execute_archive_header_menu_action(act);
+                }
+            }
+            PopupMenuKind::ArchiveFolder { folder_name, items } => {
+                if let Some(act) = items.get(idx).copied() {
+                    self.execute_archive_folder_menu_action(folder_name, act, persist);
+                }
+            }
+            PopupMenuKind::MoveArchiveSession { session_id, items } => {
+                if let Some(target) = items.get(idx).cloned() {
+                    self.execute_move_archive_session_target(session_id, target, persist);
+                }
+            }
+            PopupMenuKind::RightFile {
+                file_idx, items, ..
+            } => {
+                if let Some(act) = items.get(idx).copied() {
+                    let _ = self.execute_right_file_menu_action(file_idx, act, persist);
+                }
+            }
+            PopupMenuKind::Todo { todo_id, items, .. } => {
+                if let Some(act) = items.get(idx).copied() {
+                    self.execute_todo_menu_action(todo_id, act, persist);
+                }
+            }
+            PopupMenuKind::Composer { items } => {
+                if let Some(act) = items.get(idx).copied() {
+                    self.execute_composer_menu_action(act, persist);
+                }
+            }
+            PopupMenuKind::Outline {
+                turn_idx, items, ..
+            } => {
+                if let Some(act) = items.get(idx).copied() {
+                    self.execute_outline_menu_action(turn_idx, act, persist);
+                }
+            }
+        }
+    }
+
+    pub fn confirm_popup_menu(&mut self, persist: bool) {
+        if let ModalState::PopupMenu(menu) = &self.modal {
+            let idx = menu.selected;
+            self.confirm_popup_menu_index(idx, persist);
+        }
+    }
+
+    pub fn confirm_prompt_modal(&mut self, persist: bool) -> bool {
+        let kind_tag = match &self.modal {
+            ModalState::Prompt(p) => match &p.kind {
+                PromptKind::RenameSession { .. } => 0,
+                PromptKind::AddWorkspace => 1,
+                PromptKind::CreateArchiveFolder { .. } => 2,
+                PromptKind::RenameArchiveFolder { .. } => 3,
+                PromptKind::RenameArtifact { .. } => 4,
+                PromptKind::EditOutlineItem { .. } => 5,
+            },
+            _ => return false,
+        };
+        match kind_tag {
+            0 => {
+                self.confirm_rename_modal();
+                true
+            }
+            1 => self.confirm_add_workspace_modal(persist),
+            2 => self.confirm_create_archive_folder_modal(persist),
+            3 => self.confirm_rename_archive_folder_modal(persist),
+            4 => self.confirm_rename_artifact_modal(persist),
+            5 => self.confirm_edit_outline_modal(persist),
+            _ => false,
+        }
+    }
+
+    pub fn confirm_dialog(&mut self, persist: bool) {
+        let is_quit = matches!(self.modal, ModalState::Confirm(ConfirmKind::Quit));
+        if is_quit {
+            self.should_quit = true;
+        } else {
+            self.confirm_delete_modal(persist);
         }
     }
 
@@ -4566,14 +5023,16 @@ impl App {
         if self.custom_outline_label_for_active(turn_idx).is_some() {
             items.push(OutlineMenuAction::Reset);
         }
-        self.modal = ModalState::OutlineContextMenu {
-            turn_idx,
-            title: entry.summary,
-            anchor_x: x,
-            anchor_y: y,
-            items,
-            selected: 0,
-        };
+        self.modal = ModalState::PopupMenu(PopupMenuState::new(
+            x,
+            y,
+            0,
+            PopupMenuKind::Outline {
+                turn_idx,
+                title: entry.summary,
+                items,
+            },
+        ));
         true
     }
 
@@ -4612,20 +5071,27 @@ impl App {
         let mut input = InputBuffer::default();
         input.text = entry.summary;
         input.char_cursor = input.text.chars().count();
-        self.modal = ModalState::EditOutlineItem {
-            session_id,
-            turn_idx,
+        self.modal = ModalState::Prompt(PromptModalState {
             input,
-        };
+            error: None,
+            kind: PromptKind::EditOutlineItem {
+                session_id,
+                turn_idx,
+            },
+        });
         true
     }
 
     pub fn confirm_edit_outline_modal(&mut self, persist: bool) -> bool {
-        let ModalState::EditOutlineItem {
-            session_id,
-            turn_idx,
+        let ModalState::Prompt(PromptModalState {
             input,
-        } = &self.modal
+            kind:
+                PromptKind::EditOutlineItem {
+                    session_id,
+                    turn_idx,
+                },
+            ..
+        }) = &self.modal
         else {
             return false;
         };
@@ -4739,14 +5205,16 @@ impl App {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| entry.label.clone());
         self.chat_selection = None;
-        self.modal = ModalState::RightFileContextMenu {
-            file_idx: idx,
-            title,
+        self.modal = ModalState::PopupMenu(PopupMenuState::new(
             anchor_x,
             anchor_y,
-            items,
-            selected: 0,
-        };
+            0,
+            PopupMenuKind::RightFile {
+                file_idx: idx,
+                title,
+                items,
+            },
+        ));
         true
     }
 
@@ -4777,26 +5245,31 @@ impl App {
                     .unwrap_or_else(|| entry.label.clone());
                 self.chat_selection = None;
                 self.note_user_input();
-                self.modal = ModalState::RenameArtifact {
-                    file_idx,
-                    old_path: entry.full_path,
-                    old_label: entry.label,
+                self.modal = ModalState::Prompt(PromptModalState {
                     input: InputBuffer::from_text(&file_name),
                     error: None,
-                };
+                    kind: PromptKind::RenameArtifact {
+                        file_idx,
+                        old_path: entry.full_path,
+                        old_label: entry.label,
+                    },
+                });
                 true
             }
         }
     }
 
     pub fn confirm_rename_artifact_modal(&mut self, persist: bool) -> bool {
-        let ModalState::RenameArtifact {
-            file_idx,
-            old_path,
-            old_label,
+        let ModalState::Prompt(PromptModalState {
             input,
+            kind:
+                PromptKind::RenameArtifact {
+                    file_idx,
+                    old_path,
+                    old_label,
+                },
             ..
-        } = std::mem::replace(&mut self.modal, ModalState::None)
+        }) = std::mem::replace(&mut self.modal, ModalState::None)
         else {
             return false;
         };
@@ -4804,13 +5277,15 @@ impl App {
         let clean_name = match validate_artifact_filename(&input.text) {
             Ok(n) => n,
             Err(err) => {
-                self.modal = ModalState::RenameArtifact {
-                    file_idx,
-                    old_path,
-                    old_label,
+                self.modal = ModalState::Prompt(PromptModalState {
                     input,
                     error: Some(err),
-                };
+                    kind: PromptKind::RenameArtifact {
+                        file_idx,
+                        old_path,
+                        old_label,
+                    },
+                });
                 return false;
             }
         };
@@ -4819,13 +5294,15 @@ impl App {
             match rename_artifact_on_disk(&old_path, &clean_name) {
                 Ok(p) => p,
                 Err(err) => {
-                    self.modal = ModalState::RenameArtifact {
-                        file_idx,
-                        old_path,
-                        old_label,
+                    self.modal = ModalState::Prompt(PromptModalState {
                         input,
                         error: Some(err),
-                    };
+                        kind: PromptKind::RenameArtifact {
+                            file_idx,
+                            old_path,
+                            old_label,
+                        },
+                    });
                     return false;
                 }
             }
@@ -5080,15 +5557,19 @@ impl App {
     pub fn open_rename_modal_for(&mut self, session_id: String, title: String) {
         self.chat_selection = None;
         self.note_user_input();
-        self.modal = ModalState::RenameSession {
-            session_id,
+        self.modal = ModalState::Prompt(PromptModalState {
             input: InputBuffer::from_text(&title),
-        };
+            error: None,
+            kind: PromptKind::RenameSession { session_id },
+        });
     }
 
     pub fn confirm_rename_modal(&mut self) {
-        let ModalState::RenameSession { session_id, input } =
-            std::mem::replace(&mut self.modal, ModalState::None)
+        let ModalState::Prompt(PromptModalState {
+            input,
+            kind: PromptKind::RenameSession { session_id },
+            ..
+        }) = std::mem::replace(&mut self.modal, ModalState::None)
         else {
             return;
         };
@@ -5120,7 +5601,7 @@ impl App {
 
     pub fn open_delete_modal_for(&mut self, session_id: String, title: String) {
         self.chat_selection = None;
-        self.modal = ModalState::ConfirmDeleteSession { session_id, title };
+        self.modal = ModalState::Confirm(ConfirmKind::DeleteSession { session_id, title });
     }
 
     fn persist_archive_store(&self, persist: bool) {
@@ -5159,14 +5640,16 @@ impl App {
             items.push(SessionMenuAction::ToggleArchive(archived));
             items.push(SessionMenuAction::TogglePrivate(is_priv));
             items.push(SessionMenuAction::Delete);
-            self.modal = ModalState::SessionContextMenu {
-                session_id: s.id.clone(),
-                session_title: display_title,
+            self.modal = ModalState::PopupMenu(PopupMenuState::new(
                 anchor_x,
                 anchor_y,
-                items,
-                selected: 0,
-            };
+                0,
+                PopupMenuKind::Session {
+                    session_id: s.id.clone(),
+                    session_title: display_title,
+                    items,
+                },
+            ));
         }
     }
 
@@ -5249,15 +5732,17 @@ impl App {
 
     pub fn open_archive_header_context_menu(&mut self, anchor_x: u16, anchor_y: u16) {
         self.chat_selection = None;
-        self.modal = ModalState::ArchiveHeaderContextMenu {
+        self.modal = ModalState::PopupMenu(PopupMenuState::new(
             anchor_x,
             anchor_y,
-            items: vec![
-                ArchiveHeaderMenuAction::CreateFolder,
-                ArchiveHeaderMenuAction::ToggleExpand(!self.archive_collapsed),
-            ],
-            selected: 0,
-        };
+            0,
+            PopupMenuKind::ArchiveHeader {
+                items: vec![
+                    ArchiveHeaderMenuAction::CreateFolder,
+                    ArchiveHeaderMenuAction::ToggleExpand(!self.archive_collapsed),
+                ],
+            },
+        ));
     }
 
     pub fn execute_archive_header_menu_action(&mut self, action: ArchiveHeaderMenuAction) {
@@ -5274,16 +5759,18 @@ impl App {
         anchor_y: u16,
     ) {
         self.chat_selection = None;
-        self.modal = ModalState::ArchiveFolderContextMenu {
-            folder_name,
+        self.modal = ModalState::PopupMenu(PopupMenuState::new(
             anchor_x,
             anchor_y,
-            items: vec![
-                ArchiveFolderMenuAction::Rename,
-                ArchiveFolderMenuAction::Delete,
-            ],
-            selected: 0,
-        };
+            0,
+            PopupMenuKind::ArchiveFolder {
+                folder_name,
+                items: vec![
+                    ArchiveFolderMenuAction::Rename,
+                    ArchiveFolderMenuAction::Delete,
+                ],
+            },
+        ));
     }
 
     pub fn execute_archive_folder_menu_action(
@@ -5316,13 +5803,12 @@ impl App {
             items.push(ArchiveMoveTarget::ExistingFolder(f.clone()));
         }
         items.push(ArchiveMoveTarget::CreateNewFolder);
-        self.modal = ModalState::MoveArchiveSessionMenu {
-            session_id,
+        self.modal = ModalState::PopupMenu(PopupMenuState::new(
             anchor_x,
             anchor_y,
-            items,
-            selected: 0,
-        };
+            0,
+            PopupMenuKind::MoveArchiveSession { session_id, items },
+        ));
     }
 
     pub fn execute_move_archive_session_target(
@@ -5400,19 +5886,19 @@ impl App {
     pub fn open_create_archive_folder_modal(&mut self, move_session_id: Option<String>) {
         self.chat_selection = None;
         self.note_user_input();
-        self.modal = ModalState::CreateArchiveFolder {
-            move_session_id,
+        self.modal = ModalState::Prompt(PromptModalState {
             input: InputBuffer::default(),
             error: None,
-        };
+            kind: PromptKind::CreateArchiveFolder { move_session_id },
+        });
     }
 
     pub fn confirm_create_archive_folder_modal(&mut self, persist: bool) -> bool {
-        let ModalState::CreateArchiveFolder {
-            move_session_id,
+        let ModalState::Prompt(PromptModalState {
             input,
             error,
-        } = &mut self.modal
+            kind: PromptKind::CreateArchiveFolder { move_session_id },
+        }) = &mut self.modal
         else {
             return false;
         };
@@ -5453,19 +5939,19 @@ impl App {
         self.chat_selection = None;
         self.note_user_input();
         let input = InputBuffer::from_text(&old_name);
-        self.modal = ModalState::RenameArchiveFolder {
-            old_name,
+        self.modal = ModalState::Prompt(PromptModalState {
             input,
             error: None,
-        };
+            kind: PromptKind::RenameArchiveFolder { old_name },
+        });
     }
 
     pub fn confirm_rename_archive_folder_modal(&mut self, persist: bool) -> bool {
-        let ModalState::RenameArchiveFolder {
-            old_name,
+        let ModalState::Prompt(PromptModalState {
             input,
             error,
-        } = &mut self.modal
+            kind: PromptKind::RenameArchiveFolder { old_name },
+        }) = &mut self.modal
         else {
             return false;
         };
@@ -5712,14 +6198,16 @@ impl App {
         let Some(item) = self.todos.iter().find(|t| t.id == todo_id) else {
             return false;
         };
-        self.modal = ModalState::TodoContextMenu {
-            todo_id,
-            todo_title: item.text.replace('\n', " "),
+        self.modal = ModalState::PopupMenu(PopupMenuState::new(
             anchor_x,
             anchor_y,
-            items: vec![TodoMenuAction::Delete, TodoMenuAction::Copy],
-            selected: 0,
-        };
+            0,
+            PopupMenuKind::Todo {
+                todo_id,
+                todo_title: item.text.replace('\n', " "),
+                items: vec![TodoMenuAction::Delete, TodoMenuAction::Copy],
+            },
+        ));
         true
     }
 
@@ -6220,7 +6708,7 @@ impl App {
     }
 
     pub fn confirm_delete_modal(&mut self, persist: bool) {
-        let ModalState::ConfirmDeleteSession { session_id, .. } =
+        let ModalState::Confirm(ConfirmKind::DeleteSession { session_id, .. }) =
             std::mem::replace(&mut self.modal, ModalState::None)
         else {
             return;
@@ -6286,20 +6774,22 @@ impl App {
         } else {
             workspace_label
         };
-        self.modal = ModalState::WorkspaceContextMenu {
-            workspace,
-            workspace_label,
+        self.modal = ModalState::PopupMenu(PopupMenuState::new(
             anchor_x,
             anchor_y,
-            items: vec![
-                WorkspaceMenuAction::NewSession,
-                WorkspaceMenuAction::OpenDirectory,
-                WorkspaceMenuAction::OpenTerminal,
-                WorkspaceMenuAction::TogglePrivate(is_priv),
-                WorkspaceMenuAction::AddWorkspace,
-            ],
-            selected: 0,
-        };
+            0,
+            PopupMenuKind::Workspace {
+                workspace,
+                workspace_label,
+                items: vec![
+                    WorkspaceMenuAction::NewSession,
+                    WorkspaceMenuAction::OpenDirectory,
+                    WorkspaceMenuAction::OpenTerminal,
+                    WorkspaceMenuAction::TogglePrivate(is_priv),
+                    WorkspaceMenuAction::AddWorkspace,
+                ],
+            },
+        ));
     }
 
     pub fn execute_workspace_menu_action(
@@ -6403,25 +6893,30 @@ impl App {
     pub fn open_add_workspace_modal(&mut self) {
         self.chat_selection = None;
         self.note_user_input();
-        self.modal = ModalState::AddWorkspace {
+        self.modal = ModalState::Prompt(PromptModalState {
             input: InputBuffer::default(),
             error: None,
-        };
+            kind: PromptKind::AddWorkspace,
+        });
     }
 
     pub fn confirm_add_workspace_modal(&mut self, persist: bool) -> bool {
-        let ModalState::AddWorkspace { input, .. } =
-            std::mem::replace(&mut self.modal, ModalState::None)
+        let ModalState::Prompt(PromptModalState {
+            input,
+            kind: PromptKind::AddWorkspace,
+            ..
+        }) = std::mem::replace(&mut self.modal, ModalState::None)
         else {
             return false;
         };
         let raw = input.text.trim();
         let resolved = expand_home_tilde(raw);
         if resolved.is_empty() || !Path::new(&resolved).is_dir() {
-            self.modal = ModalState::AddWorkspace {
+            self.modal = ModalState::Prompt(PromptModalState {
                 input,
                 error: Some("目录不存在或无效，请输入有效的本地文件夹路径".into()),
-            };
+                kind: PromptKind::AddWorkspace,
+            });
             return false;
         }
         let _ = self.create_session_in_workspace(&resolved, persist);
@@ -7150,7 +7645,7 @@ impl App {
 
     pub fn open_quit_confirm(&mut self) {
         self.chat_selection = None;
-        self.modal = ModalState::ConfirmQuit;
+        self.modal = ModalState::Confirm(ConfirmKind::Quit);
     }
 
     pub fn attach_ask_question_rx(&mut self, rx: Receiver<IncomingAgentQuestion>) {
@@ -7730,12 +8225,8 @@ impl App {
             return;
         }
         let fallback = match &self.modal {
-            ModalState::RenameSession { input, .. }
-            | ModalState::AddWorkspace { input, .. }
-            | ModalState::RenameArtifact { input, .. }
-                if !input.text.is_empty() =>
-            {
-                Some((input.text.clone(), "已复制输入框内容"))
+            ModalState::Prompt(p) if !p.input.text.is_empty() => {
+                Some((p.input.text.clone(), "已复制输入框内容"))
             }
             ModalState::FilePicker { filter, .. } if !filter.text.is_empty() => {
                 Some((filter.text.clone(), "已复制搜索内容"))

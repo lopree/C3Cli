@@ -2,12 +2,13 @@ mod app;
 mod avatars;
 mod markdown;
 mod sessions;
+mod text;
 mod theme;
 mod ui;
 
 use app::{
-    App, ArchiveTreeRow, InputBuffer, LeftBottomTab, ModalState, RightSidebarTab, SettingsTab,
-    SidebarSessionFilter, SidebarTreeRow, SkillsFilterTab,
+    App, ArchiveTreeRow, InputBuffer, LeftBottomTab, ModalState, SettingsTab, SidebarTreeRow,
+    SkillsFilterTab,
 };
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -446,20 +447,11 @@ fn run_tui(app: &mut App) -> io::Result<()> {
 
 fn handle_paste(app: &mut App, pasted: &str) {
     match &mut app.modal {
-        ModalState::RenameSession { input, .. } | ModalState::EditOutlineItem { input, .. } => {
+        ModalState::Prompt(prompt) => {
             for ch in pasted.chars().filter(|c| *c != '\r' && *c != '\n') {
-                input.insert_char(ch);
+                prompt.input.insert_char(ch);
             }
-            app.note_user_input();
-        }
-        ModalState::AddWorkspace { input, error }
-        | ModalState::RenameArtifact { input, error, .. }
-        | ModalState::CreateArchiveFolder { input, error, .. }
-        | ModalState::RenameArchiveFolder { input, error, .. } => {
-            for ch in pasted.chars().filter(|c| *c != '\r' && *c != '\n') {
-                input.insert_char(ch);
-            }
-            *error = None;
+            prompt.error = None;
             app.note_user_input();
         }
         ModalState::FilePicker { filter, .. } => {
@@ -647,20 +639,7 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
         MouseEventKind::Down(MouseButton::Right) => {
             let x = mouse.column;
             let y = mouse.row;
-            let can_open_context = matches!(
-                app.modal,
-                ModalState::None
-                    | ModalState::RightFileContextMenu { .. }
-                    | ModalState::WorkspaceContextMenu { .. }
-                    | ModalState::SidebarFilterMenu { .. }
-                    | ModalState::SessionContextMenu { .. }
-                    | ModalState::ArchiveHeaderContextMenu { .. }
-                    | ModalState::ArchiveFolderContextMenu { .. }
-                    | ModalState::MoveArchiveSessionMenu { .. }
-                    | ModalState::TodoContextMenu { .. }
-                    | ModalState::ComposerContextMenu { .. }
-                    | ModalState::OutlineContextMenu { .. }
-            );
+            let can_open_context = matches!(app.modal, ModalState::None | ModalState::PopupMenu(_));
             if can_open_context && rect_contains(app.hits.composer_editor_rect, x, y) {
                 app.open_composer_context_menu(x, y);
                 return;
@@ -805,45 +784,35 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
             let y = mouse.row;
 
             match &app.modal {
-                ModalState::RenameSession { .. } => {
+                ModalState::Prompt(_) => {
                     if rect_contains(app.hits.modal_confirm_btn, x, y) {
-                        app.confirm_rename_modal();
+                        let _ = app.confirm_prompt_modal(persist);
                     } else if rect_contains(app.hits.modal_cancel_btn, x, y) {
                         app.close_modal();
                     }
                 }
-                ModalState::ConfirmDeleteSession { .. } => {
+                ModalState::Confirm(kind) => {
+                    let is_quit = matches!(kind, app::ConfirmKind::Quit);
+                    let clicked_top_close =
+                        is_quit && clicked_modal_top_close(app.hits.center_modal_area, 36, x, y);
                     if rect_contains(app.hits.modal_confirm_btn, x, y) {
-                        app.confirm_delete_modal(persist);
-                    } else if rect_contains(app.hits.modal_cancel_btn, x, y) {
+                        app.confirm_dialog(persist);
+                    } else if rect_contains(app.hits.modal_cancel_btn, x, y) || clicked_top_close {
                         app.close_modal();
                     }
                 }
-                ModalState::AddWorkspace { .. } => {
-                    if rect_contains(app.hits.modal_confirm_btn, x, y) {
-                        let _ = app.confirm_add_workspace_modal(persist);
-                    } else if rect_contains(app.hits.modal_cancel_btn, x, y) {
+                ModalState::PopupMenu(menu) => {
+                    let is_filter = matches!(menu.kind, app::PopupMenuKind::SidebarFilter);
+                    if is_filter && rect_contains(app.hits.sidebar_filter_btn, x, y) {
                         app.close_modal();
-                    }
-                }
-                ModalState::RenameArtifact { .. } => {
-                    if rect_contains(app.hits.modal_confirm_btn, x, y) {
-                        let _ = app.confirm_rename_artifact_modal(persist);
-                    } else if rect_contains(app.hits.modal_cancel_btn, x, y) {
-                        app.close_modal();
-                    }
-                }
-                ModalState::CreateArchiveFolder { .. } => {
-                    if rect_contains(app.hits.modal_confirm_btn, x, y) {
-                        let _ = app.confirm_create_archive_folder_modal(persist);
-                    } else if rect_contains(app.hits.modal_cancel_btn, x, y) {
-                        app.close_modal();
-                    }
-                }
-                ModalState::RenameArchiveFolder { .. } => {
-                    if rect_contains(app.hits.modal_confirm_btn, x, y) {
-                        let _ = app.confirm_rename_archive_folder_modal(persist);
-                    } else if rect_contains(app.hits.modal_cancel_btn, x, y) {
+                    } else if let Some(inner) = app.hits.context_menu_items_inner
+                        && rect_contains(Some(inner), x, y)
+                    {
+                        let idx = (y - inner.y) as usize;
+                        if idx < menu.len() {
+                            app.confirm_popup_menu_index(idx, persist);
+                        }
+                    } else if !rect_contains(app.hits.context_menu_area, x, y) {
                         app.close_modal();
                     }
                 }
@@ -1109,180 +1078,6 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                         app.close_modal();
                     }
                 }
-                ModalState::ConfirmQuit => {
-                    let clicked_top_close =
-                        clicked_modal_top_close(app.hits.center_modal_area, 36, x, y);
-                    if rect_contains(app.hits.modal_confirm_btn, x, y) {
-                        app.should_quit = true;
-                    } else if rect_contains(app.hits.modal_cancel_btn, x, y) || clicked_top_close {
-                        app.close_modal();
-                    }
-                }
-                ModalState::WorkspaceContextMenu {
-                    workspace, items, ..
-                } => {
-                    if let Some(inner) = app.hits.context_menu_items_inner
-                        && rect_contains(Some(inner), x, y)
-                    {
-                        let idx = (y - inner.y) as usize;
-                        if let Some(action) = items.get(idx).copied() {
-                            let ws = workspace.clone();
-                            app.close_modal();
-                            app.execute_workspace_menu_action(&ws, action, persist);
-                        }
-                    } else if !rect_contains(app.hits.context_menu_area, x, y) {
-                        app.close_modal();
-                    }
-                }
-                ModalState::SessionContextMenu {
-                    session_id,
-                    session_title,
-                    anchor_x,
-                    anchor_y,
-                    items,
-                    ..
-                } => {
-                    if let Some(inner) = app.hits.context_menu_items_inner
-                        && rect_contains(Some(inner), x, y)
-                    {
-                        let idx = (y - inner.y) as usize;
-                        if let Some(action) = items.get(idx).copied() {
-                            let sid = session_id.clone();
-                            let stitle = session_title.clone();
-                            let anchor = (*anchor_x, *anchor_y);
-                            app.close_modal();
-                            app.execute_session_menu_action(sid, stitle, action, anchor, persist);
-                        }
-                    } else if !rect_contains(app.hits.context_menu_area, x, y) {
-                        app.close_modal();
-                    }
-                }
-                ModalState::ArchiveHeaderContextMenu { items, .. } => {
-                    if let Some(inner) = app.hits.context_menu_items_inner
-                        && rect_contains(Some(inner), x, y)
-                    {
-                        let idx = (y - inner.y) as usize;
-                        if let Some(action) = items.get(idx).copied() {
-                            app.close_modal();
-                            app.execute_archive_header_menu_action(action);
-                        }
-                    } else if !rect_contains(app.hits.context_menu_area, x, y) {
-                        app.close_modal();
-                    }
-                }
-                ModalState::ArchiveFolderContextMenu {
-                    folder_name, items, ..
-                } => {
-                    if let Some(inner) = app.hits.context_menu_items_inner
-                        && rect_contains(Some(inner), x, y)
-                    {
-                        let idx = (y - inner.y) as usize;
-                        if let Some(action) = items.get(idx).copied() {
-                            let fname = folder_name.clone();
-                            app.close_modal();
-                            app.execute_archive_folder_menu_action(fname, action, persist);
-                        }
-                    } else if !rect_contains(app.hits.context_menu_area, x, y) {
-                        app.close_modal();
-                    }
-                }
-                ModalState::MoveArchiveSessionMenu {
-                    session_id, items, ..
-                } => {
-                    if let Some(inner) = app.hits.context_menu_items_inner
-                        && rect_contains(Some(inner), x, y)
-                    {
-                        let idx = (y - inner.y) as usize;
-                        if let Some(target) = items.get(idx).cloned() {
-                            let sid = session_id.clone();
-                            app.close_modal();
-                            app.execute_move_archive_session_target(sid, target, persist);
-                        }
-                    } else if !rect_contains(app.hits.context_menu_area, x, y) {
-                        app.close_modal();
-                    }
-                }
-                ModalState::RightFileContextMenu {
-                    file_idx, items, ..
-                } => {
-                    if let Some(inner) = app.hits.context_menu_items_inner
-                        && rect_contains(Some(inner), x, y)
-                    {
-                        let idx = (y - inner.y) as usize;
-                        if let Some(action) = items.get(idx).copied() {
-                            let f_idx = *file_idx;
-                            app.close_modal();
-                            let _ = app.execute_right_file_menu_action(f_idx, action, persist);
-                        }
-                    } else if !rect_contains(app.hits.context_menu_area, x, y) {
-                        app.close_modal();
-                    }
-                }
-                ModalState::TodoContextMenu { todo_id, items, .. } => {
-                    if let Some(inner) = app.hits.context_menu_items_inner
-                        && rect_contains(Some(inner), x, y)
-                    {
-                        let idx = (y - inner.y) as usize;
-                        if let Some(action) = items.get(idx).copied() {
-                            let id = *todo_id;
-                            app.close_modal();
-                            app.execute_todo_menu_action(id, action, persist);
-                        }
-                    } else if !rect_contains(app.hits.context_menu_area, x, y) {
-                        app.close_modal();
-                    }
-                }
-                ModalState::ComposerContextMenu { items, .. } => {
-                    if let Some(inner) = app.hits.context_menu_items_inner
-                        && rect_contains(Some(inner), x, y)
-                    {
-                        let idx = (y - inner.y) as usize;
-                        if let Some(action) = items.get(idx).copied() {
-                            app.close_modal();
-                            app.execute_composer_menu_action(action, persist);
-                        }
-                    } else if !rect_contains(app.hits.context_menu_area, x, y) {
-                        app.close_modal();
-                    }
-                }
-                ModalState::SidebarFilterMenu { .. } => {
-                    if rect_contains(app.hits.sidebar_filter_btn, x, y) {
-                        app.close_modal();
-                    } else if let Some(inner) = app.hits.context_menu_items_inner
-                        && rect_contains(Some(inner), x, y)
-                    {
-                        let idx = (y - inner.y) as usize;
-                        if let Some(&filter) = SidebarSessionFilter::ALL_ITEMS.get(idx) {
-                            app.close_modal();
-                            app.set_sidebar_filter(filter);
-                        }
-                    } else if !rect_contains(app.hits.context_menu_area, x, y) {
-                        app.close_modal();
-                    }
-                }
-                ModalState::OutlineContextMenu {
-                    turn_idx, items, ..
-                } => {
-                    if let Some(inner) = app.hits.context_menu_items_inner
-                        && rect_contains(Some(inner), x, y)
-                    {
-                        let idx = (y - inner.y) as usize;
-                        if let Some(action) = items.get(idx).copied() {
-                            let t_idx = *turn_idx;
-                            app.close_modal();
-                            app.execute_outline_menu_action(t_idx, action, persist);
-                        }
-                    } else if !rect_contains(app.hits.context_menu_area, x, y) {
-                        app.close_modal();
-                    }
-                }
-                ModalState::EditOutlineItem { .. } => {
-                    if rect_contains(app.hits.modal_confirm_btn, x, y) {
-                        let _ = app.confirm_edit_outline_modal(persist);
-                    } else if rect_contains(app.hits.modal_cancel_btn, x, y) {
-                        app.close_modal();
-                    }
-                }
                 ModalState::AgentQuestion { .. } => {
                     let clicked_top_close =
                         clicked_modal_top_close(app.hits.center_modal_area, 36, x, y);
@@ -1323,20 +1118,10 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                         app.click_slash_suggestion(idx, persist);
                     } else if rect_contains(app.hits.slash_popup_area, x, y) {
                         app.chat_selection = None;
-                    } else if rect_contains(app.hits.quit_btn, x, y) {
-                        app.open_quit_confirm();
-                    } else if rect_contains(app.hits.maximize_btn, x, y) {
-                        app.trigger_window_toggle_maximize(persist);
-                    } else if rect_contains(app.hits.minimize_btn, x, y) {
-                        app.trigger_window_minimize(persist);
-                    } else if rect_contains(app.hits.settings_btn, x, y) {
-                        app.open_settings_modal();
-                    } else if rect_contains(app.hits.cli_btn, x, y) {
-                        app.chat_selection = None;
-                        let _ = app.open_active_session_in_cli(persist);
-                    } else if rect_contains(app.hits.stop_turn_btn, x, y) {
-                        app.chat_selection = None;
-                        let _ = app.cancel_active_turn(true);
+                    } else if let Some(chrome_action) =
+                        app.hits.hit_test_at_min_layer(x, y, app::HitLayer::Chrome)
+                    {
+                        app.dispatch_ui_hit_action(chrome_action, persist);
                     } else if let Some((_, raw_text, label)) = app
                         .hits
                         .chat_copy_buttons
@@ -1353,75 +1138,18 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                         app.begin_chat_selection(chat_rect, x, y);
                     } else {
                         app.chat_selection = None;
-                        if rect_contains(app.hits.sidebar_search_btn, x, y) {
-                            app.toggle_sidebar_search();
-                        } else if rect_contains(app.hits.add_workspace_btn, x, y) {
-                            app.sidebar_search_active = false;
-                            app.open_add_workspace_modal();
-                        } else if let Some(fbtn) = app.hits.sidebar_filter_btn
-                            && rect_contains(Some(fbtn), x, y)
-                        {
-                            app.open_sidebar_filter_menu(
-                                fbtn.right().saturating_sub(21),
-                                fbtn.y.saturating_add(1),
-                            );
-                        } else if rect_contains(app.hits.sidebar_filter_clear_btn, x, y)
-                            || rect_contains(app.hits.sidebar_filter_show_all_btn, x, y)
-                        {
-                            app.set_sidebar_filter(SidebarSessionFilter::All);
-                        } else if rect_contains(app.hits.toggle_all_workspaces_btn, x, y) {
-                            app.sidebar_search_active = false;
-                            app.toggle_all_workspaces_collapse();
-                        } else if rect_contains(app.hits.left_bottom_todo_tab, x, y) {
-                            app.switch_left_bottom_tab(LeftBottomTab::Todo);
-                        } else if rect_contains(app.hits.left_bottom_fx_tab, x, y) {
-                            app.switch_left_bottom_tab(LeftBottomTab::FxRates);
-                        } else if rect_contains(app.hits.left_bottom_schedules_tab, x, y) {
-                            app.switch_left_bottom_tab(LeftBottomTab::Schedules);
-                        } else if rect_contains(app.hits.top_config_rules_row, x, y) {
-                            let _ =
-                                app.open_top_config_item(crate::app::TopConfigItem::Rules, persist);
-                        } else if rect_contains(app.hits.top_config_skills_row, x, y) {
-                            let _ = app
-                                .open_top_config_item(crate::app::TopConfigItem::Skills, persist);
-                        } else if rect_contains(app.hits.top_config_mcp_row, x, y) {
-                            let _ =
-                                app.open_top_config_item(crate::app::TopConfigItem::Mcp, persist);
-                        } else if rect_contains(app.hits.top_config_about_me_row, x, y) {
-                            let _ = app
-                                .open_top_config_item(crate::app::TopConfigItem::AboutMe, persist);
-                        } else if let Some((_, stats_tab)) = app
-                            .hits
-                            .token_stats_tab_btns
-                            .iter()
-                            .copied()
-                            .find(|(r, _)| rect_contains(Some(*r), x, y))
-                        {
-                            app.switch_token_stats_tab(stats_tab);
-                        } else if rect_contains(app.hits.heatmap_prev_month_btn, x, y) {
-                            app.step_heatmap_month(-1);
-                        } else if rect_contains(app.hits.heatmap_next_month_btn, x, y) {
-                            app.step_heatmap_month(1);
+                        if let Some(action) = app.hits.hit_test(x, y) {
+                            app.dispatch_ui_hit_action(action, persist);
                         } else if let Some(sb_rect) = app.hits.token_stats_scrollbar
                             && rect_contains(Some(sb_rect), x, y)
                         {
                             app.token_stats_scrollbar_dragging = true;
                             app.set_token_stats_scroll_from_scrollbar(sb_rect, y);
-                        } else if rect_contains(app.hits.btw_close_btn, x, y) {
-                            app.close_btw_drawer();
-                        } else if rect_contains(app.hits.btw_expand_btn, x, y) {
-                            app.expand_btw_drawer();
-                        } else if rect_contains(app.hits.btw_copy_btn, x, y) {
-                            let _ = app.copy_btw_answer(persist);
                         } else if let Some(sb_rect) = app.hits.btw_drawer_scrollbar
                             && rect_contains(Some(sb_rect), x, y)
                         {
                             app.btw_scrollbar_dragging = true;
                             app.set_btw_scroll_from_scrollbar(sb_rect, y);
-                        } else if rect_contains(app.hits.right_outline_tab, x, y) {
-                            app.switch_right_sidebar_tab(RightSidebarTab::Outline);
-                        } else if rect_contains(app.hits.right_files_tab, x, y) {
-                            app.switch_right_sidebar_tab(RightSidebarTab::Files);
                         } else if let Some(sb_rect) = app.hits.todo_scrollbar
                             && rect_contains(Some(sb_rect), x, y)
                         {
@@ -1455,8 +1183,6 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                                     }
                                 }
                             }
-                        } else if rect_contains(app.hits.sidebar_archive_add_folder_btn, x, y) {
-                            app.open_create_archive_folder_modal(None);
                         } else if rect_contains(app.hits.sidebar_archive_header, x, y) {
                             app.toggle_archive_collapse();
                         } else if let Some(arch_rect) = app.hits.sidebar_archive_list
@@ -1492,21 +1218,11 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                         {
                             let row = (y - outline_rect.y) as usize;
                             let _ = app.click_outline_row(row);
-                        } else if rect_contains(app.hits.fx_invert_btn, x, y) {
-                            app.toggle_fx_inverted();
-                        } else if rect_contains(app.hits.fx_refresh_btn, x, y) {
-                            app.request_live_fx_refresh(true);
                         } else if let Some(files_rect) = app.hits.files_inner
                             && rect_contains(Some(files_rect), x, y)
                         {
                             let row = (y - files_rect.y) as usize;
                             let _ = app.open_right_file_row(row, persist);
-                        } else if rect_contains(app.hits.mode_btn, x, y) {
-                            app.toggle_exec_mode();
-                        } else if rect_contains(app.hits.model_btn, x, y) {
-                            app.open_model_picker();
-                        } else if rect_contains(app.hits.upload_file_btn, x, y) {
-                            app.open_local_file_upload(persist);
                         } else if rect_contains(app.hits.composer_rect, x, y) {
                             app.sidebar_search_active = false;
                             if let Some(ed_rect) = app.hits.composer_editor_rect
@@ -1638,99 +1354,38 @@ fn handle_key_with_persistence(app: &mut App, key: KeyEvent, persist: bool) {
     }
 
     match &mut app.modal {
-        ModalState::RenameSession { input, .. } => {
-            match key.code {
-                KeyCode::Esc => app.close_modal(),
-                KeyCode::Enter => app.confirm_rename_modal(),
-                _ => {
-                    if edit_single_line_buffer(input, key) {
-                        app.note_user_input();
-                    }
-                }
-            }
-            return;
-        }
-        ModalState::EditOutlineItem { input, .. } => {
+        ModalState::Prompt(prompt) => {
             match key.code {
                 KeyCode::Esc => app.close_modal(),
                 KeyCode::Enter => {
-                    let _ = app.confirm_edit_outline_modal(persist);
+                    let _ = app.confirm_prompt_modal(persist);
                 }
                 _ => {
-                    if edit_single_line_buffer(input, key) {
+                    if edit_single_line_buffer(&mut prompt.input, key) {
+                        prompt.error = None;
                         app.note_user_input();
                     }
                 }
             }
             return;
         }
-        ModalState::ConfirmDeleteSession { .. } => {
+        ModalState::Confirm(_) => {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => app.close_modal(),
                 KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    app.confirm_delete_modal(persist);
+                    app.confirm_dialog(persist);
                 }
                 _ => {}
             }
             return;
         }
-        ModalState::AddWorkspace { input, error } => {
+        ModalState::PopupMenu(menu) => {
             match key.code {
                 KeyCode::Esc => app.close_modal(),
-                KeyCode::Enter => {
-                    let _ = app.confirm_add_workspace_modal(persist);
-                }
-                _ => {
-                    if edit_single_line_buffer(input, key) {
-                        *error = None;
-                        app.note_user_input();
-                    }
-                }
-            }
-            return;
-        }
-        ModalState::RenameArtifact { input, error, .. } => {
-            match key.code {
-                KeyCode::Esc => app.close_modal(),
-                KeyCode::Enter => {
-                    let _ = app.confirm_rename_artifact_modal(persist);
-                }
-                _ => {
-                    if edit_single_line_buffer(input, key) {
-                        *error = None;
-                        app.note_user_input();
-                    }
-                }
-            }
-            return;
-        }
-        ModalState::CreateArchiveFolder { input, error, .. } => {
-            match key.code {
-                KeyCode::Esc => app.close_modal(),
-                KeyCode::Enter => {
-                    let _ = app.confirm_create_archive_folder_modal(persist);
-                }
-                _ => {
-                    if edit_single_line_buffer(input, key) {
-                        *error = None;
-                        app.note_user_input();
-                    }
-                }
-            }
-            return;
-        }
-        ModalState::RenameArchiveFolder { input, error, .. } => {
-            match key.code {
-                KeyCode::Esc => app.close_modal(),
-                KeyCode::Enter => {
-                    let _ = app.confirm_rename_archive_folder_modal(persist);
-                }
-                _ => {
-                    if edit_single_line_buffer(input, key) {
-                        *error = None;
-                        app.note_user_input();
-                    }
-                }
+                KeyCode::Up | KeyCode::Char('k') => menu.step_up(),
+                KeyCode::Down | KeyCode::Char('j') => menu.step_down(),
+                KeyCode::Enter => app.confirm_popup_menu(persist),
+                _ => {}
             }
             return;
         }
@@ -1819,234 +1474,6 @@ fn handle_key_with_persistence(app: &mut App, key: KeyEvent, persist: bool) {
                         _ => {}
                     },
                 },
-            }
-            return;
-        }
-        ModalState::WorkspaceContextMenu {
-            workspace,
-            items,
-            selected,
-            ..
-        } => {
-            match key.code {
-                KeyCode::Esc => app.close_modal(),
-                KeyCode::Up | KeyCode::Char('k') => {
-                    if *selected > 0 {
-                        *selected -= 1;
-                    }
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if *selected + 1 < items.len() {
-                        *selected += 1;
-                    }
-                }
-                KeyCode::Enter => {
-                    if let Some(act) = items.get(*selected).copied() {
-                        let ws = workspace.clone();
-                        app.close_modal();
-                        app.execute_workspace_menu_action(&ws, act, persist);
-                    }
-                }
-                _ => {}
-            }
-            return;
-        }
-        ModalState::SessionContextMenu {
-            session_id,
-            session_title,
-            anchor_x,
-            anchor_y,
-            items,
-            selected,
-        } => {
-            match key.code {
-                KeyCode::Esc => app.close_modal(),
-                KeyCode::Up | KeyCode::Char('k') => {
-                    if *selected > 0 {
-                        *selected -= 1;
-                    }
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if *selected + 1 < items.len() {
-                        *selected += 1;
-                    }
-                }
-                KeyCode::Enter => {
-                    if let Some(act) = items.get(*selected).copied() {
-                        let sid = session_id.clone();
-                        let stitle = session_title.clone();
-                        let anchor = (*anchor_x, *anchor_y);
-                        app.close_modal();
-                        app.execute_session_menu_action(sid, stitle, act, anchor, persist);
-                    }
-                }
-                _ => {}
-            }
-            return;
-        }
-        ModalState::ArchiveHeaderContextMenu {
-            items, selected, ..
-        } => {
-            match key.code {
-                KeyCode::Esc => app.close_modal(),
-                KeyCode::Up | KeyCode::Char('k') => {
-                    if *selected > 0 {
-                        *selected -= 1;
-                    }
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if *selected + 1 < items.len() {
-                        *selected += 1;
-                    }
-                }
-                KeyCode::Enter => {
-                    if let Some(act) = items.get(*selected).copied() {
-                        app.close_modal();
-                        app.execute_archive_header_menu_action(act);
-                    }
-                }
-                _ => {}
-            }
-            return;
-        }
-        ModalState::ArchiveFolderContextMenu {
-            folder_name,
-            items,
-            selected,
-            ..
-        } => {
-            match key.code {
-                KeyCode::Esc => app.close_modal(),
-                KeyCode::Up | KeyCode::Char('k') => {
-                    if *selected > 0 {
-                        *selected -= 1;
-                    }
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if *selected + 1 < items.len() {
-                        *selected += 1;
-                    }
-                }
-                KeyCode::Enter => {
-                    if let Some(act) = items.get(*selected).copied() {
-                        let fname = folder_name.clone();
-                        app.close_modal();
-                        app.execute_archive_folder_menu_action(fname, act, persist);
-                    }
-                }
-                _ => {}
-            }
-            return;
-        }
-        ModalState::MoveArchiveSessionMenu {
-            session_id,
-            items,
-            selected,
-            ..
-        } => {
-            match key.code {
-                KeyCode::Esc => app.close_modal(),
-                KeyCode::Up | KeyCode::Char('k') => {
-                    if *selected > 0 {
-                        *selected -= 1;
-                    }
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if *selected + 1 < items.len() {
-                        *selected += 1;
-                    }
-                }
-                KeyCode::Enter => {
-                    if let Some(target) = items.get(*selected).cloned() {
-                        let sid = session_id.clone();
-                        app.close_modal();
-                        app.execute_move_archive_session_target(sid, target, persist);
-                    }
-                }
-                _ => {}
-            }
-            return;
-        }
-        ModalState::RightFileContextMenu {
-            file_idx,
-            items,
-            selected,
-            ..
-        } => {
-            match key.code {
-                KeyCode::Esc => app.close_modal(),
-                KeyCode::Up | KeyCode::Char('k') => {
-                    if *selected > 0 {
-                        *selected -= 1;
-                    }
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if *selected + 1 < items.len() {
-                        *selected += 1;
-                    }
-                }
-                KeyCode::Enter => {
-                    if let Some(act) = items.get(*selected).copied() {
-                        let f_idx = *file_idx;
-                        app.close_modal();
-                        let _ = app.execute_right_file_menu_action(f_idx, act, persist);
-                    }
-                }
-                _ => {}
-            }
-            return;
-        }
-        ModalState::TodoContextMenu {
-            todo_id,
-            items,
-            selected,
-            ..
-        } => {
-            match key.code {
-                KeyCode::Esc => app.close_modal(),
-                KeyCode::Up | KeyCode::Char('k') => {
-                    if *selected > 0 {
-                        *selected -= 1;
-                    }
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if *selected + 1 < items.len() {
-                        *selected += 1;
-                    }
-                }
-                KeyCode::Enter => {
-                    if let Some(act) = items.get(*selected).copied() {
-                        let id = *todo_id;
-                        app.close_modal();
-                        app.execute_todo_menu_action(id, act, persist);
-                    }
-                }
-                _ => {}
-            }
-            return;
-        }
-        ModalState::ComposerContextMenu {
-            items, selected, ..
-        } => {
-            match key.code {
-                KeyCode::Esc => app.close_modal(),
-                KeyCode::Up | KeyCode::Char('k') => {
-                    if *selected > 0 {
-                        *selected -= 1;
-                    }
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if *selected + 1 < items.len() {
-                        *selected += 1;
-                    }
-                }
-                KeyCode::Enter => {
-                    if let Some(act) = items.get(*selected).copied() {
-                        app.close_modal();
-                        app.execute_composer_menu_action(act, persist);
-                    }
-                }
-                _ => {}
             }
             return;
         }
@@ -2213,70 +1640,6 @@ fn handle_key_with_persistence(app: &mut App, key: KeyEvent, persist: bool) {
                 KeyCode::PageDown => app.scroll_active_modal(8),
                 KeyCode::Home | KeyCode::Char('g') => app.jump_active_modal_scroll(false),
                 KeyCode::End | KeyCode::Char('G') => app.jump_active_modal_scroll(true),
-                _ => {}
-            }
-            return;
-        }
-        ModalState::SidebarFilterMenu { selected, .. } => {
-            match key.code {
-                KeyCode::Esc => app.close_modal(),
-                KeyCode::Up | KeyCode::Char('k') => {
-                    if *selected > 0 {
-                        *selected -= 1;
-                    }
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if *selected + 1 < SidebarSessionFilter::ALL_ITEMS.len() {
-                        *selected += 1;
-                    }
-                }
-                KeyCode::Enter => {
-                    let f = SidebarSessionFilter::ALL_ITEMS
-                        .get(*selected)
-                        .copied()
-                        .unwrap_or_default();
-                    app.close_modal();
-                    app.set_sidebar_filter(f);
-                }
-                _ => {}
-            }
-            return;
-        }
-        ModalState::OutlineContextMenu {
-            turn_idx,
-            items,
-            selected,
-            ..
-        } => {
-            match key.code {
-                KeyCode::Esc => app.close_modal(),
-                KeyCode::Up | KeyCode::Char('k') => {
-                    if *selected > 0 {
-                        *selected -= 1;
-                    }
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if *selected + 1 < items.len() {
-                        *selected += 1;
-                    }
-                }
-                KeyCode::Enter => {
-                    if let Some(act) = items.get(*selected).copied() {
-                        let t_idx = *turn_idx;
-                        app.close_modal();
-                        app.execute_outline_menu_action(t_idx, act, persist);
-                    }
-                }
-                _ => {}
-            }
-            return;
-        }
-        ModalState::ConfirmQuit => {
-            match key.code {
-                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => app.close_modal(),
-                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    app.should_quit = true;
-                }
                 _ => {}
             }
             return;
@@ -2523,6 +1886,10 @@ fn handle_key_with_persistence(app: &mut App, key: KeyEvent, persist: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::{
+        ConfirmKind, HitLayer, PopupMenuKind, PopupMenuState, PromptKind, PromptModalState,
+        RightSidebarTab, SidebarSessionFilter, UiHitAction,
+    };
     use crate::sessions::{SessionItem, group_sessions_by_workspace};
 
     #[test]
@@ -2622,7 +1989,13 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         };
         handle_mouse_with_persistence(&mut app, right_click, false);
-        assert!(matches!(app.modal, ModalState::WorkspaceContextMenu { .. }));
+        assert!(matches!(
+            app.modal,
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::Workspace { .. },
+                ..
+            })
+        ));
 
         // Draw menu so hit zones are populated, then left-click "＋ 新增会话"
         terminal
@@ -2768,7 +2141,13 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         };
         handle_mouse_with_persistence(&mut app, right_click_session, false);
-        assert!(matches!(app.modal, ModalState::SessionContextMenu { .. }));
+        assert!(matches!(
+            app.modal,
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::Session { .. },
+                ..
+            })
+        ));
 
         terminal
             .draw(|frame| ui::render(frame, &mut app))
@@ -2782,7 +2161,13 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         };
         handle_mouse_with_persistence(&mut app, click_rename, false);
-        assert!(matches!(app.modal, ModalState::RenameSession { .. }));
+        assert!(matches!(
+            app.modal,
+            ModalState::Prompt(PromptModalState {
+                kind: PromptKind::RenameSession { .. },
+                ..
+            })
+        ));
         app.close_modal();
 
         // 2. Drag-select text inside center chat panel -> extracts selected text & shows copy toast
@@ -2931,7 +2316,13 @@ mod tests {
             },
             false,
         );
-        assert!(matches!(app.modal, ModalState::WorkspaceContextMenu { .. }));
+        assert!(matches!(
+            app.modal,
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::Workspace { .. },
+                ..
+            })
+        ));
 
         terminal
             .draw(|frame| ui::render(frame, &mut app))
@@ -3421,7 +2812,10 @@ mod tests {
         // L3 Right-click context menu no longer exposes ExportMarkdown
         app.open_session_context_menu(1, 10, 10);
         match &app.modal {
-            ModalState::SessionContextMenu { items, .. } => {
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::Session { items, .. },
+                ..
+            }) => {
                 assert_eq!(items.len(), 5);
                 assert!(
                     !items
@@ -3445,7 +2839,13 @@ mod tests {
             },
             false,
         );
-        assert!(matches!(app.modal, ModalState::AddWorkspace { .. }));
+        assert!(matches!(
+            app.modal,
+            ModalState::Prompt(PromptModalState {
+                kind: PromptKind::AddWorkspace,
+                ..
+            })
+        ));
 
         for ch in env!("CARGO_MANIFEST_DIR").chars() {
             handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Char(ch)), false);
@@ -3727,7 +3127,13 @@ mod tests {
             },
             false,
         );
-        assert!(matches!(app.modal, ModalState::RightFileContextMenu { .. }));
+        assert!(matches!(
+            app.modal,
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::RightFile { .. },
+                ..
+            })
+        ));
 
         terminal
             .draw(|frame| ui::render(frame, &mut app))
@@ -3749,7 +3155,13 @@ mod tests {
             },
             false,
         );
-        assert!(matches!(app.modal, ModalState::RenameArtifact { .. }));
+        assert!(matches!(
+            app.modal,
+            ModalState::Prompt(PromptModalState {
+                kind: PromptKind::RenameArtifact { .. },
+                ..
+            })
+        ));
 
         // Clear existing text via Backspace and type new filename, then Enter to confirm
         for _ in 0.."notes.md".chars().count() {
@@ -4316,7 +3728,7 @@ mod tests {
             },
             false,
         );
-        assert!(matches!(app.modal, ModalState::ConfirmQuit));
+        assert!(matches!(app.modal, ModalState::Confirm(ConfirmKind::Quit)));
         t160.draw(|frame| ui::render(frame, &mut app))
             .expect("draw ConfirmQuit modal");
 
@@ -4346,7 +3758,7 @@ mod tests {
             },
             false,
         );
-        assert!(matches!(app.modal, ModalState::ConfirmQuit));
+        assert!(matches!(app.modal, ModalState::Confirm(ConfirmKind::Quit)));
         handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
         assert!(app.should_quit);
     }
@@ -4364,7 +3776,7 @@ mod tests {
 
         // 1. Pressing Esc on main view opens ConfirmQuit rather than quitting immediately
         handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Esc), false);
-        assert!(matches!(app.modal, ModalState::ConfirmQuit));
+        assert!(matches!(app.modal, ModalState::Confirm(ConfirmKind::Quit)));
         assert!(!app.should_quit);
 
         // Esc inside ConfirmQuit cancels back to None without quitting
@@ -4374,7 +3786,7 @@ mod tests {
 
         // Esc -> 'y' exits cleanly
         handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Esc), false);
-        assert!(matches!(app.modal, ModalState::ConfirmQuit));
+        assert!(matches!(app.modal, ModalState::Confirm(ConfirmKind::Quit)));
         handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Char('y')), false);
         assert!(app.should_quit);
         app.should_quit = false;
@@ -4644,7 +4056,7 @@ mod tests {
         );
         assert!(matches!(
             app.modal,
-            ModalState::TodoContextMenu { todo_id, .. } if todo_id == target_id
+            ModalState::PopupMenu(PopupMenuState { kind: PopupMenuKind::Todo { todo_id, .. }, .. }) if todo_id == target_id
         ));
         terminal
             .draw(|frame| ui::render(frame, &mut app))
@@ -4930,12 +4342,16 @@ mod tests {
                 .any(|m| m.content.contains("公开会话Alpha专属消息"))
         );
         match &app.modal {
-            ModalState::SessionContextMenu {
-                session_id,
-                session_title,
-                items,
+            ModalState::PopupMenu(PopupMenuState {
+                kind:
+                    PopupMenuKind::Session {
+                        session_id,
+                        session_title,
+                        items,
+                        ..
+                    },
                 ..
-            } => {
+            }) => {
                 assert_eq!(session_id, "sess-b");
                 assert_eq!(session_title, "机密项目Beta");
                 assert!(items.contains(&app::SessionMenuAction::TogglePrivate(false)));
@@ -4949,7 +4365,10 @@ mod tests {
             .expect("draw session context menu");
         let menu_inner = app.hits.context_menu_items_inner.expect("menu items");
         let priv_row_idx = match &app.modal {
-            ModalState::SessionContextMenu { items, .. } => items
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::Session { items, .. },
+                ..
+            }) => items
                 .iter()
                 .position(|it| *it == app::SessionMenuAction::TogglePrivate(false))
                 .expect("TogglePrivate item index"),
@@ -5028,11 +4447,15 @@ mod tests {
             false,
         );
         match &app.modal {
-            ModalState::SessionContextMenu {
-                session_title,
-                items,
+            ModalState::PopupMenu(PopupMenuState {
+                kind:
+                    PopupMenuKind::Session {
+                        session_title,
+                        items,
+                        ..
+                    },
                 ..
-            } => {
+            }) => {
                 assert_eq!(session_title, "********");
                 assert!(items.contains(&app::SessionMenuAction::TogglePrivate(true)));
             }
@@ -5043,7 +4466,10 @@ mod tests {
             .expect("draw menu for private session");
         let menu_inner2 = app.hits.context_menu_items_inner.expect("menu items 2");
         let unpriv_row_idx = match &app.modal {
-            ModalState::SessionContextMenu { items, .. } => items
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::Session { items, .. },
+                ..
+            }) => items
                 .iter()
                 .position(|it| *it == app::SessionMenuAction::TogglePrivate(true))
                 .expect("TogglePrivate(true) item index"),
@@ -5096,13 +4522,22 @@ mod tests {
             },
             false,
         );
-        assert!(matches!(app.modal, ModalState::WorkspaceContextMenu { .. }));
+        assert!(matches!(
+            app.modal,
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::Workspace { .. },
+                ..
+            })
+        ));
         terminal
             .draw(|frame| ui::render(frame, &mut app))
             .expect("draw workspace menu");
         let ws_menu_inner = app.hits.context_menu_items_inner.expect("ws menu items");
         let ws_priv_idx = match &app.modal {
-            ModalState::WorkspaceContextMenu { items, .. } => items
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::Workspace { items, .. },
+                ..
+            }) => items
                 .iter()
                 .position(|it| *it == app::WorkspaceMenuAction::TogglePrivate(false))
                 .expect("workspace TogglePrivate(false)"),
@@ -5162,11 +4597,15 @@ mod tests {
             false,
         );
         match &app.modal {
-            ModalState::WorkspaceContextMenu {
-                workspace_label,
-                items,
+            ModalState::PopupMenu(PopupMenuState {
+                kind:
+                    PopupMenuKind::Workspace {
+                        workspace_label,
+                        items,
+                        ..
+                    },
                 ..
-            } => {
+            }) => {
                 assert_eq!(workspace_label, "***************");
                 assert!(items.contains(&app::WorkspaceMenuAction::TogglePrivate(true)));
             }
@@ -5177,7 +4616,10 @@ mod tests {
             .expect("draw workspace menu off");
         let ws_menu_inner2 = app.hits.context_menu_items_inner.expect("ws menu items 2");
         let ws_unpriv_idx = match &app.modal {
-            ModalState::WorkspaceContextMenu { items, .. } => items
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::Workspace { items, .. },
+                ..
+            }) => items
                 .iter()
                 .position(|it| *it == app::WorkspaceMenuAction::TogglePrivate(true))
                 .expect("workspace TogglePrivate(true)"),
@@ -6964,9 +6406,13 @@ mod tests {
             false,
         );
         let archive_item_idx = match &app.modal {
-            ModalState::SessionContextMenu {
-                session_id, items, ..
-            } => {
+            ModalState::PopupMenu(PopupMenuState {
+                kind:
+                    PopupMenuKind::Session {
+                        session_id, items, ..
+                    },
+                ..
+            }) => {
                 assert_eq!(session_id, "sess-b");
                 assert!(items.contains(&SessionMenuAction::ToggleArchive(false)));
                 assert_eq!(SessionMenuAction::ToggleArchive(false).label(), "归档会话");
@@ -7052,9 +6498,13 @@ mod tests {
             false,
         );
         let unarchive_item_idx = match &app.modal {
-            ModalState::SessionContextMenu {
-                session_id, items, ..
-            } => {
+            ModalState::PopupMenu(PopupMenuState {
+                kind:
+                    PopupMenuKind::Session {
+                        session_id, items, ..
+                    },
+                ..
+            }) => {
                 assert_eq!(session_id, "sess-b");
                 assert!(items.contains(&SessionMenuAction::ToggleArchive(true)));
                 assert_eq!(SessionMenuAction::ToggleArchive(true).label(), "取消归档");
@@ -7227,7 +6677,10 @@ mod tests {
             false,
         );
         let copy_idx = match &app.modal {
-            ModalState::ComposerContextMenu { items, .. } => {
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::Composer { items, .. },
+                ..
+            }) => {
                 assert_eq!(
                     items,
                     &vec![
@@ -7781,9 +7234,17 @@ mod tests {
         );
         assert!(matches!(
             app.modal,
-            ModalState::EditOutlineItem { turn_idx: 1, .. }
+            ModalState::Prompt(PromptModalState {
+                kind: PromptKind::EditOutlineItem { turn_idx: 1, .. },
+                ..
+            })
         ));
-        if let ModalState::EditOutlineItem { input, .. } = &mut app.modal {
+        if let ModalState::Prompt(PromptModalState {
+            input,
+            kind: PromptKind::EditOutlineItem { .. },
+            ..
+        }) = &mut app.modal
+        {
             input.text = "自定义大纲标题A".into();
             input.char_cursor = input.text.chars().count();
         }
@@ -7820,10 +7281,14 @@ mod tests {
         );
         assert!(matches!(
             app.modal,
-            ModalState::OutlineContextMenu { turn_idx: 1, ref items, .. }
+            ModalState::PopupMenu(PopupMenuState { kind: PopupMenuKind::Outline { turn_idx: 1, ref items, .. }, .. })
             if items.contains(&crate::app::OutlineMenuAction::Reset)
         ));
-        if let ModalState::OutlineContextMenu { ref items, .. } = app.modal {
+        if let ModalState::PopupMenu(PopupMenuState {
+            kind: PopupMenuKind::Outline { ref items, .. },
+            ..
+        }) = app.modal
+        {
             let reset_pos = items
                 .iter()
                 .position(|a| *a == crate::app::OutlineMenuAction::Reset)
@@ -8055,7 +7520,10 @@ mod tests {
             false,
         );
         match &app.modal {
-            ModalState::SessionContextMenu { items, .. } => {
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::Session { items, .. },
+                ..
+            }) => {
                 assert!(!items.contains(&SessionMenuAction::MoveToArchiveFolder));
             }
             other => panic!("expected SessionContextMenu, got {other:?}"),
@@ -8079,10 +7547,13 @@ mod tests {
         );
         assert!(matches!(
             app.modal,
-            ModalState::CreateArchiveFolder {
-                move_session_id: None,
+            ModalState::Prompt(PromptModalState {
+                kind: PromptKind::CreateArchiveFolder {
+                    move_session_id: None,
+                    ..
+                },
                 ..
-            }
+            })
         ));
         for ch in "项目归档".chars() {
             handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Char(ch)), false);
@@ -8117,7 +7588,10 @@ mod tests {
             false,
         );
         match &app.modal {
-            ModalState::ArchiveHeaderContextMenu { items, .. } => {
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::ArchiveHeader { items, .. },
+                ..
+            }) => {
                 assert!(items.contains(&ArchiveHeaderMenuAction::CreateFolder));
             }
             other => panic!("expected ArchiveHeaderContextMenu, got {other:?}"),
@@ -8146,7 +7620,10 @@ mod tests {
             false,
         );
         let move_idx = match &app.modal {
-            ModalState::SessionContextMenu { items, .. } => items
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::Session { items, .. },
+                ..
+            }) => items
                 .iter()
                 .position(|it| *it == SessionMenuAction::MoveToArchiveFolder)
                 .expect("MoveToArchiveFolder in archived session context menu"),
@@ -8165,9 +7642,13 @@ mod tests {
             false,
         );
         let existing_idx = match &app.modal {
-            ModalState::MoveArchiveSessionMenu {
-                session_id, items, ..
-            } => {
+            ModalState::PopupMenu(PopupMenuState {
+                kind:
+                    PopupMenuKind::MoveArchiveSession {
+                        session_id, items, ..
+                    },
+                ..
+            }) => {
                 assert_eq!(session_id, "sess-b");
                 assert!(items.contains(&ArchiveMoveTarget::CreateNewFolder));
                 items
@@ -8263,7 +7744,10 @@ mod tests {
             false,
         );
         let move_idx_c = match &app.modal {
-            ModalState::SessionContextMenu { items, .. } => items
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::Session { items, .. },
+                ..
+            }) => items
                 .iter()
                 .position(|it| *it == SessionMenuAction::MoveToArchiveFolder)
                 .unwrap(),
@@ -8282,7 +7766,10 @@ mod tests {
             false,
         );
         let create_new_idx = match &app.modal {
-            ModalState::MoveArchiveSessionMenu { items, .. } => items
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::MoveArchiveSession { items, .. },
+                ..
+            }) => items
                 .iter()
                 .position(|t| *t == ArchiveMoveTarget::CreateNewFolder)
                 .expect("CreateNewFolder"),
@@ -8302,10 +7789,8 @@ mod tests {
         );
         assert!(matches!(
             app.modal,
-            ModalState::CreateArchiveFolder {
-                move_session_id: Some(ref sid),
-                ..
-            } if sid == "sess-c"
+            ModalState::Prompt(PromptModalState { kind: PromptKind::CreateArchiveFolder { move_session_id: Some(ref sid),
+                .. }, .. }) if sid == "sess-c"
         ));
         for ch in "重要客户".chars() {
             handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Char(ch)), false);
@@ -8337,7 +7822,10 @@ mod tests {
             false,
         );
         let move_idx_b2 = match &app.modal {
-            ModalState::SessionContextMenu { items, .. } => items
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::Session { items, .. },
+                ..
+            }) => items
                 .iter()
                 .position(|it| *it == SessionMenuAction::MoveToArchiveFolder)
                 .unwrap(),
@@ -8356,7 +7844,10 @@ mod tests {
             false,
         );
         let root_idx = match &app.modal {
-            ModalState::MoveArchiveSessionMenu { items, .. } => items
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::MoveArchiveSession { items, .. },
+                ..
+            }) => items
                 .iter()
                 .position(|t| *t == ArchiveMoveTarget::ArchiveRoot)
                 .expect("ArchiveRoot"),
@@ -8395,9 +7886,13 @@ mod tests {
             false,
         );
         let rename_idx = match &app.modal {
-            ModalState::ArchiveFolderContextMenu {
-                folder_name, items, ..
-            } => {
+            ModalState::PopupMenu(PopupMenuState {
+                kind:
+                    PopupMenuKind::ArchiveFolder {
+                        folder_name, items, ..
+                    },
+                ..
+            }) => {
                 assert_eq!(folder_name, "重要客户");
                 items
                     .iter()
@@ -8418,7 +7913,12 @@ mod tests {
             },
             false,
         );
-        if let ModalState::RenameArchiveFolder { input, .. } = &mut app.modal {
+        if let ModalState::Prompt(PromptModalState {
+            input,
+            kind: PromptKind::RenameArchiveFolder { .. },
+            ..
+        }) = &mut app.modal
+        {
             *input = InputBuffer::from_text("VIP客户");
         } else {
             panic!("expected RenameArchiveFolder");
@@ -8452,7 +7952,10 @@ mod tests {
             false,
         );
         let del_idx = match &app.modal {
-            ModalState::ArchiveFolderContextMenu { items, .. } => items
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::ArchiveFolder { items, .. },
+                ..
+            }) => items
                 .iter()
                 .position(|a| *a == ArchiveFolderMenuAction::Delete)
                 .unwrap(),
@@ -8818,7 +8321,11 @@ mod tests {
         );
         assert!(matches!(
             app.modal,
-            ModalState::SidebarFilterMenu { selected: 0, .. }
+            ModalState::PopupMenu(PopupMenuState {
+                selected: 0,
+                kind: PopupMenuKind::SidebarFilter,
+                ..
+            })
         ));
         terminal.draw(|f| ui::render(f, &mut app)).unwrap();
         let menu_screen: String = {
@@ -9028,7 +8535,7 @@ mod tests {
         );
         assert!(matches!(
             app.modal,
-            ModalState::SessionContextMenu { ref session_id, .. } if session_id == "s-ws1-old"
+            ModalState::PopupMenu(PopupMenuState { kind: PopupMenuKind::Session { ref session_id, .. }, .. }) if session_id == "s-ws1-old"
         ));
         app.close_modal();
 
@@ -9444,7 +8951,10 @@ mod tests {
         // 4. Right-click `ReleaseWorker` visibility & action
         app.open_session_context_menu(0, 6, 6); // cold
         match &app.modal {
-            ModalState::SessionContextMenu { items, .. } => {
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::Session { items, .. },
+                ..
+            }) => {
                 assert!(!items.contains(&SessionMenuAction::ReleaseWorker));
             }
             other => panic!("expected SessionContextMenu for cold, got {other:?}"),
@@ -9453,7 +8963,10 @@ mod tests {
 
         app.open_session_context_menu(3, 6, 6); // running
         match &app.modal {
-            ModalState::SessionContextMenu { items, .. } => {
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::Session { items, .. },
+                ..
+            }) => {
                 assert!(!items.contains(&SessionMenuAction::ReleaseWorker));
             }
             other => panic!("expected SessionContextMenu for running, got {other:?}"),
@@ -9472,9 +8985,13 @@ mod tests {
             false,
         );
         let rel_idx = match &app.modal {
-            ModalState::SessionContextMenu {
-                session_id, items, ..
-            } => {
+            ModalState::PopupMenu(PopupMenuState {
+                kind:
+                    PopupMenuKind::Session {
+                        session_id, items, ..
+                    },
+                ..
+            }) => {
                 assert_eq!(session_id, "s-pool-new");
                 assert_eq!(SessionMenuAction::ReleaseWorker.label(), "释放内存进程");
                 items
@@ -10031,5 +9548,58 @@ mod tests {
             screen.contains("DEEP_LINE_70000_SENTINEL"),
             "virtualized viewport must render lines beyond 65,535"
         );
+    }
+
+    #[test]
+    fn input_buffer_zwj_emoji_and_combining_grapheme_editing_works() {
+        let family = "👨‍👩‍👧‍👦";
+        let flag = "🇨🇳";
+        let accented = "e\u{0301}";
+        let mut buf = InputBuffer::from_text(&format!("A{family}{accented}{flag}Z"));
+
+        // Move left across 'Z' -> flag -> accented -> family -> 'A'
+        buf.move_left();
+        let pos_before_z = buf.char_cursor;
+        buf.move_left();
+        let pos_before_flag = buf.char_cursor;
+        assert_eq!(pos_before_z - pos_before_flag, 2);
+
+        // Delete forward removes the entire 2-codepoint flag cluster atomically
+        buf.delete();
+        assert_eq!(buf.text, format!("A{family}{accented}Z"));
+
+        // Backspace removes the combining accent + base 'e' atomically
+        buf.backspace();
+        assert_eq!(buf.text, format!("A{family}Z"));
+
+        // Backspace again removes the entire 7-codepoint ZWJ family emoji atomically!
+        buf.backspace();
+        assert_eq!(buf.text, "AZ");
+
+        // Move right reaches end cleanly
+        buf.move_right();
+        assert_eq!(buf.char_cursor, buf.char_len());
+    }
+
+    #[test]
+    fn hit_registry_z_order_resolves_topmost_layer_cleanly() {
+        let mut hits = app::HitZones::default();
+        let shared = Rect::new(10, 5, 10, 2);
+        hits.register(HitLayer::Base, shared, UiHitAction::ToggleSidebarSearch);
+        hits.register(HitLayer::Base, shared, UiHitAction::OpenAddWorkspace);
+        assert_eq!(hits.hit_test(12, 5), Some(UiHitAction::OpenAddWorkspace));
+
+        // Higher Z-order layer (Drawer > Base, Chrome > Drawer) always wins regardless of order
+        hits.register(HitLayer::Drawer, shared, UiHitAction::BtwClose);
+        hits.register(HitLayer::Base, shared, UiHitAction::FxRefresh);
+        assert_eq!(hits.hit_test(12, 5), Some(UiHitAction::BtwClose));
+
+        hits.register(HitLayer::Chrome, shared, UiHitAction::OpenQuitConfirm);
+        assert_eq!(hits.hit_test(12, 5), Some(UiHitAction::OpenQuitConfirm));
+        assert_eq!(
+            hits.hit_test_at_min_layer(12, 5, HitLayer::Chrome),
+            Some(UiHitAction::OpenQuitConfirm)
+        );
+        assert_eq!(hits.hit_test(0, 0), None);
     }
 }
