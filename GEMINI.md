@@ -3,14 +3,16 @@
 > 本项目是 AntiGravity (`agy`) 的桌面端 Ratatui TUI 客户端，运行于 Linux Wayland GTK3/VTE 圆角宿主壳中。
 
 ## 1. 核心目录与模块职责
-- `src/main.rs`：事件循环、鼠标/滚轮/键盘分发与全部集成 UI 单测。
-- `src/app.rs`：`App` 全局状态、弹窗/抽屉状态机、斜杠命令注册与处理、`on_tick` 后台轮询。
-- `src/ui.rs`：三栏布局渲染、磨砂弹窗、热力图、右下角 `/btw` 拉出卡片、宿主圆角遮罩同步（子模块 `src/ui/aged_paper.rs`）。
-- `src/sessions.rs`：SQLite (`conversation_summaries.db`) 读写、常驻 `agy` stream-json 进程池、Token 统计、汇率、配额刷新、`/btw` 隔离侧问执行器与持久化 JSON 存取。
+- `src/main.rs`：CLI 入口、Wayland 宿主壳拉起、信号守卫、Dirty-Flag 按需重绘事件循环与集成 UI 测试套件（含 `UiTestRig` 与架构 Lint 守卫）。
+- `src/domain/`：纯领域模型与确定性计算（`session.rs`、`tokens.rs`、`models.rs`），零磁盘与外部进程 I/O。
+- `src/state/`：客户端状态机与交互控制器（`mod.rs`、`types.rs`、`input.rs`、`hit_registry.rs`、`sidebar.rs`、`modals.rs`、`turns.rs`、`controller.rs`），包含 `App` 全局状态、统一弹窗/菜单状态机、声明式 Z-order `HitZones`、斜杠命令与 `on_tick` 事件总线。
+- `src/runtime/`：副作用与外部运行时层（`mod.rs`、`json_store.rs` 表驱动泛型原子 `JsonStore<T>`、`sqlite_repo.rs`、`agy_pool.rs` 常驻进程池与 `/btw` 执行器、`transcript_tail.rs` 增量 Tailer 与 Token 账本、`ask_bridge.rs`、`host_ipc.rs` 双向 Unix Socket、`workspace_scan.rs`），在 `#[cfg(test)]` 下编译期 Hermetic 隔离 `~/.gemini`。
+- `src/ui/`：三栏布局渲染与磨砂弹窗层（`mod.rs`、`sidebar.rs`、`chat.rs` 视口虚拟化、`inspector.rs`、`modals.rs`、`aged_paper.rs` LUT 宣纸纹理）。
+- `src/text/`：Extended Grapheme Cluster 安全的宽字符导航、截断与对齐工具。
 - `src/markdown.rs`：CommonMark/GFM + CJK 友好排版与纯文本提取。
 - `src/theme.rs`：主题配色与字体配置（仅保留 `霞鹜文楷等宽` / `LXGW WenKai Mono`）。
 - `src/avatars.rs`：半块像素头像（`▀▄█`）渲染。
-- `src/macos_shell.py`：Wayland GTK3/VTE 无边框圆角宿主壳与弹窗圆角底板（同步发布至 `~/.gemini/antigravity-cli/ratatui_macos_shell.py`）。
+- `src/macos_shell.py`：Wayland GTK3/VTE 无边框圆角宿主壳与 Unix Socket IPC 弹窗圆角底板（同步发布至 `~/.gemini/antigravity-cli/ratatui_macos_shell.py`）。
 - `publish.sh`：编译 release 并安装到 `~/.local/share/ratatui-anticli/ratatui-anticli`（入口 `~/.local/bin/antigravity`）。
 
 ## 2. 当前界面布局约定（160×42 基准）
