@@ -7,7 +7,7 @@ mod ui;
 
 use app::{
     App, ArchiveTreeRow, InputBuffer, LeftBottomTab, ModalState, RightSidebarTab, SettingsTab,
-    SidebarTreeRow, SkillsFilterTab,
+    SidebarSessionFilter, SidebarTreeRow, SkillsFilterTab,
 };
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -428,6 +428,8 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                     app.scroll_todo_up(2);
                 } else if rect_contains(app.hits.sidebar_archive_list, mouse.column, mouse.row) {
                     app.scroll_archive_up(2);
+                } else if rect_contains(app.hits.sidebar_inner, mouse.column, mouse.row) {
+                    app.scroll_sidebar_up(2);
                 } else {
                     app.scroll_chat_up(3);
                 }
@@ -497,6 +499,10 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                     && rect_contains(Some(r), mouse.column, mouse.row)
                 {
                     app.scroll_archive_down(2, r.height as usize);
+                } else if let Some(sb) = app.hits.sidebar_inner
+                    && rect_contains(Some(sb), mouse.column, mouse.row)
+                {
+                    app.scroll_sidebar_down(2, sb.height as usize);
                 } else {
                     app.scroll_chat_down(3);
                 }
@@ -552,6 +558,7 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                 ModalState::None
                     | ModalState::RightFileContextMenu { .. }
                     | ModalState::WorkspaceContextMenu { .. }
+                    | ModalState::SidebarFilterMenu { .. }
                     | ModalState::SessionContextMenu { .. }
                     | ModalState::ArchiveHeaderContextMenu { .. }
                     | ModalState::ArchiveFolderContextMenu { .. }
@@ -605,7 +612,10 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                         }) => {
                             app.open_workspace_context_menu(workspace, label, x, y);
                         }
-                        Some(SidebarTreeRow::SessionLeaf { session_idx, .. }) => {
+                        Some(
+                            SidebarTreeRow::SessionLeaf { session_idx, .. }
+                            | SidebarTreeRow::FlatSession { session_idx, .. },
+                        ) => {
                             app.open_session_context_menu(session_idx, x, y);
                         }
                         None => {}
@@ -1142,6 +1152,21 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                         app.close_modal();
                     }
                 }
+                ModalState::SidebarFilterMenu { .. } => {
+                    if rect_contains(app.hits.sidebar_filter_btn, x, y) {
+                        app.close_modal();
+                    } else if let Some(inner) = app.hits.context_menu_items_inner
+                        && rect_contains(Some(inner), x, y)
+                    {
+                        let idx = (y - inner.y) as usize;
+                        if let Some(&filter) = SidebarSessionFilter::ALL_ITEMS.get(idx) {
+                            app.close_modal();
+                            app.set_sidebar_filter(filter);
+                        }
+                    } else if !rect_contains(app.hits.context_menu_area, x, y) {
+                        app.close_modal();
+                    }
+                }
                 ModalState::OutlineContextMenu {
                     turn_idx, items, ..
                 } => {
@@ -1240,6 +1265,17 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                         } else if rect_contains(app.hits.add_workspace_btn, x, y) {
                             app.sidebar_search_active = false;
                             app.open_add_workspace_modal();
+                        } else if let Some(fbtn) = app.hits.sidebar_filter_btn
+                            && rect_contains(Some(fbtn), x, y)
+                        {
+                            app.open_sidebar_filter_menu(
+                                fbtn.right().saturating_sub(21),
+                                fbtn.y.saturating_add(1),
+                            );
+                        } else if rect_contains(app.hits.sidebar_filter_clear_btn, x, y)
+                            || rect_contains(app.hits.sidebar_filter_show_all_btn, x, y)
+                        {
+                            app.set_sidebar_filter(SidebarSessionFilter::All);
                         } else if rect_contains(app.hits.toggle_all_workspaces_btn, x, y) {
                             app.sidebar_search_active = false;
                             app.toggle_all_workspaces_collapse();
@@ -1319,7 +1355,8 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                                     SidebarTreeRow::WorkspaceHeader { workspace, .. } => {
                                         app.toggle_workspace_collapse(&workspace);
                                     }
-                                    SidebarTreeRow::SessionLeaf { session_idx, .. } => {
+                                    SidebarTreeRow::SessionLeaf { session_idx, .. }
+                                    | SidebarTreeRow::FlatSession { session_idx, .. } => {
                                         app.select_session_index(session_idx);
                                         app.persist_active_session_if(persist);
                                     }
@@ -2083,6 +2120,31 @@ fn handle_key_with_persistence(app: &mut App, key: KeyEvent, persist: bool) {
                 KeyCode::PageDown => app.scroll_active_modal(8),
                 KeyCode::Home | KeyCode::Char('g') => app.jump_active_modal_scroll(false),
                 KeyCode::End | KeyCode::Char('G') => app.jump_active_modal_scroll(true),
+                _ => {}
+            }
+            return;
+        }
+        ModalState::SidebarFilterMenu { selected, .. } => {
+            match key.code {
+                KeyCode::Esc => app.close_modal(),
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if *selected > 0 {
+                        *selected -= 1;
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if *selected + 1 < SidebarSessionFilter::ALL_ITEMS.len() {
+                        *selected += 1;
+                    }
+                }
+                KeyCode::Enter => {
+                    let f = SidebarSessionFilter::ALL_ITEMS
+                        .get(*selected)
+                        .copied()
+                        .unwrap_or_default();
+                    app.close_modal();
+                    app.set_sidebar_filter(f);
+                }
                 _ => {}
             }
             return;
@@ -3216,7 +3278,7 @@ mod tests {
         assert!(!app.sidebar_search_active);
         assert_eq!(app.sidebar_tree_rows.len(), 3);
 
-        // Sidebar header exposes compact icons ([🔍] [+] [󰈲]) with static 3-bar fold glyph
+        // Sidebar header exposes compact icons ([🔍] [+] [󰈲] [󰈶]) with static 3-bar fold glyph
         let toggle_btn = app
             .hits
             .toggle_all_workspaces_btn
@@ -3224,7 +3286,10 @@ mod tests {
         assert_eq!(toggle_btn.width, 3, "compact bracket style: {toggle_btn:?}");
         let hdr_line = row_line(terminal.backend().buffer(), toggle_btn.y, 38);
         assert!(
-            hdr_line.contains("[🔍]") && hdr_line.contains("[+]") && hdr_line.contains("[\u{F0232}]"),
+            hdr_line.contains("[🔍]")
+                && hdr_line.contains("[+]")
+                && hdr_line.contains("[\u{F0232}]")
+                && hdr_line.contains("[\u{F0236}]"),
             "expected sidebar header icons: {hdr_line}"
         );
         handle_mouse_with_persistence(
@@ -3242,7 +3307,7 @@ mod tests {
         terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
         let collapsed_hdr = row_line(terminal.backend().buffer(), toggle_btn.y, 38);
         assert!(
-            collapsed_hdr.contains("[\u{F0232}]"),
+            collapsed_hdr.contains("[\u{F0236}]"),
             "fold icon must remain static after toggle: {collapsed_hdr}"
         );
         handle_mouse_with_persistence(
@@ -3641,9 +3706,10 @@ mod tests {
         assert!(screen.contains("[ \u{F05B0} ]"), "missing minimize icon button");
         assert!(screen.contains("[ \u{F05AF} ]"), "missing maximize icon button");
         assert!(screen.contains("[ \u{F05AD} ]"), "missing close icon button");
-        assert!(screen.contains("[ \u{F013} ]"), "missing gear settings button");
+        assert!(screen.contains(" \u{F013} "), "missing gear settings button");
+        assert!(!screen.contains("[ \u{F013} ]"), "gear button must not have brackets");
         assert!(!screen.contains("[ MCP ]"), "[ MCP ] should move out of top bar");
-        assert!(!screen.contains("[ 设置 ]"), "[ 设置 ] should become footer [ \u{F013} ]");
+        assert!(!screen.contains("[ 设置 ]"), "[ 设置 ] should become footer gear icon");
         assert!(!screen.contains("[ 最小化 ]"), "[ 最小化 ] should become icon");
         assert!(!screen.contains("[ 最大化 ]"), "[ 最大化 ] should become icon");
         assert!(!screen.contains("[ 关闭 ]"), "[ 关闭 ] should become icon");
@@ -4592,11 +4658,12 @@ mod tests {
             "footer={footer}"
         );
         assert!(
-            footer.trim_end().ends_with("tester.account@gmail.com [ \u{F013} ]"),
-            "expected right-aligned logged-in account followed by [ \u{F013} ] gear in bottom-right corner: {footer}"
+            footer.trim_end().ends_with("tester.account@gmail.com  \u{F013}"),
+            "expected right-aligned logged-in account followed by bracketless gear in bottom-right corner: {footer}"
         );
         let settings_hit = app.hits.settings_btn.expect("footer settings_btn hit zone");
         assert_eq!(settings_hit.y, 45);
+        assert_eq!(settings_hit.width, 3);
         assert!(footer.find("tester.account@gmail.com").unwrap() < settings_hit.x as usize);
 
         // Verify persist == false guard compiles and executes safely without touching real user state
@@ -6239,8 +6306,8 @@ mod tests {
         assert!(settings_btn.y > quit_btn.y);
         assert_eq!(
             header_buf[(cli_btn.x + 2, cli_btn.y)].fg,
-            header_buf[(settings_btn.x + 2, settings_btn.y)].fg,
-            "[ CLI ] and [ \u{F013} ] must share the same foreground color"
+            header_buf[(settings_btn.x + 1, settings_btn.y)].fg,
+            "[ CLI ] and \u{F013} gear must share the same foreground color"
         );
         assert_eq!(
             header_buf[(min_btn.x + 2, min_btn.y)].fg,
@@ -7521,7 +7588,9 @@ mod tests {
         );
 
         let footer_row = read_row(terminal.backend().buffer(), settings_btn.y);
-        assert!(footer_row.trim_end().ends_with("[ \u{F013} ]"));
+        assert!(footer_row.trim_end().ends_with("\u{F013}"));
+        assert!(!footer_row.contains("[ \u{F013} ]"));
+        assert_eq!(settings_btn.width, 3);
 
         // Click minimize icon button
         handle_mouse_with_persistence(
@@ -7577,12 +7646,12 @@ mod tests {
         let top_row_restored = read_row(terminal.backend().buffer(), restore_btn.y);
         assert!(top_row_restored.contains("[ \u{F05AF} ]"));
 
-        // Clicking `[ ⚙ ]` gear button in bottom-right footer opens Settings modal
+        // Clicking bracketless ` ⚙ ` gear button in bottom-right footer opens Settings modal
         handle_mouse_with_persistence(
             &mut app,
             MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
-                column: settings_btn.x + 2,
+                column: settings_btn.x + 1,
                 row: settings_btn.y,
                 modifiers: KeyModifiers::NONE,
             },
@@ -8269,5 +8338,858 @@ mod tests {
         assert!(!app.has_pending_question_for_session("sess-bg"));
         let bg_resp = bg_reply_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(bg_resp.cancelled);
+    }
+
+    #[test]
+    fn footer_bracketless_gear_settings_button_width_click_and_active_invert_work() {
+        let mut app = App::new();
+        app.live_backend = false;
+        app.logged_in_account = Some("dev@example.com".into());
+
+        let backend = TestBackend::new(160, 42);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+
+        let settings_btn = app.hits.settings_btn.expect("settings_btn hit rect");
+        assert_eq!(settings_btn.width, 3);
+        assert_eq!(settings_btn.height, 1);
+
+        let buf = terminal.backend().buffer();
+        let footer = row_line(buf, settings_btn.y, 160);
+        assert!(footer.contains(" \u{F013} "), "footer={footer}");
+        assert!(!footer.contains("[ \u{F013} ]"), "footer={footer}");
+        assert_eq!(buf[(settings_btn.x, settings_btn.y)].symbol(), " ");
+        assert_eq!(buf[(settings_btn.x + 1, settings_btn.y)].symbol(), "\u{F013}");
+        assert_eq!(buf[(settings_btn.x + 2, settings_btn.y)].symbol(), " ");
+        assert_eq!(
+            buf[(settings_btn.x + 1, settings_btn.y)].fg,
+            app.theme.accent_amber
+        );
+        assert_eq!(
+            buf[(settings_btn.x + 1, settings_btn.y)].bg,
+            app.theme.bg_base
+        );
+
+        // Click opens Settings modal and active state inverts all 3 columns as one pill
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: settings_btn.x + 1,
+                row: settings_btn.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert!(matches!(app.modal, ModalState::Settings { .. }));
+
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let active_buf = terminal.backend().buffer();
+        let adj_bg = active_buf[(settings_btn.x.saturating_sub(1), settings_btn.y)].bg;
+        let active_fg = active_buf[(settings_btn.x, settings_btn.y)].fg;
+        let active_bg = active_buf[(settings_btn.x, settings_btn.y)].bg;
+        assert_ne!(
+            active_bg, adj_bg,
+            "active gear pill must invert bg relative to adjacent footer cell"
+        );
+        for dx in 0..3u16 {
+            let cell = &active_buf[(settings_btn.x + dx, settings_btn.y)];
+            assert_eq!(
+                cell.fg, active_fg,
+                "active gear cell dx={dx} must share uniform inverted fg"
+            );
+            assert_eq!(
+                cell.bg, active_bg,
+                "active gear cell dx={dx} must share uniform inverted bg"
+            );
+        }
+    }
+
+    #[test]
+    fn sidebar_session_filter_menu_working_empty_recent_flat_wheel_and_search_work() {
+        use crate::sessions::{
+            AgentQuestionItem, AskBridgeRequest, IncomingAgentQuestion, SessionItem,
+        };
+        use std::sync::mpsc;
+
+        let mut app = App::new();
+        app.live_backend = false;
+        app.archived_ids.clear();
+        app.collapsed_workspaces.clear();
+        app.private_workspaces.clear();
+        app.private_session_ids.clear();
+        app.sessions = vec![
+            SessionItem {
+                id: "s-ws1-old".into(),
+                title: "旧任务日志".into(),
+                preview: "old log".into(),
+                workspace: "/tmp/ws-alpha".into(),
+                updated_at: "2026-12-01 10:00:00".into(),
+            },
+            SessionItem {
+                id: "s-ws1-run".into(),
+                title: "修复流式抖动".into(),
+                preview: "stream fix".into(),
+                workspace: "/tmp/ws-alpha".into(),
+                updated_at: "2026-12-05 18:00:00".into(),
+            },
+            SessionItem {
+                id: "s-ws2-ask".into(),
+                title: "架构方案确认".into(),
+                preview: "ask question".into(),
+                workspace: "/tmp/ws-secret".into(),
+                updated_at: "2026-12-04 12:00:00".into(),
+            },
+            SessionItem {
+                id: "s-ws2-ext".into(),
+                title: "外部终端会话".into(),
+                preview: "locked elsewhere".into(),
+                workspace: "/tmp/ws-secret".into(),
+                updated_at: "2026-12-06 09:00:00".into(),
+            },
+            SessionItem {
+                id: "s-ws3-arch".into(),
+                title: "已归档会话".into(),
+                preview: "archived".into(),
+                workspace: "/tmp/ws-gamma".into(),
+                updated_at: "2026-12-06 09:30:00".into(),
+            },
+        ];
+        app.archived_ids.insert("s-ws3-arch".into());
+        app.private_workspaces.insert("/tmp/ws-secret".into());
+        app.simulated_locked_sessions.insert("s-ws2-ext".into());
+        app.selected_session = 0;
+        app.rebuild_sidebar_tree();
+
+        let backend = TestBackend::new(160, 42);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+
+        // 1. All 4 top-border buttons exist in order without overlapping
+        let s_btn = app.hits.sidebar_search_btn.expect("search btn");
+        let a_btn = app.hits.add_workspace_btn.expect("add btn");
+        let f_btn = app.hits.sidebar_filter_btn.expect("filter btn");
+        let fold_btn = app.hits.toggle_all_workspaces_btn.expect("fold btn");
+        assert_eq!(s_btn.y, a_btn.y);
+        assert_eq!(a_btn.y, f_btn.y);
+        assert_eq!(f_btn.y, fold_btn.y);
+        assert!(s_btn.right() <= a_btn.x);
+        assert!(a_btn.right() <= f_btn.x);
+        assert!(f_btn.right() <= fold_btn.x);
+        let hdr = row_line(terminal.backend().buffer(), f_btn.y, 38);
+        assert!(
+            hdr.contains("[🔍]")
+                && hdr.contains("[+]")
+                && hdr.contains("[\u{F0232}]")
+                && hdr.contains("[\u{F0236}]"),
+            "hdr={hdr}"
+        );
+
+        // 2. Click `[󰈲]` opens dropdown menu with live counts; Esc closes cleanly
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: f_btn.x + 1,
+                row: f_btn.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert!(matches!(app.modal, ModalState::SidebarFilterMenu { selected: 0, .. }));
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let menu_screen: String = {
+            let b = terminal.backend().buffer();
+            (0..b.area.height)
+                .map(|y| row_line(b, y, b.area.width))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(menu_screen.contains("会话筛选"));
+        assert!(menu_screen.contains("✓ 全部"));
+        assert!(menu_screen.contains("正在工作 (0)"));
+        assert!(menu_screen.contains("最近活跃 (4)"));
+
+        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Esc), false);
+        assert!(matches!(app.modal, ModalState::None));
+
+        // 3. Re-open & choose `正在工作` via keyboard -> empty state with `[显示全部]` button
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: f_btn.x + 1,
+                row: f_btn.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Down), false);
+        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
+        assert_eq!(app.sidebar_filter, SidebarSessionFilter::Working);
+        assert!(app.sidebar_tree_rows.is_empty());
+
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let empty_screen: String = {
+            let b = terminal.backend().buffer();
+            (0..b.area.height)
+                .map(|y| row_line(b, y, b.area.width))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(empty_screen.contains("暂无正在工作的会话"));
+        assert!(empty_screen.contains("[显示全部]"));
+        let show_all_btn = app
+            .hits
+            .sidebar_filter_show_all_btn
+            .expect("show_all_btn in empty Working state");
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: show_all_btn.x + 2,
+                row: show_all_btn.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert_eq!(app.sidebar_filter, SidebarSessionFilter::All);
+
+        // 4. Inject 1 local running turn + 1 local pending ask_question -> Working shows ONLY those 2 (never external lock)
+        let _turn_tx = app.inject_mock_active_turn("s-ws1-run", "fix streaming");
+        let (ask_tx, ask_rx) = mpsc::channel();
+        app.attach_ask_question_rx(ask_rx);
+        let (q_reply_tx, _q_reply_rx) = mpsc::channel();
+        ask_tx
+            .send(IncomingAgentQuestion {
+                request: AskBridgeRequest {
+                    request_id: "req-filter".into(),
+                    session_id: "s-ws2-ask".into(),
+                    conversation_id: "s-ws2-ask".into(),
+                    questions: vec![AgentQuestionItem {
+                        question: "选择方案".into(),
+                        options: vec!["A".into(), "B".into()],
+                        is_multi_select: false,
+                    }],
+                },
+                reply_tx: q_reply_tx,
+            })
+            .unwrap();
+        app.poll_incoming_agent_questions();
+
+        // Open filter dropdown and click `正在工作 (2)` via mouse
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let f_btn = app.hits.sidebar_filter_btn.unwrap();
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: f_btn.x + 1,
+                row: f_btn.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let menu_inner = app.hits.context_menu_items_inner.expect("menu inner");
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: menu_inner.x + 2,
+                row: menu_inner.y + 1, // item 1: Working
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert_eq!(app.sidebar_filter, SidebarSessionFilter::Working);
+        assert_eq!(app.sidebar_tree_rows.len(), 2);
+        assert!(matches!(
+            app.sidebar_tree_rows[0],
+            SidebarTreeRow::FlatSession { session_idx: 2, .. }
+        ));
+        assert!(matches!(
+            app.sidebar_tree_rows[1],
+            SidebarTreeRow::FlatSession { session_idx: 1, .. }
+        ));
+
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let work_buf = terminal.backend().buffer();
+        let f_btn = app.hits.sidebar_filter_btn.unwrap();
+        assert_eq!(work_buf[(f_btn.x + 1, f_btn.y)].bg, app.theme.accent_brand);
+        let fold_btn = app.hits.toggle_all_workspaces_btn.unwrap();
+        assert_eq!(work_buf[(fold_btn.x + 1, fold_btn.y)].fg, app.theme.fg_muted);
+        let clear_btn = app.hits.sidebar_filter_clear_btn.expect("filter clear [×]");
+        let banner = row_line(work_buf, clear_btn.y, 38);
+        assert!(
+            banner.contains("筛选: 正在工作 (2)") && banner.contains("[×]"),
+            "banner={banner}"
+        );
+
+        // 5. Switch to `最近活跃`: unarchived sorted by updated_at desc, flat rows with right-aligned workspace badge (private masked), `[󰈶]` disabled
+        app.set_sidebar_filter(SidebarSessionFilter::RecentlyActive);
+        assert_eq!(app.sidebar_tree_rows.len(), 4);
+        let flat_ids: Vec<&str> = app
+            .sidebar_tree_rows
+            .iter()
+            .map(|r| match r {
+                SidebarTreeRow::FlatSession { session_idx, .. } => app.sessions[*session_idx].id.as_str(),
+                other => panic!("expected FlatSession, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            flat_ids,
+            vec!["s-ws2-ext", "s-ws1-run", "s-ws2-ask", "s-ws1-old"]
+        );
+        // Private workspace badge is masked as asterisks (9 chars for "ws-secret")
+        if let SidebarTreeRow::FlatSession { workspace_badge, .. } = &app.sidebar_tree_rows[0] {
+            assert_eq!(workspace_badge, "*********");
+        }
+        if let SidebarTreeRow::FlatSession { workspace_badge, .. } = &app.sidebar_tree_rows[1] {
+            assert_eq!(workspace_badge, "ws-alpha");
+        }
+
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let fold_btn = app.hits.toggle_all_workspaces_btn.unwrap();
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: fold_btn.x + 1,
+                row: fold_btn.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert!(
+            app.collapsed_workspaces.is_empty(),
+            "fold button must be disabled in flat mode"
+        );
+
+        // Left-click flat row 1 (`s-ws1-run`) switches active session; right-click opens SessionContextMenu
+        let sb = app.hits.sidebar_inner.expect("sidebar_inner");
+        let row1_txt = row_line(terminal.backend().buffer(), sb.y + 1, 38);
+        assert!(row1_txt.contains("ws-alpha"), "row1_txt={row1_txt}");
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: sb.x + 4,
+                row: sb.y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert_eq!(app.active_session().unwrap().id, "s-ws1-run");
+
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: sb.x + 4,
+                row: sb.y + 3,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert!(matches!(
+            app.modal,
+            ModalState::SessionContextMenu { ref session_id, .. } if session_id == "s-ws1-old"
+        ));
+        app.close_modal();
+
+        // Up/Down navigation follows flat visual order (`s-ws1-run` -> `s-ws2-ask` -> `s-ws1-old`)
+        app.select_next_session();
+        assert_eq!(app.active_session().unwrap().id, "s-ws2-ask");
+        app.close_modal(); // close auto-opened AgentQuestion for s-ws2-ask
+        app.select_next_session();
+        assert_eq!(app.active_session().unwrap().id, "s-ws1-old");
+
+        // 6. AND stacking with `[🔍]` keyword search + `[×]` one-click clear
+        app.sidebar_search_query = InputBuffer::from_text("流式");
+        app.rebuild_sidebar_tree();
+        assert_eq!(app.sidebar_tree_rows.len(), 1);
+        assert!(matches!(
+            app.sidebar_tree_rows[0],
+            SidebarTreeRow::FlatSession { session_idx: 1, .. }
+        ));
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let clear_btn = app.hits.sidebar_filter_clear_btn.expect("clear btn");
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: clear_btn.x + 1,
+                row: clear_btn.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert_eq!(app.sidebar_filter, SidebarSessionFilter::All);
+        assert_eq!(app.sidebar_search_query.text, "流式");
+
+        // 7. Mouse wheel scrolls flat list when rows exceed viewport height
+        app.clear_sidebar_search();
+        for i in 0..30 {
+            app.sessions.push(SessionItem {
+                id: format!("s-extra-{i:02}"),
+                title: format!("额外会话 {i:02}"),
+                preview: String::new(),
+                workspace: "/tmp/ws-alpha".into(),
+                updated_at: format!("2026-11-{:02} 10:00:00", (i % 28) + 1),
+            });
+        }
+        app.set_sidebar_filter(SidebarSessionFilter::RecentlyActive);
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let sb = app.hits.sidebar_inner.expect("sidebar_inner");
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: sb.x + 4,
+                row: sb.y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        assert!(
+            app.sidebar_scroll_offset > 0,
+            "mouse wheel must scroll flat sidebar list"
+        );
+    }
+
+    #[test]
+    fn center_chat_top_border_renders_waiting_working_idle_status_and_truncates_long_title_with_toast()
+    {
+        use crate::sessions::{
+            AgentQuestionItem, AskBridgeRequest, IncomingAgentQuestion, SessionItem,
+        };
+        use ratatui::style::Modifier;
+        use std::sync::mpsc;
+
+        let mut app = App::new();
+        app.live_backend = false;
+        app.transcript_pending = false;
+        app.demo_anim = false;
+        app.local_pending_reply = None;
+        app.sessions = vec![SessionItem {
+            id: "s-chat-status".into(),
+            title: "常规会话".into(),
+            preview: String::new(),
+            workspace: "/tmp/ws-chat".into(),
+            updated_at: "2026-12-06 09:00:00".into(),
+        }];
+        app.selected_session = 0;
+        app.rebuild_sidebar_tree();
+
+        let backend = TestBackend::new(160, 42);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+
+        // 1. Idle state: `· Idle` in `fg_muted`
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let chat_inner = app.hits.chat_inner.expect("chat_inner");
+        let top_y = chat_inner.y.saturating_sub(1);
+        let buf = terminal.backend().buffer();
+        let top_row = row_line(buf, top_y, 160);
+        assert!(
+            top_row.contains("常规会话  · Idle "),
+            "expected idle status badge: {top_row}"
+        );
+        let idle_x = (chat_inner.x..chat_inner.right())
+            .find(|&x| buf[(x, top_y)].symbol() == "·")
+            .expect("middle dot cell");
+        assert_eq!(buf[(idle_x, top_y)].fg, app.theme.fg_muted);
+
+        // 2. Working state: `<spinner> Working` in `accent_brand` + BOLD
+        let _turn_tx = app.inject_mock_active_turn("s-chat-status", "run work");
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let top_row = row_line(buf, top_y, 160);
+        assert!(
+            top_row.contains("Working "),
+            "expected Working status badge: {top_row}"
+        );
+        assert!(!top_row.contains("· Idle"));
+        let w_x = (chat_inner.x..chat_inner.right())
+            .find(|&x| buf[(x, top_y)].symbol() == "W")
+            .expect("W cell in Working");
+        assert_eq!(buf[(w_x, top_y)].fg, app.theme.accent_brand);
+        assert!(buf[(w_x, top_y)].modifier.contains(Modifier::BOLD));
+
+        // 3. Waiting state takes priority over Working when ask_question is pending: `● Waiting` in `accent_amber` + BOLD
+        let (ask_tx, ask_rx) = mpsc::channel();
+        app.attach_ask_question_rx(ask_rx);
+        let (reply_tx, _reply_rx) = mpsc::channel();
+        ask_tx
+            .send(IncomingAgentQuestion {
+                request: AskBridgeRequest {
+                    request_id: "req-status".into(),
+                    session_id: "s-chat-status".into(),
+                    conversation_id: "s-chat-status".into(),
+                    questions: vec![AgentQuestionItem {
+                        question: "确认部署？".into(),
+                        options: vec!["是".into(), "否".into()],
+                        is_multi_select: false,
+                    }],
+                },
+                reply_tx,
+            })
+            .unwrap();
+        app.poll_incoming_agent_questions();
+        app.modal = ModalState::None; // inspect un-scrimmed center panel border directly
+
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let top_row = row_line(buf, top_y, 160);
+        assert!(
+            top_row.contains("● Waiting "),
+            "expected Waiting status badge taking priority over Working: {top_row}"
+        );
+        assert!(!top_row.contains("Working"));
+        let dot_x = (chat_inner.x..chat_inner.right())
+            .find(|&x| buf[(x, top_y)].symbol() == "●")
+            .expect("● cell in Waiting");
+        assert_eq!(buf[(dot_x, top_y)].fg, app.theme.accent_amber);
+        assert!(buf[(dot_x, top_y)].modifier.contains(Modifier::BOLD));
+
+        // 4. Ultra-long title + active copy Toast: title truncates with `…`, status badge & Toast stay completely intact
+        app.sessions[0].title =
+            "这是一个非常非常非常非常非常非常非常非常非常非常非常非常非常非常非常长的会话标题用来验证防碰撞截断".into();
+        let toast_str = " ✓ 复制全文（256 字符） ";
+        app.copy_toast = Some((
+            std::time::Instant::now() + Duration::from_secs(5),
+            toast_str.into(),
+        ));
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let top_row = row_line(buf, top_y, 160);
+        assert!(
+            top_row.contains("…  ● Waiting "),
+            "long title must truncate with ellipsis before intact status badge: {top_row}"
+        );
+        assert!(
+            top_row.contains(toast_str),
+            "copy toast must remain intact alongside truncated title & status badge: {top_row}"
+        );
+    }
+
+    #[test]
+    fn warm_pool_chip_icon_resident_filter_and_release_worker_context_menu_work() {
+        use crate::app::SessionMenuAction;
+        use crate::sessions::{
+            AgentQuestionItem, AskBridgeRequest, IncomingAgentQuestion, SessionItem,
+        };
+        use std::sync::mpsc;
+
+        let mut app = App::new();
+        app.live_backend = false;
+        app.transcript_pending = false;
+        app.demo_anim = false;
+        app.local_pending_reply = None;
+        app.archived_ids.clear();
+        app.collapsed_workspaces.clear();
+        app.private_workspaces.clear();
+        app.private_session_ids.clear();
+        app.resident_pool_session_ids.clear();
+        app.sessions = vec![
+            SessionItem {
+                id: "s-cold".into(),
+                title: "冷历史会话".into(),
+                preview: "cold".into(),
+                workspace: "/tmp/ws-alpha".into(),
+                updated_at: "2026-12-06 08:00:00".into(),
+            },
+            SessionItem {
+                id: "s-pool-old".into(),
+                title: "旧热池会话".into(),
+                preview: "pool old".into(),
+                workspace: "/tmp/ws-alpha".into(),
+                updated_at: "2026-12-03 10:00:00".into(),
+            },
+            SessionItem {
+                id: "s-pool-new".into(),
+                title: "新热池超长标题检验右对齐".into(),
+                preview: "pool new".into(),
+                workspace: "/tmp/ws-beta".into(),
+                updated_at: "2026-12-05 10:00:00".into(),
+            },
+            SessionItem {
+                id: "s-running".into(),
+                title: "运行中任务".into(),
+                preview: "running".into(),
+                workspace: "/tmp/ws-beta".into(),
+                updated_at: "2026-12-01 10:00:00".into(),
+            },
+            SessionItem {
+                id: "s-question".into(),
+                title: "待确认提问".into(),
+                preview: "ask".into(),
+                workspace: "/tmp/ws-gamma".into(),
+                updated_at: "2026-12-02 10:00:00".into(),
+            },
+            SessionItem {
+                id: "s-archived".into(),
+                title: "已归档热池".into(),
+                preview: "archived".into(),
+                workspace: "/tmp/ws-gamma".into(),
+                updated_at: "2026-12-06 09:00:00".into(),
+            },
+        ];
+        app.archived_ids.insert("s-archived".into());
+        app.selected_session = 0;
+
+        // Inject warm pool snapshot including running/question IDs to prove same-slot non-stacking
+        app.resident_pool_session_ids.insert("s-pool-old".into());
+        app.resident_pool_session_ids.insert("s-pool-new".into());
+        app.resident_pool_session_ids.insert("s-running".into());
+        app.resident_pool_session_ids.insert("s-question".into());
+        let _turn_tx = app.inject_mock_active_turn("s-running", "do work");
+        let (ask_tx, ask_rx) = mpsc::channel();
+        app.attach_ask_question_rx(ask_rx);
+        let (q_reply_tx, _q_reply_rx) = mpsc::channel();
+        ask_tx
+            .send(IncomingAgentQuestion {
+                request: AskBridgeRequest {
+                    request_id: "req-res".into(),
+                    session_id: "s-question".into(),
+                    conversation_id: "s-question".into(),
+                    questions: vec![AgentQuestionItem {
+                        question: "是否继续".into(),
+                        options: vec!["是".into(), "否".into()],
+                        is_multi_select: false,
+                    }],
+                },
+                reply_tx: q_reply_tx,
+            })
+            .unwrap();
+        app.poll_incoming_agent_questions();
+        app.rebuild_sidebar_tree();
+
+        let backend = TestBackend::new(160, 42);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+
+        // 1. Tree view (`All`): idle pooled sessions render `\u{F035B}` in `accent_soft`; cold/running/question do not stack `\u{F035B}`
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let sb = app.hits.sidebar_inner.expect("sidebar_inner");
+        let buf = terminal.backend().buffer();
+        let find_tree_row_y = |app: &App, target_idx: usize| -> u16 {
+            let pos = app
+                .sidebar_tree_rows
+                .iter()
+                .position(|r| {
+                    matches!(
+                        r,
+                        SidebarTreeRow::SessionLeaf { session_idx, .. }
+                            | SidebarTreeRow::FlatSession { session_idx, .. }
+                            if *session_idx == target_idx
+                    )
+                })
+                .expect("target row in sidebar");
+            sb.y + (pos - app.sidebar_scroll_offset) as u16
+        };
+
+        let cold_row = row_line(buf, find_tree_row_y(&app, 0), 38);
+        assert!(!cold_row.contains('\u{F035B}'), "cold_row={cold_row}");
+
+        let pool_old_y = find_tree_row_y(&app, 1);
+        let pool_old_row = row_line(buf, pool_old_y, 38);
+        assert!(pool_old_row.contains("\u{F035B} "), "pool_old_row={pool_old_row}");
+        let chip_x = (sb.x..sb.right())
+            .find(|&x| buf[(x, pool_old_y)].symbol() == "\u{F035B}")
+            .expect("chip icon cell");
+        assert_eq!(buf[(chip_x, pool_old_y)].fg, app.theme.accent_soft);
+
+        let running_row = row_line(buf, find_tree_row_y(&app, 3), 38);
+        assert!(!running_row.contains('\u{F035B}'), "running must not stack chip: {running_row}");
+        let question_row = row_line(buf, find_tree_row_y(&app, 4), 38);
+        assert!(question_row.contains("[?] "), "question_row={question_row}");
+        assert!(!question_row.contains('\u{F035B}'), "question must not stack chip: {question_row}");
+
+        // 2. Click `[󰈲]` -> 4-item dropdown menu with accurate live counts (`内存常驻 (4)`)
+        let f_btn = app.hits.sidebar_filter_btn.expect("filter btn");
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: f_btn.x + 1,
+                row: f_btn.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let menu_screen: String = {
+            let b = terminal.backend().buffer();
+            (0..b.area.height)
+                .map(|y| row_line(b, y, b.area.width))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(menu_screen.contains("✓ 全部"));
+        assert!(menu_screen.contains("正在工作 (2)"));
+        assert!(menu_screen.contains("内存常驻 (4)"));
+        assert!(menu_screen.contains("最近活跃 (5)"));
+
+        // Click item 2 (`内存常驻`)
+        let menu_inner = app.hits.context_menu_items_inner.expect("menu inner");
+        assert_eq!(menu_inner.height, 4, "dropdown must show all 4 filter items");
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: menu_inner.x + 2,
+                row: menu_inner.y + 2,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert_eq!(app.sidebar_filter, SidebarSessionFilter::Resident);
+
+        // 3. Resident flat view: strict order `[?] > running > pool(updated_at desc)`, chip + right-aligned badge, `[󰈶]` disabled
+        let res_ids: Vec<&str> = app
+            .sidebar_tree_rows
+            .iter()
+            .map(|r| match r {
+                SidebarTreeRow::FlatSession { session_idx, .. } => {
+                    app.sessions[*session_idx].id.as_str()
+                }
+                other => panic!("expected FlatSession, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(res_ids, vec!["s-question", "s-running", "s-pool-new", "s-pool-old"]);
+
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let res_buf = terminal.backend().buffer();
+        let clear_btn = app.hits.sidebar_filter_clear_btn.expect("filter clear btn");
+        let banner = row_line(res_buf, clear_btn.y, 38);
+        assert!(
+            banner.contains("筛选: 内存常驻 (4)") && banner.contains("[×]"),
+            "banner={banner}"
+        );
+        let fold_btn = app.hits.toggle_all_workspaces_btn.expect("fold btn");
+        assert_eq!(res_buf[(fold_btn.x + 1, fold_btn.y)].fg, app.theme.fg_muted);
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: fold_btn.x + 1,
+                row: fold_btn.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert!(app.collapsed_workspaces.is_empty());
+
+        let sb = app.hits.sidebar_inner.expect("sidebar_inner in Resident");
+        let pool_new_flat_row = row_line(res_buf, sb.y + 2, 38);
+        assert!(
+            pool_new_flat_row.contains("\u{F035B} ") && pool_new_flat_row.contains("ws-beta"),
+            "flat row with chip must preserve right-aligned workspace badge: {pool_new_flat_row}"
+        );
+        assert!(
+            pool_new_flat_row.ends_with('│'),
+            "flat row with chip must not overflow sidebar border: {pool_new_flat_row}"
+        );
+
+        // 4. Right-click `ReleaseWorker` visibility & action
+        app.open_session_context_menu(0, 6, 6); // cold
+        match &app.modal {
+            ModalState::SessionContextMenu { items, .. } => {
+                assert!(!items.contains(&SessionMenuAction::ReleaseWorker));
+            }
+            other => panic!("expected SessionContextMenu for cold, got {other:?}"),
+        }
+        app.close_modal();
+
+        app.open_session_context_menu(3, 6, 6); // running
+        match &app.modal {
+            ModalState::SessionContextMenu { items, .. } => {
+                assert!(!items.contains(&SessionMenuAction::ReleaseWorker));
+            }
+            other => panic!("expected SessionContextMenu for running, got {other:?}"),
+        }
+        app.close_modal();
+
+        // Right-click row 2 (`s-pool-new`) in Resident flat list -> contains `释放内存进程`
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: sb.x + 4,
+                row: sb.y + 2,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        let rel_idx = match &app.modal {
+            ModalState::SessionContextMenu {
+                session_id, items, ..
+            } => {
+                assert_eq!(session_id, "s-pool-new");
+                assert_eq!(SessionMenuAction::ReleaseWorker.label(), "释放内存进程");
+                items
+                    .iter()
+                    .position(|&it| it == SessionMenuAction::ReleaseWorker)
+                    .expect("ReleaseWorker must appear for idle pooled session")
+            }
+            other => panic!("expected SessionContextMenu for pooled session, got {other:?}"),
+        };
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let ctx_inner = app.hits.context_menu_items_inner.expect("ctx inner");
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: ctx_inner.x + 2,
+                row: ctx_inner.y + rel_idx as u16,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert!(!app.is_session_in_memory_pool("s-pool-new"));
+        assert_eq!(app.sidebar_tree_rows.len(), 3);
+        assert!(app.sessions.iter().any(|s| s.id == "s-pool-new"));
+        assert!(
+            app.active_copy_toast()
+                .is_some_and(|t| t.contains("已释放内存进程"))
+        );
+
+        // Archiving an idle pooled session also evicts it from resident_pool_session_ids
+        assert!(app.is_session_in_memory_pool("s-pool-old"));
+        app.toggle_archive_session("s-pool-old", false);
+        assert!(!app.is_session_in_memory_pool("s-pool-old"));
+
+        // 5. Resident empty state shows `"暂无常驻内存的会话"` + clickable `[显示全部]`
+        app.cancel_all_active_turns();
+        app.cancel_pending_question_for_session("s-question");
+        app.set_sidebar_filter(SidebarSessionFilter::Resident);
+        assert!(app.sidebar_tree_rows.is_empty());
+
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let empty_screen: String = {
+            let b = terminal.backend().buffer();
+            (0..b.area.height)
+                .map(|y| row_line(b, y, b.area.width))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(empty_screen.contains("暂无常驻内存的会话"));
+        assert!(empty_screen.contains("[显示全部]"));
+        let show_all_btn = app
+            .hits
+            .sidebar_filter_show_all_btn
+            .expect("show_all_btn in empty Resident state");
+        handle_mouse_with_persistence(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: show_all_btn.x + 2,
+                row: show_all_btn.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            false,
+        );
+        assert_eq!(app.sidebar_filter, SidebarSessionFilter::All);
     }
 }

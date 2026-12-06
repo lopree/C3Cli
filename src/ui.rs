@@ -3,9 +3,9 @@ pub mod aged_paper;
 use crate::app::{
     App, ArchiveFolderMenuAction, ArchiveMoveTarget, ArchiveTreeRow, ChatSelection, CopyTarget,
     InputBuffer, LeftBottomTab, MessageRole, ModalState, OutlineEntry, OutlineMenuAction,
-    RightSidebarTab, SessionMenuAction, SettingsTab, SidebarTreeRow, SkillRepoGroup,
-    SkillsFilterTab, SlashCommandSource, SlashPopupState, TodoMenuAction, TodoVisualRowHit,
-    TokenStatsTab, TopConfigItem, compute_skill_repo_groups,
+    RightSidebarTab, SessionMenuAction, SettingsTab, SidebarSessionFilter, SidebarTreeRow,
+    SkillRepoGroup, SkillsFilterTab, SlashCommandSource, SlashPopupState, TodoMenuAction,
+    TodoVisualRowHit, TokenStatsTab, TopConfigItem, compute_skill_repo_groups,
 };
 use crate::sessions::{
     CategorizedSkillEntry, LiveStepState, ModelTokenSummary, RightFileKind, SessionTokenSummary,
@@ -181,8 +181,7 @@ fn render_bottom_date_bar(frame: &mut Frame, app: &mut App, area: Rect) {
     ];
 
     let total_w = area.width as usize;
-    let settings_inner = " \u{F013} ";
-    let settings_lbl = "[ \u{F013} ]";
+    let settings_lbl = " \u{F013} ";
     let settings_w = settings_lbl.width();
     let show_settings = total_w >= settings_w + 3;
     let right_account = app
@@ -231,15 +230,12 @@ fn render_bottom_date_bar(frame: &mut Frame, app: &mut App, area: Rect) {
                 .add_modifier(Modifier::BOLD);
             spans.push(Span::styled(settings_lbl, st));
         } else {
-            let bracket_st = apply_bg(Style::default().fg(app.theme.border_dim));
             let label_st = apply_bg(
                 Style::default()
                     .fg(app.theme.accent_amber)
                     .add_modifier(Modifier::BOLD),
             );
-            spans.push(Span::styled("[", bracket_st));
-            spans.push(Span::styled(settings_inner, label_st));
-            spans.push(Span::styled("]", bracket_st));
+            spans.push(Span::styled(settings_lbl, label_st));
         }
         spans.push(Span::styled(" ", apply_bg(Style::default())));
         let settings_x = area.right().saturating_sub((settings_w + 1) as u16);
@@ -314,9 +310,11 @@ fn rounded_panel<'a>(app: &App, title: String, bg: Color) -> Block<'a> {
     base_rounded_block(app, bg).title(Span::styled(format!(" {title} "), app.theme.title_style()))
 }
 
-fn primary_panel_block<'a>(app: &App, title: String, bg: Color) -> Block<'a> {
-    panel_block(app, bg, true).title(Span::styled(format!(" {title} "), app.theme.title_style()))
+fn primary_panel_block<'a>(app: &App, title_line: Line<'a>, bg: Color) -> Block<'a> {
+    panel_block(app, bg, true).title(title_line)
 }
+
+const SIDEBAR_SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 fn render_border_tabs(
     frame: &mut Frame,
@@ -1455,18 +1453,22 @@ fn render_sidebar(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut Pape
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
 
-    // Top-right clickable icon pills on sidebar top border: `[🔍]` `[+]` `[󰈲]`
-    if area.width >= 26 {
-        let fold_lbl = "[\u{F0232}]";
+    // Top-right clickable icon pills on sidebar top border: `[🔍]` `[+]` `[󰈲]` `[󰈶]`
+    if area.width >= 30 {
+        let fold_lbl = "[\u{F0236}]";
+        let filter_lbl = "[\u{F0232}]";
         let add_lbl = "[+]";
         let search_lbl = "[🔍]";
         let fold_w = fold_lbl.width() as u16;
+        let filter_w = filter_lbl.width() as u16;
         let add_w = add_lbl.width() as u16;
         let search_w = search_lbl.width() as u16;
+        let total_btns_w = search_w + 1 + add_w + 1 + filter_w + 1 + fold_w;
         let right_edge = area.right().saturating_sub(2);
-        if right_edge > area.x + 11 + search_w + add_w + fold_w + 2 {
+        if right_edge >= area.x + 11 + total_btns_w {
             let fold_x = right_edge - fold_w;
-            let add_x = fold_x.saturating_sub(1 + add_w);
+            let filter_x = fold_x.saturating_sub(1 + filter_w);
+            let add_x = filter_x.saturating_sub(1 + add_w);
             let search_x = add_x.saturating_sub(1 + search_w);
             let search_rect = Rect {
                 x: search_x,
@@ -1478,6 +1480,12 @@ fn render_sidebar(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut Pape
                 x: add_x,
                 y: area.y,
                 width: add_w,
+                height: 1,
+            };
+            let filter_rect = Rect {
+                x: filter_x,
+                y: area.y,
+                width: filter_w,
                 height: 1,
             };
             let fold_rect = Rect {
@@ -1502,9 +1510,27 @@ fn render_sidebar(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut Pape
             let mut add_st = Style::default()
                 .fg(app.theme.accent_green)
                 .add_modifier(Modifier::BOLD);
-            let mut fold_st = Style::default()
-                .fg(app.theme.accent_amber)
-                .add_modifier(Modifier::BOLD);
+            let filter_active = app.sidebar_filter != SidebarSessionFilter::All
+                || matches!(app.modal, ModalState::SidebarFilterMenu { .. });
+            let filter_st = if filter_active {
+                Style::default()
+                    .fg(app.theme.bg_base)
+                    .bg(app.theme.accent_brand)
+                    .add_modifier(Modifier::BOLD)
+            } else if paper.textured {
+                Style::default().fg(app.theme.fg_secondary)
+            } else {
+                Style::default()
+                    .fg(app.theme.fg_secondary)
+                    .bg(app.theme.bg_panel)
+            };
+            let mut fold_st = if app.sidebar_filter == SidebarSessionFilter::All {
+                Style::default()
+                    .fg(app.theme.accent_amber)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(app.theme.fg_muted)
+            };
             if !paper.textured {
                 add_st = add_st.bg(app.theme.bg_panel);
                 fold_st = fold_st.bg(app.theme.bg_panel);
@@ -1514,16 +1540,21 @@ fn render_sidebar(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut Pape
                 search_rect,
             );
             frame.render_widget(Paragraph::new(Span::styled(add_lbl, add_st)), add_rect);
+            frame.render_widget(
+                Paragraph::new(Span::styled(filter_lbl, filter_st)),
+                filter_rect,
+            );
             frame.render_widget(Paragraph::new(Span::styled(fold_lbl, fold_st)), fold_rect);
             app.hits.sidebar_search_btn = Some(search_rect);
             app.hits.add_workspace_btn = Some(add_rect);
+            app.hits.sidebar_filter_btn = Some(filter_rect);
             app.hits.toggle_all_workspaces_btn = Some(fold_rect);
         }
     }
 
     let show_search_row =
         app.sidebar_search_active || !app.sidebar_search_query.text.is_empty();
-    let list_area = if show_search_row && inner.height >= 2 {
+    let after_search_area = if show_search_row && inner.height >= 2 {
         let split = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(1)])
@@ -1575,6 +1606,62 @@ fn render_sidebar(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut Pape
         inner
     };
 
+    let show_filter_row = app.sidebar_filter != SidebarSessionFilter::All;
+    let list_area = if show_filter_row && after_search_area.height >= 2 {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(after_search_area);
+        let filter_row = split[0];
+        let clear_lbl = "[×]";
+        let clear_w = clear_lbl.width();
+        let row_w = filter_row.width as usize;
+        let count = app.sidebar_tree_rows.len();
+        let prefix_lbl = "筛选: ";
+        let mode_lbl = format!("{} ({count})", app.sidebar_filter.label());
+        let max_mode_w = row_w.saturating_sub(prefix_lbl.width() + clear_w + 1);
+        let mode_shown = truncate_str(&mode_lbl, max_mode_w);
+        let gap = row_w
+            .saturating_sub(prefix_lbl.width() + mode_shown.width() + clear_w)
+            .max(1);
+        let f_spans = vec![
+            Span::styled(
+                prefix_lbl,
+                Style::default()
+                    .fg(app.theme.accent_brand)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                mode_shown,
+                Style::default()
+                    .fg(app.theme.fg_primary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(
+                clear_lbl,
+                Style::default()
+                    .fg(app.theme.fg_secondary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ];
+        frame.render_widget(
+            Paragraph::new(Line::from(f_spans)).style(Style::default().bg(app.theme.bg_surface)),
+            filter_row,
+        );
+        if filter_row.width >= clear_w as u16 {
+            app.hits.sidebar_filter_clear_btn = Some(Rect {
+                x: filter_row.right().saturating_sub(clear_w as u16),
+                y: filter_row.y,
+                width: clear_w as u16,
+                height: 1,
+            });
+        }
+        split[1]
+    } else {
+        after_search_area
+    };
+
     let searching = !app.sidebar_search_query.text.trim().is_empty();
     let archive_expanded =
         !app.archive_collapsed || (searching && !app.archive_tree_rows.is_empty());
@@ -1617,7 +1704,65 @@ fn render_sidebar(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut Pape
         height: active_tree_area.height,
     });
 
-    if app.sidebar_tree_rows.is_empty() && !app.sessions.is_empty() && !searching {
+    if app.sidebar_tree_rows.is_empty()
+        && !searching
+        && matches!(
+            app.sidebar_filter,
+            SidebarSessionFilter::Working | SidebarSessionFilter::Resident
+        )
+    {
+        app.sidebar_scroll_offset = 0;
+        let mid_y = active_tree_area.y + active_tree_area.height.saturating_sub(2) / 2;
+        let empty_msg = match app.sidebar_filter {
+            SidebarSessionFilter::Resident => "暂无常驻内存的会话",
+            _ => "暂无正在工作的会话",
+        };
+        let msg_w = empty_msg.width() as u16;
+        let msg_x = active_tree_area.x + active_tree_area.width.saturating_sub(msg_w) / 2;
+        let msg_rect = Rect {
+            x: msg_x,
+            y: mid_y,
+            width: msg_w.min(active_tree_area.width),
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                empty_msg,
+                Style::default().fg(app.theme.fg_muted),
+            ))),
+            msg_rect,
+        );
+        if active_tree_area.height >= 2 && mid_y + 1 < active_tree_area.bottom() {
+            let btn_lbl = "[显示全部]";
+            let btn_w = btn_lbl.width() as u16;
+            let btn_x = active_tree_area.x + active_tree_area.width.saturating_sub(btn_w) / 2;
+            let btn_rect = Rect {
+                x: btn_x,
+                y: mid_y + 1,
+                width: btn_w.min(active_tree_area.width),
+                height: 1,
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    btn_lbl,
+                    Style::default()
+                        .fg(app.theme.accent_brand)
+                        .add_modifier(Modifier::BOLD),
+                ))),
+                btn_rect,
+            );
+            app.hits.sidebar_filter_show_all_btn = Some(btn_rect);
+        }
+    } else if app.sidebar_tree_rows.is_empty() && searching {
+        app.sidebar_scroll_offset = 0;
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "  无匹配会话",
+                Style::default().fg(app.theme.fg_muted),
+            ))),
+            active_tree_area,
+        );
+    } else if app.sidebar_tree_rows.is_empty() && !app.sessions.is_empty() && !searching {
         app.sidebar_scroll_offset = 0;
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
@@ -1627,6 +1772,7 @@ fn render_sidebar(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut Pape
             active_tree_area,
         );
     } else {
+        let row_w = active_tree_area.width as usize;
         let items: Vec<ListItem> = app
             .sidebar_tree_rows
             .iter()
@@ -1665,16 +1811,44 @@ fn render_sidebar(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut Pape
                                 .add_modifier(Modifier::BOLD),
                         ));
                     }
-                    ListItem::new(Line::from(spans))
+                    let item = ListItem::new(Line::from(spans));
+                    if *collapsed && *contains_active {
+                        item.style(Style::default().bg(app.theme.bg_highlight))
+                    } else {
+                        item
+                    }
                 }
                 SidebarTreeRow::SessionLeaf {
                     session_idx,
                     is_last_in_group,
-                } => ListItem::new(build_sidebar_session_leaf_line(
-                    app,
-                    *session_idx,
-                    *is_last_in_group,
-                )),
+                } => {
+                    let item = ListItem::new(build_sidebar_session_leaf_line(
+                        app,
+                        *session_idx,
+                        *is_last_in_group,
+                    ));
+                    if *session_idx == app.selected_session {
+                        item.style(Style::default().bg(app.theme.bg_highlight))
+                    } else {
+                        item
+                    }
+                }
+                SidebarTreeRow::FlatSession {
+                    session_idx,
+                    workspace_badge,
+                } => {
+                    let item = ListItem::new(build_sidebar_flat_session_line(
+                        app,
+                        *session_idx,
+                        workspace_badge,
+                        row_w,
+                    ));
+                    if *session_idx == app.selected_session {
+                        item.style(Style::default().bg(app.theme.bg_highlight))
+                    } else {
+                        item
+                    }
+                }
             })
             .collect();
 
@@ -1884,6 +2058,7 @@ fn build_sidebar_session_leaf_line_nested(
     let is_pinned = session_opt.is_some_and(|s| app.is_session_pinned(&s.id));
     let is_running = session_opt.is_some_and(|s| app.is_session_running_turn(&s.id));
     let has_question = session_opt.is_some_and(|s| app.has_pending_question_for_session(&s.id));
+    let in_pool = session_opt.is_some_and(|s| app.is_session_in_memory_pool(&s.id));
     let clean_title: String = session_opt
         .map(|s| app.display_session_title(s))
         .unwrap_or_default();
@@ -1909,7 +2084,6 @@ fn build_sidebar_session_leaf_line_nested(
         ));
     }
     if is_running {
-        const SIDEBAR_SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         let spin = SIDEBAR_SPINNER[app.global_spinner_frame() % SIDEBAR_SPINNER.len()];
         spans.push(Span::styled(
             format!("{spin} "),
@@ -1926,6 +2100,12 @@ fn build_sidebar_session_leaf_line_nested(
                 .add_modifier(Modifier::BOLD),
         ));
     }
+    if !is_running && !has_question && in_pool {
+        spans.push(Span::styled(
+            "\u{F035B} ",
+            Style::default().fg(app.theme.accent_soft),
+        ));
+    }
     let title_style = if is_active {
         Style::default()
             .fg(app.theme.accent_brand)
@@ -1934,6 +2114,100 @@ fn build_sidebar_session_leaf_line_nested(
         Style::default().fg(app.theme.fg_primary)
     };
     spans.push(Span::styled(clean_title, title_style));
+    Line::from(spans)
+}
+
+fn build_sidebar_flat_session_line(
+    app: &App,
+    session_idx: usize,
+    workspace_badge: &str,
+    row_width: usize,
+) -> Line<'static> {
+    let is_active = session_idx == app.selected_session;
+    let session_opt = app.sessions.get(session_idx);
+    let is_pinned = session_opt.is_some_and(|s| app.is_session_pinned(&s.id));
+    let is_running = session_opt.is_some_and(|s| app.is_session_running_turn(&s.id));
+    let has_question = session_opt.is_some_and(|s| app.has_pending_question_for_session(&s.id));
+    let in_pool = session_opt.is_some_and(|s| app.is_session_in_memory_pool(&s.id));
+    let clean_title: String = session_opt
+        .map(|s| app.display_session_title(s))
+        .unwrap_or_default();
+
+    let mut spans: Vec<Span<'static>> = Vec::with_capacity(8);
+    if is_active {
+        spans.push(Span::styled(
+            "▸ ",
+            Style::default()
+                .fg(app.theme.accent_brand)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        spans.push(Span::raw("  "));
+    }
+    if is_pinned {
+        spans.push(Span::styled(
+            "📌 ",
+            Style::default().fg(app.theme.accent_amber),
+        ));
+    }
+    if is_running {
+        let spin = SIDEBAR_SPINNER[app.global_spinner_frame() % SIDEBAR_SPINNER.len()];
+        spans.push(Span::styled(
+            format!("{spin} "),
+            Style::default()
+                .fg(app.theme.accent_green)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if has_question {
+        spans.push(Span::styled(
+            "[?] ",
+            Style::default()
+                .fg(app.theme.accent_amber)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if !is_running && !has_question && in_pool {
+        spans.push(Span::styled(
+            "\u{F035B} ",
+            Style::default().fg(app.theme.accent_soft),
+        ));
+    }
+
+    let prefix_w: usize = spans.iter().map(|s| s.content.width()).sum();
+    let badge_cap = 11.min(row_width.saturating_sub(prefix_w + 8));
+    let badge_shown = if badge_cap >= 2 && !workspace_badge.is_empty() {
+        truncate_str(workspace_badge, badge_cap)
+    } else {
+        String::new()
+    };
+    let badge_w = badge_shown.width();
+
+    let title_style = if is_active {
+        Style::default()
+            .fg(app.theme.accent_brand)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(app.theme.fg_primary)
+    };
+
+    if badge_w > 0 {
+        let max_title_w = row_width.saturating_sub(prefix_w + 1 + badge_w);
+        let title_shown = truncate_str(&clean_title, max_title_w);
+        let title_w = title_shown.width();
+        let gap = row_width
+            .saturating_sub(prefix_w + title_w + badge_w)
+            .max(1);
+        spans.push(Span::styled(title_shown, title_style));
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.push(Span::styled(
+            badge_shown,
+            Style::default().fg(app.theme.fg_muted),
+        ));
+    } else {
+        let title_shown = truncate_str(&clean_title, row_width.saturating_sub(prefix_w));
+        spans.push(Span::styled(title_shown, title_style));
+    }
     Line::from(spans)
 }
 
@@ -1957,15 +2231,57 @@ fn render_center_column(
 }
 
 fn render_chat(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut PaperRenderContext) {
-    let title = app.active_session_title();
-    let title_w = title.width() as u16;
-    let mut outer = primary_panel_block(app, title, app.theme.bg_base);
-    if let Some(toast) = app.active_copy_toast()
-        && area.width > toast.width() as u16 + title_w + 8
+    let raw_title = app.active_session_title();
+    let (status_text, status_style) = if app
+        .active_session()
+        .is_some_and(|s| app.has_pending_question_for_session(&s.id))
     {
+        (
+            "● Waiting".to_string(),
+            Style::default()
+                .fg(app.theme.accent_amber)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if app.is_waiting_response() {
+        let spin = SIDEBAR_SPINNER[app.global_spinner_frame() % SIDEBAR_SPINNER.len()];
+        (
+            format!("{spin} Working"),
+            Style::default()
+                .fg(app.theme.accent_brand)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        ("· Idle".to_string(), Style::default().fg(app.theme.fg_muted))
+    };
+
+    let status_w = status_text.width();
+    let avail = (area.width as usize).saturating_sub(4);
+    let toast_opt = app
+        .active_copy_toast()
+        .filter(|t| avail >= status_w + t.width() + 6)
+        .map(str::to_string);
+    let toast_reserve = toast_opt.as_ref().map_or(0, |t| t.width() + 2);
+    let title_line = if avail > status_w + 2 {
+        let max_title_w = avail.saturating_sub(status_w + 2 + toast_reserve);
+        let shown_title = truncate_str(&raw_title, max_title_w);
+        Line::from(vec![
+            Span::styled(format!(" {shown_title}"), app.theme.title_style()),
+            Span::raw("  "),
+            Span::styled(status_text, status_style),
+            Span::raw(" "),
+        ])
+    } else {
+        Line::from(Span::styled(
+            format!(" {} ", truncate_str(&raw_title, avail)),
+            app.theme.title_style(),
+        ))
+    };
+
+    let mut outer = primary_panel_block(app, title_line, app.theme.bg_base);
+    if let Some(toast) = toast_opt {
         outer = outer.title_top(
             Line::from(Span::styled(
-                toast.to_string(),
+                toast,
                 Style::default()
                     .fg(app.theme.accent_green)
                     .add_modifier(Modifier::BOLD),
@@ -5088,6 +5404,61 @@ fn render_modal(frame: &mut Frame, app: &mut App, full_area: Rect) {
                 });
             }
         }
+        ModalState::SidebarFilterMenu {
+            anchor_x,
+            anchor_y,
+            selected,
+        } => {
+            let working_cnt = app.working_sessions_count();
+            let resident_cnt = app.resident_sessions_count();
+            let recent_cnt = app.unarchived_sessions_count();
+            let owned = [
+                format!(
+                    "{}全部",
+                    if app.sidebar_filter == SidebarSessionFilter::All {
+                        "✓ "
+                    } else {
+                        "  "
+                    }
+                ),
+                format!(
+                    "{}正在工作 ({working_cnt})",
+                    if app.sidebar_filter == SidebarSessionFilter::Working {
+                        "✓ "
+                    } else {
+                        "  "
+                    }
+                ),
+                format!(
+                    "{}内存常驻 ({resident_cnt})",
+                    if app.sidebar_filter == SidebarSessionFilter::Resident {
+                        "✓ "
+                    } else {
+                        "  "
+                    }
+                ),
+                format!(
+                    "{}最近活跃 ({recent_cnt})",
+                    if app.sidebar_filter == SidebarSessionFilter::RecentlyActive {
+                        "✓ "
+                    } else {
+                        "  "
+                    }
+                ),
+            ];
+            let entries: Vec<(&str, bool)> = owned.iter().map(|s| (s.as_str(), false)).collect();
+            render_flat_context_menu(
+                frame,
+                app,
+                full_area,
+                "会话筛选",
+                app.theme.accent_brand,
+                (*anchor_x, *anchor_y),
+                (20, 26),
+                &entries,
+                *selected,
+            );
+        }
         ModalState::OutlineContextMenu {
             title,
             anchor_x,
@@ -7687,7 +8058,7 @@ fn help_modal_lines(theme: Theme) -> Vec<Line<'static>> {
         row("Ctrl + ↑ / ↓", "减小或增加窗口高度 (±3 行，同鼠标拖边框实时缩放)"),
         row("Ctrl + Alt + 方向键", "整体平移终端窗口位置（松手不越界）"),
         row("鼠标拖拽窗口边缘", "系统四边/四角自由拉伸，下次按上次尺寸启动"),
-        row("[ \u{F013} ] / F1", "打开统一设置面板（字体 / Claude 主题 / Help / 模型）"),
+        row("\u{F013} / F1", "打开统一设置面板（字体 / Claude 主题 / Help / 模型）"),
         row("/update / [↻ 更新]", "在线更新底层 agy CLI 并自动同步新模型（设置内按 u）"),
         row("[ \u{F05AD} ] / Esc", "关闭当前弹窗，或在主界面弹出确认退出框"),
         row("F5", "立即刷新工作区会话与产物变更状态"),
@@ -7712,7 +8083,7 @@ fn help_modal_lines(theme: Theme) -> Vec<Line<'static>> {
         row("Alt + ↑ / ↓ 或左键", "上下或点击切换当前会话与详情"),
         row("Alt + PgUp / PgDn", "快速跳转上一或下一工作区"),
         row("右键会话 / F2 / ^D", "重命名(F2) / 📌 置顶 / 删除(^D)"),
-        row("Ctrl+F / [🔍] [+] [▼]", "过滤搜索 / 新增工作区 / 一键折叠展开全部工作区"),
+        row("Ctrl+F / [🔍] [+] [\u{F0232}] [\u{F0236}]", "搜索 / 新增工作区 / 会话筛选 / 一键折叠展开工作区"),
         row("/todo 内容", "切换 TODO / 汇率 标签；添加待办（左键打勾、右键删除）"),
         row("/ 指令与技能补全", "输入 / 实时匹配本地指令、AGY 指令与已安装技能"),
         blank(),
@@ -8681,8 +9052,8 @@ mod tests {
         let normal_buf = terminal.backend().buffer();
         assert_eq!(
             normal_buf[(cli_btn.x + 2, cli_btn.y)].fg,
-            normal_buf[(settings_btn.x + 2, settings_btn.y)].fg,
-            "[ CLI ] and [ \u{F013} ] labels must share identical foreground color"
+            normal_buf[(settings_btn.x + 1, settings_btn.y)].fg,
+            "[ CLI ] and \u{F013} gear must share identical foreground color"
         );
         assert_eq!(
             normal_buf[(min_btn.x + 2, min_btn.y)].fg,
@@ -8700,7 +9071,8 @@ mod tests {
             .draw(|frame| render(frame, &mut app))
             .expect("font tab render again");
         let txt = buffer_text(terminal.backend().buffer());
-        assert!(txt.contains("[ \u{F013} ]"));
+        assert!(txt.contains(" \u{F013} "));
+        assert!(!txt.contains("[ \u{F013} ]"));
         assert!(txt.contains("霞鹜文楷等宽"));
         assert!(!txt.contains("LXGW WenKai Mono"));
         assert!(!txt.contains("文泉驿"));

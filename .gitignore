@@ -31,6 +31,7 @@ ui_settings.json
 settings.json
 ratatui_*.json
 HUMAN.md
+/docs/requirements/
 
 # OS & editor files
 .DS_Store

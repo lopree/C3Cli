@@ -6,7 +6,8 @@ use crate::sessions::{
     HUMAN_PROFILE_TEMPLATE, IncomingAgentQuestion, InstalledSkillInfo, LiveTurnActivity,
     MemUsageSnapshot, ModelFamilySpec, NativeFileDialogOutcome, OrchestratorConfig, QuotaInfo,
     RightFileEntry, RightFileKind, SessionItem, SkillCategory, TodoItem, TokenUsageSummary,
-    TranscriptStamp, TurnChildSlot, UiSettings, WindowDimensions, build_model_catalog,
+    TranscriptStamp, TurnChildSlot, UiSettings, WindowDimensions, alive_persistent_agy_worker_ids,
+    build_model_catalog,
     build_session_cli_args, check_session_transcript_stamp, check_statusline_stamp,
     collect_right_panel_files, collect_token_usage_summary, collect_workspace_files_for_picker,
     collect_workspace_git_diff_summary, compute_cpu_usage_pct, create_session_in_storage,
@@ -23,7 +24,8 @@ use crate::sessions::{
     migrate_custom_session_title_in_storage, now_local_datetime_str,
     orchestrator_variant_to_planner_family, pick_local_files_via_os_dialog,
     planner_family_to_orchestrator_variant, prune_expired_todos, read_proc_meminfo,
-    read_proc_stat_cpu, remove_placeholder_session_in_storage, rename_artifact_on_disk,
+    read_proc_stat_cpu, reap_expired_persistent_agy_workers,
+    remove_placeholder_session_in_storage, rename_artifact_on_disk,
     rename_session_in_storage, resolve_agy_binary, resolve_initial_session_index,
     run_agy_turn_cancellable, run_agy_update, run_btw_side_question_cancellable,
     save_archive_store, save_collapsed_workspaces, save_custom_outline_labels, save_default_model,
@@ -46,6 +48,33 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthChar;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SidebarSessionFilter {
+    #[default]
+    All,
+    Working,
+    Resident,
+    RecentlyActive,
+}
+
+impl SidebarSessionFilter {
+    pub const ALL_ITEMS: [Self; 4] = [
+        Self::All,
+        Self::Working,
+        Self::Resident,
+        Self::RecentlyActive,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Working => "正在工作",
+            Self::Resident => "内存常驻",
+            Self::RecentlyActive => "最近活跃",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarTreeRow {
     WorkspaceHeader {
@@ -58,6 +87,10 @@ pub enum SidebarTreeRow {
     SessionLeaf {
         session_idx: usize,
         is_last_in_group: bool,
+    },
+    FlatSession {
+        session_idx: usize,
+        workspace_badge: String,
     },
 }
 
@@ -502,6 +535,7 @@ pub enum ArchiveMoveTarget {
 pub enum SessionMenuAction {
     Rename,
     TogglePin(bool),
+    ReleaseWorker,
     MoveToArchiveFolder,
     ToggleArchive(bool),
     TogglePrivate(bool),
@@ -514,6 +548,7 @@ impl SessionMenuAction {
             Self::Rename => "重命名会话",
             Self::TogglePin(true) => "取消置顶",
             Self::TogglePin(false) => "置顶会话",
+            Self::ReleaseWorker => "释放内存进程",
             Self::MoveToArchiveFolder => "移动到...",
             Self::ToggleArchive(true) => "取消归档",
             Self::ToggleArchive(false) => "归档会话",
@@ -944,6 +979,11 @@ pub enum ModalState {
         anchor_x: u16,
         anchor_y: u16,
         items: Vec<WorkspaceMenuAction>,
+        selected: usize,
+    },
+    SidebarFilterMenu {
+        anchor_x: u16,
+        anchor_y: u16,
         selected: usize,
     },
     SessionContextMenu {
@@ -1587,6 +1627,9 @@ pub struct HitZones {
     pub sidebar_archive_list: Option<Rect>,
     pub sidebar_search_btn: Option<Rect>,
     pub add_workspace_btn: Option<Rect>,
+    pub sidebar_filter_btn: Option<Rect>,
+    pub sidebar_filter_clear_btn: Option<Rect>,
+    pub sidebar_filter_show_all_btn: Option<Rect>,
     pub toggle_all_workspaces_btn: Option<Rect>,
     pub chat_inner: Option<Rect>,
     pub outline_inner: Option<Rect>,
@@ -1746,6 +1789,7 @@ pub struct App {
     pub archive_collapsed: bool,
     pub sidebar_search_active: bool,
     pub sidebar_search_query: InputBuffer,
+    pub sidebar_filter: SidebarSessionFilter,
     pub sidebar_tree_rows: Vec<SidebarTreeRow>,
     pub archived_tree_indices: Vec<usize>,
     pub archive_tree_rows: Vec<ArchiveTreeRow>,
@@ -1822,6 +1866,8 @@ pub struct App {
     agy_models_sync_rx: Option<Receiver<Vec<DiscoveredAgyModel>>>,
     agy_update_rx: Option<Receiver<AgyUpdateOutcome>>,
     active_agy_turns: HashMap<String, ActiveAgyTurn>,
+    pub resident_pool_session_ids: HashSet<String>,
+    last_pool_reap_at: Instant,
     ask_question_rx: Option<Receiver<IncomingAgentQuestion>>,
     pub pending_agent_questions: HashMap<String, PendingAgentQuestion>,
     active_btw_turn: Option<ActiveBtwTurn>,
@@ -2011,6 +2057,7 @@ impl App {
             archive_collapsed: true,
             sidebar_search_active: false,
             sidebar_search_query: InputBuffer::default(),
+            sidebar_filter: SidebarSessionFilter::All,
             sidebar_tree_rows: Vec::new(),
             archived_tree_indices: Vec::new(),
             archive_tree_rows: Vec::new(),
@@ -2088,6 +2135,12 @@ impl App {
             agy_models_sync_rx,
             agy_update_rx: None,
             active_agy_turns: HashMap::new(),
+            resident_pool_session_ids: if cfg!(test) {
+                HashSet::new()
+            } else {
+                alive_persistent_agy_worker_ids()
+            },
+            last_pool_reap_at: now,
             ask_question_rx: None,
             pending_agent_questions: HashMap::new(),
             active_btw_turn: None,
@@ -2514,6 +2567,7 @@ impl App {
                 child_slot: Arc::new(Mutex::new(None)),
             },
         );
+        self.rebuild_sidebar_tree();
         tx
     }
 
@@ -2647,6 +2701,136 @@ impl App {
         self.rebuild_sidebar_tree();
     }
 
+    pub fn is_session_working_locally(&self, session_id: &str) -> bool {
+        self.is_session_running_turn(session_id)
+            || self.has_pending_question_for_session(session_id)
+    }
+
+    pub fn is_session_in_memory_pool(&self, session_id: &str) -> bool {
+        self.resident_pool_session_ids.contains(session_id)
+    }
+
+    pub fn is_session_resident_in_memory(&self, session_id: &str) -> bool {
+        self.is_session_working_locally(session_id)
+            || self.resident_pool_session_ids.contains(session_id)
+    }
+
+    pub fn working_sessions_count(&self) -> usize {
+        self.sessions
+            .iter()
+            .filter(|s| {
+                !self.archived_ids.contains(&s.id) && self.is_session_working_locally(&s.id)
+            })
+            .count()
+    }
+
+    pub fn resident_sessions_count(&self) -> usize {
+        self.sessions
+            .iter()
+            .filter(|s| {
+                !self.archived_ids.contains(&s.id) && self.is_session_resident_in_memory(&s.id)
+            })
+            .count()
+    }
+
+    pub fn refresh_resident_pool_from_backend(&mut self) -> bool {
+        if !self.live_backend {
+            return false;
+        }
+        let mut latest = alive_persistent_agy_worker_ids();
+        for running_id in self.active_agy_turns.keys() {
+            latest.remove(running_id);
+        }
+        if latest != self.resident_pool_session_ids {
+            self.resident_pool_session_ids = latest;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn sync_resident_pool_and_rebuild(&mut self) {
+        if self.refresh_resident_pool_from_backend() {
+            self.rebuild_sidebar_tree();
+        }
+    }
+
+    pub fn release_session_worker(&mut self, session_id: &str) {
+        if self.live_backend {
+            evict_persistent_agy_worker(session_id);
+        }
+        self.resident_pool_session_ids.remove(session_id);
+        let _ = self.refresh_resident_pool_from_backend();
+        self.rebuild_sidebar_tree();
+        self.copy_toast = Some((
+            Instant::now() + Duration::from_millis(2200),
+            " ✓ 已释放内存进程 ".into(),
+        ));
+    }
+
+    pub fn unarchived_sessions_count(&self) -> usize {
+        self.sessions
+            .iter()
+            .filter(|s| !self.archived_ids.contains(&s.id))
+            .count()
+    }
+
+    pub fn set_sidebar_filter(&mut self, filter: SidebarSessionFilter) {
+        if self.sidebar_filter != filter {
+            self.sidebar_filter = filter;
+            *self.session_list_state.offset_mut() = 0;
+            self.sidebar_scroll_offset = 0;
+        }
+        self.rebuild_sidebar_tree();
+    }
+
+    pub fn open_sidebar_filter_menu(&mut self, anchor_x: u16, anchor_y: u16) {
+        self.sidebar_search_active = false;
+        let selected = SidebarSessionFilter::ALL_ITEMS
+            .iter()
+            .position(|&f| f == self.sidebar_filter)
+            .unwrap_or(0);
+        self.modal = ModalState::SidebarFilterMenu {
+            anchor_x,
+            anchor_y,
+            selected,
+        };
+    }
+
+    pub fn scroll_sidebar_up(&mut self, lines: usize) {
+        let new_off = self.session_list_state.offset().saturating_sub(lines);
+        *self.session_list_state.offset_mut() = new_off;
+        self.sidebar_scroll_offset = new_off;
+        let visible_h = self
+            .hits
+            .sidebar_inner
+            .map(|r| r.height as usize)
+            .unwrap_or(1)
+            .max(1);
+        if let Some(sel) = self.session_list_state.selected()
+            && (sel < new_off || sel >= new_off + visible_h)
+        {
+            self.session_list_state.select(None);
+        }
+    }
+
+    pub fn scroll_sidebar_down(&mut self, lines: usize, visible_h: usize) {
+        let vh = visible_h.max(1);
+        let max_off = self.sidebar_tree_rows.len().saturating_sub(vh);
+        let new_off = self
+            .session_list_state
+            .offset()
+            .saturating_add(lines)
+            .min(max_off);
+        *self.session_list_state.offset_mut() = new_off;
+        self.sidebar_scroll_offset = new_off;
+        if let Some(sel) = self.session_list_state.selected()
+            && (sel < new_off || sel >= new_off + vh)
+        {
+            self.session_list_state.select(None);
+        }
+    }
+
     /// Rebuilds the flattened workspace tree rows and syncs `session_list_state` to the active row.
     pub fn rebuild_sidebar_tree(&mut self) {
         self.sidebar_tree_rows.clear();
@@ -2753,62 +2937,177 @@ impl App {
             .archive_scroll_offset
             .min(self.archive_tree_rows.len().saturating_sub(1));
 
-        if groups.is_empty() {
-            self.session_list_state.select(None);
-            return;
-        }
-
-        let mut basename_counts: HashMap<String, usize> = HashMap::new();
-        for (ws, _) in &groups {
-            let base = workspace_basename(ws);
-            *basename_counts.entry(base).or_insert(0) += 1;
-        }
-
-        let mut target_visual_row: Option<usize> = None;
-        for (ws, indices) in groups {
-            let base = workspace_basename(&ws);
-            let raw_label = if basename_counts.get(&base).copied().unwrap_or(0) > 1 {
-                workspace_parent_and_base(&ws)
-            } else {
-                base
-            };
-            let label = self.display_workspace_label(&ws, &raw_label);
-            let collapsed = if searching {
-                false
-            } else {
-                self.collapsed_workspaces.contains(&ws)
-            };
-            let contains_active = indices.contains(&self.selected_session);
-            let header_row_idx = self.sidebar_tree_rows.len();
-
-            self.sidebar_tree_rows.push(SidebarTreeRow::WorkspaceHeader {
-                workspace: ws,
-                label,
-                count: indices.len(),
-                collapsed,
-                contains_active,
-            });
-
-            if collapsed {
-                if contains_active {
-                    target_visual_row = Some(header_row_idx);
+        match self.sidebar_filter {
+            SidebarSessionFilter::All => {
+                if groups.is_empty() {
+                    self.session_list_state.select(None);
+                    return;
                 }
-            } else {
-                let len = indices.len();
-                for (pos, session_idx) in indices.into_iter().enumerate() {
+
+                let mut basename_counts: HashMap<String, usize> = HashMap::new();
+                for (ws, _) in &groups {
+                    let base = workspace_basename(ws);
+                    *basename_counts.entry(base).or_insert(0) += 1;
+                }
+
+                let mut target_visual_row: Option<usize> = None;
+                for (ws, indices) in groups {
+                    let base = workspace_basename(&ws);
+                    let raw_label = if basename_counts.get(&base).copied().unwrap_or(0) > 1 {
+                        workspace_parent_and_base(&ws)
+                    } else {
+                        base
+                    };
+                    let label = self.display_workspace_label(&ws, &raw_label);
+                    let collapsed = if searching {
+                        false
+                    } else {
+                        self.collapsed_workspaces.contains(&ws)
+                    };
+                    let contains_active = indices.contains(&self.selected_session);
+                    let header_row_idx = self.sidebar_tree_rows.len();
+
+                    self.sidebar_tree_rows.push(SidebarTreeRow::WorkspaceHeader {
+                        workspace: ws,
+                        label,
+                        count: indices.len(),
+                        collapsed,
+                        contains_active,
+                    });
+
+                    if collapsed {
+                        if contains_active {
+                            target_visual_row = Some(header_row_idx);
+                        }
+                    } else {
+                        let len = indices.len();
+                        for (pos, session_idx) in indices.into_iter().enumerate() {
+                            let row_idx = self.sidebar_tree_rows.len();
+                            if session_idx == self.selected_session {
+                                target_visual_row = Some(row_idx);
+                            }
+                            self.sidebar_tree_rows.push(SidebarTreeRow::SessionLeaf {
+                                session_idx,
+                                is_last_in_group: pos + 1 == len,
+                            });
+                        }
+                    }
+                }
+
+                self.session_list_state.select(target_visual_row);
+            }
+            SidebarSessionFilter::Working
+            | SidebarSessionFilter::Resident
+            | SidebarSessionFilter::RecentlyActive => {
+                let mut unique_ws: HashSet<&str> = HashSet::new();
+                for s in &self.sessions {
+                    if !self.archived_ids.contains(&s.id) {
+                        unique_ws.insert(s.workspace.as_str());
+                    }
+                }
+                let mut basename_counts: HashMap<String, usize> = HashMap::new();
+                for ws in unique_ws {
+                    let base = workspace_basename(ws);
+                    *basename_counts.entry(base).or_insert(0) += 1;
+                }
+
+                let mut flat_indices: Vec<usize> = self
+                    .sessions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| {
+                        if self.archived_ids.contains(&s.id) || !self.sidebar_matches_session(s) {
+                            return false;
+                        }
+                        match self.sidebar_filter {
+                            SidebarSessionFilter::Working => {
+                                self.is_session_working_locally(&s.id)
+                            }
+                            SidebarSessionFilter::Resident => {
+                                self.is_session_resident_in_memory(&s.id)
+                            }
+                            SidebarSessionFilter::RecentlyActive => true,
+                            SidebarSessionFilter::All => false,
+                        }
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+
+                match self.sidebar_filter {
+                    SidebarSessionFilter::Working => {
+                        flat_indices.sort_by(|&a_idx, &b_idx| {
+                            let a = &self.sessions[a_idx];
+                            let b = &self.sessions[b_idx];
+                            let a_q = self.has_pending_question_for_session(&a.id);
+                            let b_q = self.has_pending_question_for_session(&b.id);
+                            b_q.cmp(&a_q)
+                                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                                .then_with(|| a_idx.cmp(&b_idx))
+                        });
+                    }
+                    SidebarSessionFilter::Resident => {
+                        let rank = |s: &SessionItem| -> u8 {
+                            if self.has_pending_question_for_session(&s.id) {
+                                3
+                            } else if self.is_session_running_turn(&s.id) {
+                                2
+                            } else if self.is_session_in_memory_pool(&s.id) {
+                                1
+                            } else {
+                                0
+                            }
+                        };
+                        flat_indices.sort_by(|&a_idx, &b_idx| {
+                            let a = &self.sessions[a_idx];
+                            let b = &self.sessions[b_idx];
+                            rank(b)
+                                .cmp(&rank(a))
+                                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                                .then_with(|| a_idx.cmp(&b_idx))
+                        });
+                    }
+                    SidebarSessionFilter::RecentlyActive => {
+                        flat_indices.sort_by(|&a_idx, &b_idx| {
+                            let a = &self.sessions[a_idx];
+                            let b = &self.sessions[b_idx];
+                            b.updated_at
+                                .cmp(&a.updated_at)
+                                .then_with(|| a_idx.cmp(&b_idx))
+                        });
+                    }
+                    SidebarSessionFilter::All => {}
+                }
+
+                if flat_indices.is_empty() {
+                    self.session_list_state.select(None);
+                    *self.session_list_state.offset_mut() = 0;
+                    self.sidebar_scroll_offset = 0;
+                    return;
+                }
+
+                let mut target_visual_row: Option<usize> = None;
+                for session_idx in flat_indices {
+                    let ws = &self.sessions[session_idx].workspace;
+                    let base = workspace_basename(ws);
+                    let raw_label = if basename_counts.get(&base).copied().unwrap_or(0) > 1 {
+                        workspace_parent_and_base(ws)
+                    } else {
+                        base
+                    };
+                    let workspace_badge = self.display_workspace_label(ws, &raw_label);
                     let row_idx = self.sidebar_tree_rows.len();
                     if session_idx == self.selected_session {
                         target_visual_row = Some(row_idx);
                     }
-                    self.sidebar_tree_rows.push(SidebarTreeRow::SessionLeaf {
+                    self.sidebar_tree_rows.push(SidebarTreeRow::FlatSession {
                         session_idx,
-                        is_last_in_group: pos + 1 == len,
+                        workspace_badge,
                     });
                 }
+
+                self.session_list_state.select(target_visual_row);
             }
         }
-
-        self.session_list_state.select(target_visual_row);
     }
 
     fn persist_collapsed_workspaces_if_live(&self) {
@@ -2878,7 +3177,7 @@ impl App {
     }
 
     pub fn toggle_all_workspaces_collapse(&mut self) {
-        if self.sessions.is_empty() {
+        if self.sessions.is_empty() || self.sidebar_filter != SidebarSessionFilter::All {
             return;
         }
         if self.all_workspaces_collapsed() {
@@ -2934,15 +3233,13 @@ impl App {
     fn visible_session_indices(&self) -> Vec<usize> {
         let searching = !self.sidebar_search_query.text.trim().is_empty();
         let mut visible: Vec<usize> = self
-            .sessions
+            .sidebar_tree_rows
             .iter()
-            .enumerate()
-            .filter(|(_, s)| {
-                !self.archived_ids.contains(&s.id)
-                    && self.sidebar_matches_session(s)
-                    && (searching || !self.collapsed_workspaces.contains(&s.workspace))
+            .filter_map(|row| match row {
+                SidebarTreeRow::SessionLeaf { session_idx, .. }
+                | SidebarTreeRow::FlatSession { session_idx, .. } => Some(*session_idx),
+                SidebarTreeRow::WorkspaceHeader { .. } => None,
             })
-            .map(|(idx, _)| idx)
             .collect();
         if !self.archive_collapsed || searching {
             for row in &self.archive_tree_rows {
@@ -2960,6 +3257,9 @@ impl App {
         }
         let visible = self.visible_session_indices();
         if visible.is_empty() {
+            if self.sidebar_filter != SidebarSessionFilter::All {
+                return;
+            }
             // If all workspaces were collapsed, uncollapse active workspace/archive
             if let Some(s) = self.active_session() {
                 if self.is_session_archived(&s.id) {
@@ -2995,6 +3295,9 @@ impl App {
         }
         let visible = self.visible_session_indices();
         if visible.is_empty() {
+            if self.sidebar_filter != SidebarSessionFilter::All {
+                return;
+            }
             if let Some(s) = self.active_session() {
                 if self.is_session_archived(&s.id) {
                     let sid = s.id.clone();
@@ -3274,6 +3577,11 @@ impl App {
                 self.logged_in_account = Some(acct);
             }
         }
+        if self.live_backend && self.last_pool_reap_at.elapsed() >= Duration::from_secs(30) {
+            self.last_pool_reap_at = Instant::now();
+            let _ = reap_expired_persistent_agy_workers();
+            self.sync_resident_pool_and_rebuild();
+        }
 
         // 6. Expire daily TODO items automatically when local calendar date rolls over.
         let today = today_local_ymd_str();
@@ -3440,6 +3748,8 @@ impl App {
             Self::terminate_turn_handle(&turn);
         }
         shutdown_all_persistent_agy_workers();
+        self.resident_pool_session_ids.clear();
+        self.rebuild_sidebar_tree();
     }
 
     /// Cancels an active in-flight reply (`Ctrl+X` or clicking `[停止 ^X]`) on the currently viewed session.
@@ -3451,6 +3761,8 @@ impl App {
             self.cancel_pending_question_for_session(&cid);
             if let Some(turn) = self.active_agy_turns.remove(&cid) {
                 Self::terminate_turn_handle(&turn);
+                self.resident_pool_session_ids.remove(&cid);
+                let _ = self.refresh_resident_pool_from_backend();
                 prompt_to_restore = Some(turn.user_prompt);
                 stopped = true;
             }
@@ -3468,6 +3780,7 @@ impl App {
         if !stopped {
             return false;
         }
+        self.rebuild_sidebar_tree();
 
         if prompt_to_restore.is_none() {
             prompt_to_restore = self
@@ -3503,6 +3816,7 @@ impl App {
     }
 
     fn finish_live_agy_turn(&mut self, turn: ActiveAgyTurn, outcome_opt: Option<AgyTurnOutcome>) {
+        let pool_changed = self.refresh_resident_pool_from_backend();
         let viewed_before = self.active_session().map(|s| s.id.clone());
         let was_viewing_turn_session = viewed_before.as_deref() == Some(turn.session_id.as_str());
 
@@ -3523,10 +3837,12 @@ impl App {
                     .or_default()
                     .push(notice);
             }
+            self.rebuild_sidebar_tree();
             return;
         };
 
         if outcome.cancelled {
+            self.rebuild_sidebar_tree();
             return;
         }
 
@@ -3646,8 +3962,12 @@ impl App {
                     self.selected_session = self.selected_session.min(self.sessions.len() - 1);
                 }
                 self.rebuild_sidebar_tree();
+            } else if pool_changed {
+                self.rebuild_sidebar_tree();
             }
             self.persist_active_session_if(true);
+        } else {
+            self.rebuild_sidebar_tree();
         }
 
         let raw_done_title = self
@@ -4488,6 +4808,8 @@ impl App {
         }
 
         shutdown_all_persistent_agy_workers();
+        self.resident_pool_session_ids.clear();
+        self.rebuild_sidebar_tree();
         self.agy_update_in_flight = true;
         self.copy_toast = Some((
             Instant::now() + Duration::from_millis(2800),
@@ -4672,6 +4994,9 @@ impl App {
                 SessionMenuAction::Rename,
                 SessionMenuAction::TogglePin(pinned),
             ];
+            if !self.is_session_running_turn(&s.id) && self.is_session_in_memory_pool(&s.id) {
+                items.push(SessionMenuAction::ReleaseWorker);
+            }
             if archived {
                 items.push(SessionMenuAction::MoveToArchiveFolder);
             }
@@ -4716,6 +5041,9 @@ impl App {
             SessionMenuAction::TogglePin(_) => {
                 self.toggle_pin_session(&session_id, persist);
             }
+            SessionMenuAction::ReleaseWorker => {
+                self.release_session_worker(&session_id);
+            }
             SessionMenuAction::MoveToArchiveFolder => {
                 self.open_move_archive_session_menu(session_id, anchor.0, anchor.1);
             }
@@ -4735,6 +5063,11 @@ impl App {
             false
         } else {
             self.archived_ids.insert(session_id.to_string());
+            if self.live_backend {
+                evict_persistent_agy_worker(session_id);
+            }
+            self.resident_pool_session_ids.remove(session_id);
+            let _ = self.refresh_resident_pool_from_backend();
             true
         };
         self.persist_archive_store(persist);
@@ -5728,6 +6061,8 @@ impl App {
             Self::terminate_turn_handle(&turn);
         }
         evict_persistent_agy_worker(session_id);
+        self.resident_pool_session_ids.remove(session_id);
+        let _ = self.refresh_resident_pool_from_backend();
         self.pending_session_notices.remove(session_id);
         if persist {
             let _ = delete_session_in_storage(session_id);
@@ -5873,6 +6208,11 @@ impl App {
         if spawn_os {
             if let Some(cid) = sid_opt {
                 evict_persistent_agy_worker(cid);
+                let removed = self.resident_pool_session_ids.remove(cid);
+                let synced = self.refresh_resident_pool_from_backend();
+                if removed || synced {
+                    self.rebuild_sidebar_tree();
+                }
             }
             launch_session_cli_in_default_terminal(&target_ws, resolve_agy_binary(), cli_args);
         }
@@ -6676,6 +7016,7 @@ impl App {
             {
                 self.modal = ModalState::None;
             }
+            self.rebuild_sidebar_tree();
         }
     }
 
@@ -6752,6 +7093,7 @@ impl App {
                 ));
             }
         }
+        self.rebuild_sidebar_tree();
     }
 
     pub fn active_agent_question(&self) -> Option<&PendingAgentQuestion> {
@@ -6907,6 +7249,7 @@ impl App {
             }
         }
         self.modal = ModalState::None;
+        self.rebuild_sidebar_tree();
         self.copy_toast = Some((
             Instant::now() + Duration::from_millis(2200),
             " ✓ 已提交选择，继续执行 ".into(),
@@ -6928,6 +7271,7 @@ impl App {
             });
         }
         self.modal = ModalState::None;
+        self.rebuild_sidebar_tree();
         self.copy_toast = Some((
             Instant::now() + Duration::from_millis(2000),
             " 已跳过本次提问 ".into(),
@@ -7768,8 +8112,10 @@ impl App {
 
         let now = Instant::now();
         self.anim_started_at = now;
+        let sid_key = session.id.clone();
+        self.resident_pool_session_ids.remove(&sid_key);
         self.active_agy_turns.insert(
-            session.id.clone(),
+            sid_key,
             ActiveAgyTurn {
                 session_id: session.id,
                 user_prompt: prompt_str,
@@ -7780,6 +8126,8 @@ impl App {
                 child_slot,
             },
         );
+        let _ = self.refresh_resident_pool_from_backend();
+        self.rebuild_sidebar_tree();
     }
 
     pub fn btw_elapsed_secs(&self) -> f64 {

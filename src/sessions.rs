@@ -3242,6 +3242,69 @@ fn return_persistent_worker(conv_id: String, mut worker: PersistentAgyWorker) {
     }
 }
 
+fn alive_worker_ids_in_pool(
+    pool_mutex: &Mutex<HashMap<String, PersistentAgyWorker>>,
+) -> HashSet<String> {
+    let mut to_shutdown: Vec<PersistentAgyWorker> = Vec::new();
+    let alive_ids = {
+        let mut pool = pool_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let dead_keys: Vec<String> = pool
+            .iter()
+            .filter(|(_, w)| !w.is_alive())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in dead_keys {
+            if let Some(w) = pool.remove(&k) {
+                to_shutdown.push(w);
+            }
+        }
+        pool.keys().cloned().collect()
+    };
+    for mut w in to_shutdown {
+        let _ = w.shutdown();
+    }
+    alive_ids
+}
+
+/// Returns the set of session IDs currently holding an alive idle worker in `PERSISTENT_AGY_POOL`,
+/// reaping any exited zombie entries outside the pool lock.
+pub fn alive_persistent_agy_worker_ids() -> HashSet<String> {
+    alive_worker_ids_in_pool(persistent_agy_pool())
+}
+
+fn reap_expired_workers_in_pool(
+    pool_mutex: &Mutex<HashMap<String, PersistentAgyWorker>>,
+    ttl: Duration,
+) -> Vec<String> {
+    let mut to_shutdown: Vec<PersistentAgyWorker> = Vec::new();
+    let mut reaped_ids: Vec<String> = Vec::new();
+    {
+        let mut pool = pool_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let stale_keys: Vec<String> = pool
+            .iter()
+            .filter(|(_, w)| now.duration_since(w.last_used) >= ttl || !w.is_alive())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in stale_keys {
+            if let Some(w) = pool.remove(&k) {
+                reaped_ids.push(k);
+                to_shutdown.push(w);
+            }
+        }
+    }
+    for mut w in to_shutdown {
+        let _ = w.shutdown();
+    }
+    reaped_ids
+}
+
+/// Actively reaps idle persistent `agy` workers whose `last_used` exceeded `PERSISTENT_WORKER_IDLE_TTL` (600s)
+/// or whose child process already exited, shutting them down outside the pool mutex.
+pub fn reap_expired_persistent_agy_workers() -> Vec<String> {
+    reap_expired_workers_in_pool(persistent_agy_pool(), PERSISTENT_WORKER_IDLE_TTL)
+}
+
 /// Evicts and terminates any idle persistent `agy` daemon cached for `session_id`.
 pub fn evict_persistent_agy_worker(session_id: &str) {
     let removed = {
@@ -12769,6 +12832,143 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
 
         drop(server);
         assert!(!sock_verify.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reap_expired_persistent_agy_workers_evicts_stale_and_keeps_fresh() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| (d.as_nanos() & 0xffff_ffff) as u32)
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "rt_reap_pool_{:x}_{:x}",
+            std::process::id(),
+            nonce
+        ));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let mock_bin = base.join("mock_warm_agy.py");
+        let script = "#!/usr/bin/env python3\nimport sys\nfor _ in sys.stdin:\n    pass\n";
+        fs::write(&mock_bin, script).unwrap();
+        let mut perms = fs::metadata(&mock_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_bin, perms).unwrap();
+
+        let ws_str = ws.to_string_lossy().into_owned();
+        let stale_id = format!("conv-reap-stale-{:x}-{:x}", std::process::id(), nonce);
+        let fresh_id = format!("conv-reap-fresh-{:x}-{:x}", std::process::id(), nonce);
+
+        // 1. Isolated pool verification with short TTL (works regardless of system uptime)
+        let iso_pool: Mutex<HashMap<String, PersistentAgyWorker>> = Mutex::new(HashMap::new());
+        let mut iso_stale = PersistentAgyWorker::spawn(
+            &mock_bin,
+            Some(&stale_id),
+            Some(&stale_id),
+            &ws_str,
+            &[],
+            None,
+            ExecutionMode::Auto,
+            None,
+        )
+        .expect("spawn iso stale");
+        let iso_stale_child = Arc::clone(&iso_stale.child);
+        iso_stale.last_used = Instant::now()
+            .checked_sub(Duration::from_secs(2))
+            .unwrap_or_else(Instant::now);
+
+        let iso_fresh = PersistentAgyWorker::spawn(
+            &mock_bin,
+            Some(&fresh_id),
+            Some(&fresh_id),
+            &ws_str,
+            &[],
+            None,
+            ExecutionMode::Auto,
+            None,
+        )
+        .expect("spawn iso fresh");
+        {
+            let mut guard = iso_pool.lock().unwrap();
+            guard.insert(stale_id.clone(), iso_stale);
+            guard.insert(fresh_id.clone(), iso_fresh);
+        }
+        let alive_before = alive_worker_ids_in_pool(&iso_pool);
+        assert!(alive_before.contains(&stale_id));
+        assert!(alive_before.contains(&fresh_id));
+
+        let iso_reaped = reap_expired_workers_in_pool(&iso_pool, Duration::from_millis(500));
+        assert_eq!(iso_reaped, vec![stale_id.clone()]);
+        assert!(
+            iso_stale_child.lock().unwrap().try_wait().unwrap().is_some(),
+            "reaped stale worker process must be terminated outside lock"
+        );
+        let alive_after = alive_worker_ids_in_pool(&iso_pool);
+        assert!(!alive_after.contains(&stale_id));
+        assert!(alive_after.contains(&fresh_id));
+        if let Some(mut rem) = iso_pool.lock().unwrap().remove(&fresh_id) {
+            let _ = rem.shutdown();
+        }
+
+        // 2. Global PERSISTENT_AGY_POOL public API verification with 600s TTL backdating
+        if let Some(expired_ts) =
+            Instant::now().checked_sub(PERSISTENT_WORKER_IDLE_TTL + Duration::from_secs(5))
+        {
+            let w_stale = PersistentAgyWorker::spawn(
+                &mock_bin,
+                Some(&stale_id),
+                Some(&stale_id),
+                &ws_str,
+                &[],
+                None,
+                ExecutionMode::Auto,
+                None,
+            )
+            .expect("spawn global stale");
+            let global_stale_child = Arc::clone(&w_stale.child);
+            let w_fresh = PersistentAgyWorker::spawn(
+                &mock_bin,
+                Some(&fresh_id),
+                Some(&fresh_id),
+                &ws_str,
+                &[],
+                None,
+                ExecutionMode::Auto,
+                None,
+            )
+            .expect("spawn global fresh");
+            return_persistent_worker(stale_id.clone(), w_stale);
+            return_persistent_worker(fresh_id.clone(), w_fresh);
+            {
+                let mut pool = persistent_agy_pool().lock().unwrap();
+                if let Some(w) = pool.get_mut(&stale_id) {
+                    w.last_used = expired_ts;
+                }
+            }
+            let global_alive_before = alive_persistent_agy_worker_ids();
+            assert!(global_alive_before.contains(&stale_id));
+            assert!(global_alive_before.contains(&fresh_id));
+
+            let reaped = reap_expired_persistent_agy_workers();
+            assert!(reaped.contains(&stale_id));
+            assert!(!reaped.contains(&fresh_id));
+            assert!(
+                global_stale_child
+                    .lock()
+                    .unwrap()
+                    .try_wait()
+                    .unwrap()
+                    .is_some()
+            );
+            let global_alive_after = alive_persistent_agy_worker_ids();
+            assert!(!global_alive_after.contains(&stale_id));
+            assert!(global_alive_after.contains(&fresh_id));
+            evict_persistent_agy_worker(&fresh_id);
+        }
+
         let _ = fs::remove_dir_all(&base);
     }
 }
