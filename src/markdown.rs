@@ -77,7 +77,10 @@ pub fn markdown_to_plain_text(content: &str) -> String {
     while lines.last().is_some_and(|l| l.is_empty()) {
         lines.pop();
     }
-    let start = lines.iter().position(|l| !l.is_empty()).unwrap_or(lines.len());
+    let start = lines
+        .iter()
+        .position(|l| !l.is_empty())
+        .unwrap_or(lines.len());
     lines[start..].join("\n")
 }
 
@@ -140,7 +143,10 @@ pub fn parse_markdown_doc_sections(content: &str) -> Vec<DocOutlineSection> {
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
         if let Some(fence_ch) = in_fence {
-            let prefix_len = trimmed.bytes().take_while(|&b| b as char == fence_ch).count();
+            let prefix_len = trimmed
+                .bytes()
+                .take_while(|&b| b as char == fence_ch)
+                .count();
             if prefix_len >= 3 {
                 in_fence = None;
             }
@@ -287,15 +293,7 @@ fn clean_outline_topic(raw: &str) -> String {
         "你帮我",
         "我可以",
     ];
-    const TRAILING_PARTICLES: &[&str] = &[
-        "辛苦了",
-        "谢谢",
-        "吗",
-        "呢",
-        "吧",
-        "啊",
-        "呀",
-    ];
+    const TRAILING_PARTICLES: &[&str] = &["辛苦了", "谢谢", "吗", "呢", "吧", "啊", "呀"];
 
     let mut s = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     loop {
@@ -303,7 +301,9 @@ fn clean_outline_topic(raw: &str) -> String {
         s = s.trim().to_string();
         s = strip_trailing_parens_if_long_prefix(&s).trim().to_string();
         s = s
-            .trim_start_matches(['#', '*', '-', '•', '▸', '▍', '·', ':', '：', '，', ',', '。'])
+            .trim_start_matches([
+                '#', '*', '-', '•', '▸', '▍', '·', ':', '：', '，', ',', '。',
+            ])
             .trim()
             .to_string();
 
@@ -463,7 +463,25 @@ fn is_noise_prompt_line(line: &str) -> bool {
     if total_chars >= 6 {
         let code_chars = t
             .chars()
-            .filter(|c| c.is_ascii_digit() || matches!(c, '#' | ':' | ';' | '(' | ')' | '{' | '}' | '[' | ']' | '=' | '/' | '\\' | '<' | '>'))
+            .filter(|c| {
+                c.is_ascii_digit()
+                    || matches!(
+                        c,
+                        '#' | ':'
+                            | ';'
+                            | '('
+                            | ')'
+                            | '{'
+                            | '}'
+                            | '['
+                            | ']'
+                            | '='
+                            | '/'
+                            | '\\'
+                            | '<'
+                            | '>'
+                    )
+            })
             .count();
         if code_chars * 100 / total_chars >= 45 {
             return true;
@@ -545,13 +563,49 @@ pub fn summarize_turn_for_outline(
     }
 
     const ACTION_KEYWORDS: &[&str] = &[
-        "修改", "改成", "改为", "替代", "替换", "重设", "新增", "增加", "添加", "集成", "变成",
-        "修复", "解决", "排查", "分析", "评估", "压缩", "切换", "配色", "主题", "大纲", "标签页",
-        "删除", "复制", "光标", "邮箱", "产物", "todo", "token",
+        "修改",
+        "改成",
+        "改为",
+        "替代",
+        "替换",
+        "重设",
+        "新增",
+        "增加",
+        "添加",
+        "集成",
+        "变成",
+        "修复",
+        "解决",
+        "排查",
+        "分析",
+        "评估",
+        "压缩",
+        "切换",
+        "配色",
+        "主题",
+        "大纲",
+        "标签页",
+        "删除",
+        "复制",
+        "光标",
+        "邮箱",
+        "产物",
+        "todo",
+        "token",
     ];
     const META_FEEDBACK: &[&str] = &[
-        "好很多", "这个亮度", "太刺眼", "太粉色", "太偏白", "我是男的", "不要动手", "先分析",
-        "不要修改", "保留这个", "参考这个", "辛苦",
+        "好很多",
+        "这个亮度",
+        "太刺眼",
+        "太粉色",
+        "太偏白",
+        "我是男的",
+        "不要动手",
+        "先分析",
+        "不要修改",
+        "保留这个",
+        "参考这个",
+        "辛苦",
     ];
 
     let joined_prose = prose_lines.join("\n");
@@ -584,16 +638,14 @@ pub fn summarize_turn_for_outline(
         }
     }
 
-    let topic = best_clause
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            let fallback = clean_outline_topic(user_prompt);
-            if fallback.is_empty() {
-                "对话轮次".to_string()
-            } else {
-                fallback
-            }
-        });
+    let topic = best_clause.filter(|s| !s.is_empty()).unwrap_or_else(|| {
+        let fallback = clean_outline_topic(user_prompt);
+        if fallback.is_empty() {
+            "对话轮次".to_string()
+        } else {
+            fallback
+        }
+    });
     truncate_display_width(&topic, cap)
 }
 
@@ -738,7 +790,12 @@ fn render_plain_blocks<'a>(
                         },
                     };
                     let before_len = lines.len();
-                    render_plain_blocks(item, &sub_indent, Some(format!("{indent}{bullet}")), lines);
+                    render_plain_blocks(
+                        item,
+                        &sub_indent,
+                        Some(format!("{indent}{bullet}")),
+                        lines,
+                    );
                     if lines.len() > before_len + 1 && lines.last().is_some_and(|l| l.is_empty()) {
                         lines.pop();
                     }
@@ -972,10 +1029,9 @@ impl MdRenderer {
                         self.render_blocks(item, &sub_indent, Some((bullet, bullet_style)));
                         // Compact tight lists: remove trailing blank line added by single-paragraph item
                         if self.lines.len() > before_len + 1
-                            && self
-                                .lines
-                                .last()
-                                .is_some_and(|l| l.spans.iter().all(|s| s.content.trim().is_empty()))
+                            && self.lines.last().is_some_and(|l| {
+                                l.spans.iter().all(|s| s.content.trim().is_empty())
+                            })
                         {
                             self.lines.pop();
                         }
@@ -1013,7 +1069,10 @@ impl MdRenderer {
                     let rule_w = self.width.saturating_sub(indent.width()).max(8);
                     self.lines.push(Line::from(vec![
                         Span::raw(indent.to_string()),
-                        Span::styled("─".repeat(rule_w), Style::default().fg(self.theme.border_dim)),
+                        Span::styled(
+                            "─".repeat(rule_w),
+                            Style::default().fg(self.theme.border_dim),
+                        ),
                     ]));
                     self.push_blank_if_needed();
                 }
@@ -1075,9 +1134,7 @@ impl MdRenderer {
                     current_spans.push(Span::styled(code.literal.clone(), code_style));
                 }
                 NodeValue::Strong => {
-                    let strong_style = style
-                        .fg(self.theme.fg_bold)
-                        .add_modifier(Modifier::BOLD);
+                    let strong_style = style.fg(self.theme.fg_bold).add_modifier(Modifier::BOLD);
                     self.collect_inlines(child, strong_style, indent, current_spans);
                 }
                 NodeValue::Emph => {
@@ -1217,7 +1274,9 @@ impl MdRenderer {
         let left_edge: [(char, Style); 2] = [('│', border_style), (' ', border_style)];
         let right_edge: [(char, Style); 2] = [(' ', border_style), ('│', border_style)];
 
-        let flush_boxed_row = |code_chars: &[(char, Style)], used_w: usize, out: &mut Vec<Line<'static>>| {
+        let flush_boxed_row = |code_chars: &[(char, Style)],
+                               used_w: usize,
+                               out: &mut Vec<Line<'static>>| {
             let pad = inner_w.saturating_sub(used_w);
             let mut row = Vec::with_capacity(
                 indent_chars.len() + left_edge.len() + code_chars.len() + pad + right_edge.len(),
@@ -1311,9 +1370,7 @@ impl MdRenderer {
                     current.push(Span::styled(code.literal.replace('\t', " "), code_style));
                 }
                 NodeValue::Strong => {
-                    let strong_style = style
-                        .fg(self.theme.fg_bold)
-                        .add_modifier(Modifier::BOLD);
+                    let strong_style = style.fg(self.theme.fg_bold).add_modifier(Modifier::BOLD);
                     self.collect_table_cell_inlines(child, strong_style, lines, current);
                 }
                 NodeValue::Emph => {
@@ -1453,10 +1510,8 @@ impl MdRenderer {
                             && let Some(ref hline) = label
                         {
                             spans.extend(hline.spans.clone());
-                            spans.push(Span::styled(
-                                ": ",
-                                Style::default().fg(self.theme.fg_muted),
-                            ));
+                            spans
+                                .push(Span::styled(": ", Style::default().fg(self.theme.fg_muted)));
                         }
                         spans.extend(cell_line.spans.clone());
                         wrap_table_cell_line(Line::from(spans), max_w, &mut self.lines);
@@ -1466,7 +1521,10 @@ impl MdRenderer {
                     let rule_w = self.width.saturating_sub(eff_indent.width()).max(4);
                     self.lines.push(Line::from(vec![
                         Span::raw(eff_indent.to_string()),
-                        Span::styled("─".repeat(rule_w), Style::default().fg(self.theme.border_dim)),
+                        Span::styled(
+                            "─".repeat(rule_w),
+                            Style::default().fg(self.theme.border_dim),
+                        ),
                     ]));
                 }
             }
@@ -1955,10 +2013,7 @@ fn is_structural_marker_prefix(s: &str) -> bool {
     if trimmed.is_empty() {
         return !s.is_empty();
     }
-    if matches!(
-        trimmed,
-        "• " | "▍ " | "▸ " | "[✓] " | "[ ] " | "│ "
-    ) {
+    if matches!(trimmed, "• " | "▍ " | "▸ " | "[✓] " | "[ ] " | "│ ") {
         return true;
     }
     if let Some(num_part) = trimmed.strip_suffix(". ")
@@ -2133,10 +2188,7 @@ fn is_cjk_breakable(ch: char) -> bool {
     if ch.width().unwrap_or(0) >= 2 {
         return true;
     }
-    matches!(
-        ch,
-        '·' | '—' | '…' | '“' | '”' | '‘' | '’'
-    )
+    matches!(ch, '·' | '—' | '…' | '“' | '”' | '‘' | '’')
 }
 
 fn is_opening_cjk_punct(ch: char) -> bool {
@@ -2149,8 +2201,7 @@ fn is_opening_cjk_punct(ch: char) -> bool {
 fn is_closing_kinsoku_punct(ch: char) -> bool {
     matches!(
         ch,
-        '，'
-            | '。'
+        '，' | '。'
             | '！'
             | '？'
             | '；'
@@ -2206,9 +2257,15 @@ mod tests {
         let lines = render_markdown(md, 100, Theme::default());
         let rendered = lines_to_string(&lines);
 
-        assert!(!rendered.contains("**"), "CJK bold markers must be parsed: {rendered}");
+        assert!(
+            !rendered.contains("**"),
+            "CJK bold markers must be parsed: {rendered}"
+        );
         assert!(rendered.contains("src/ui.rs"));
-        assert!(!rendered.contains("file:///"), "file:// URI should be hidden: {rendered}");
+        assert!(
+            !rendered.contains("file:///"),
+            "file:// URI should be hidden: {rendered}"
+        );
     }
 
     #[test]
@@ -2228,7 +2285,11 @@ mod tests {
         let max_w = 60u16;
         let lines = render_markdown(md, max_w, Theme::default());
 
-        assert!(lines.len() >= 3, "expected wrapped lines, got {}", lines.len());
+        assert!(
+            lines.len() >= 3,
+            "expected wrapped lines, got {}",
+            lines.len()
+        );
         for (idx, line) in lines.iter().enumerate() {
             let w = line_display_width(line);
             assert!(
@@ -2370,12 +2431,19 @@ mod tests {
             let bold_hit = lines.iter().flat_map(|l| l.spans.iter()).any(|s| {
                 s.content.contains("本地打字") && s.style.add_modifier.contains(Modifier::BOLD)
             });
-            assert!(bold_hit, "expected bold spans inside table cells at width {max_w}");
+            assert!(
+                bold_hit,
+                "expected bold spans inside table cells at width {max_w}"
+            );
 
-            let code_hit = lines.iter().flat_map(|l| l.spans.iter()).any(|s| {
-                s.content.contains("1,300") && s.style.fg == Some(theme.accent_amber)
-            });
-            assert!(code_hit, "expected inline code accent_amber span inside table cell at width {max_w}");
+            let code_hit = lines
+                .iter()
+                .flat_map(|l| l.spans.iter())
+                .any(|s| s.content.contains("1,300") && s.style.fg == Some(theme.accent_amber));
+            assert!(
+                code_hit,
+                "expected inline code accent_amber span inside table cell at width {max_w}"
+            );
 
             let box_w = line_display_width(&lines[0]);
             for (idx, line) in lines.iter().enumerate() {
@@ -2397,7 +2465,10 @@ mod tests {
                     || txt.ends_with('┤')
                     || txt.ends_with('┘')
                     || txt.ends_with('│');
-                assert!(valid_prefix && valid_suffix, "broken box border on row {idx}: {txt}");
+                assert!(
+                    valid_prefix && valid_suffix,
+                    "broken box border on row {idx}: {txt}"
+                );
             }
         }
     }
@@ -2441,11 +2512,17 @@ fn main() {
             plain.contains("这是加粗、斜体、删除线和 inline_code，参考 本地文件 与 官网 (https://example.com)。"),
             "plain={plain}"
         );
-        assert!(plain.contains("• 第一项\n• 第二项\n  • 子项"), "plain={plain}");
+        assert!(
+            plain.contains("• 第一项\n• 第二项\n  • 子项"),
+            "plain={plain}"
+        );
         assert!(plain.contains("1. 第一步\n2. 第二步"), "plain={plain}");
         assert!(plain.contains("引用说明文字"), "plain={plain}");
         assert!(plain.contains("名称\t状态\n任务A\t已完成"), "plain={plain}");
-        assert!(plain.contains("fn main() {\n    println!(\"hello\");\n}"), "plain={plain}");
+        assert!(
+            plain.contains("fn main() {\n    println!(\"hello\");\n}"),
+            "plain={plain}"
+        );
     }
 
     #[test]
@@ -2462,7 +2539,9 @@ fn main() {
         // 2. Short non-descriptive user prompt ("修复吧") + assistant reply with action items -> extracts action topic
         let turn2 = summarize_turn_for_outline(
             "修复吧",
-            Some("已修复并发布：\n\n### 修复内容\n1. **增加会话日志产物提取（sessions.rs）**\n   说明……"),
+            Some(
+                "已修复并发布：\n\n### 修复内容\n1. **增加会话日志产物提取（sessions.rs）**\n   说明……",
+            ),
             20,
         );
         assert!(turn2.contains("增加会话日志产物提取"), "turn2={turn2}");
@@ -2477,8 +2556,14 @@ fn main() {
 01｜暮山紫｜#74647D｜灰紫远山
 参考这个，辛苦了";
         let turn3 = summarize_turn_for_outline(noisy_user, None, 20);
-        assert!(!turn3.contains(":root") && !turn3.contains("oklch") && !turn3.contains("01｜"), "turn3={turn3}");
-        assert!(turn3.contains("暖沙护眼") || turn3.contains("主题"), "turn3={turn3}");
+        assert!(
+            !turn3.contains(":root") && !turn3.contains("oklch") && !turn3.contains("01｜"),
+            "turn3={turn3}"
+        );
+        assert!(
+            turn3.contains("暖沙护眼") || turn3.contains("主题"),
+            "turn3={turn3}"
+        );
 
         // 4. Short plain Q&A keeps concise core topic
         let turn4 = summarize_turn_for_outline("简短提问一", Some("助手回复第1轮"), 20);

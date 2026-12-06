@@ -1,11 +1,11 @@
 pub mod aged_paper;
 
 use crate::app::{
-    App, ArchiveFolderMenuAction, ArchiveMoveTarget, ArchiveTreeRow, ChatSelection, CopyTarget,
-    InputBuffer, LeftBottomTab, MessageRole, ModalState, OutlineEntry, OutlineMenuAction,
-    RightSidebarTab, SessionMenuAction, SettingsTab, SidebarSessionFilter, SidebarTreeRow,
-    SkillRepoGroup, SkillsFilterTab, SlashCommandSource, SlashPopupState, TodoMenuAction,
-    TodoVisualRowHit, TokenStatsTab, TopConfigItem, compute_skill_repo_groups,
+    App, ArchiveFolderMenuAction, ArchiveMoveTarget, ArchiveTreeRow, ChatCacheKey, ChatSelection,
+    CopyTarget, InputBuffer, LeftBottomTab, MessageRole, ModalState, OutlineEntry,
+    OutlineMenuAction, RightSidebarTab, SessionMenuAction, SettingsTab, SidebarSessionFilter,
+    SidebarTreeRow, SkillRepoGroup, SkillsFilterTab, SlashCommandSource, SlashPopupState,
+    TodoMenuAction, TodoVisualRowHit, TokenStatsTab, TopConfigItem, compute_skill_repo_groups,
 };
 use crate::sessions::{
     CategorizedSkillEntry, LiveStepState, ModelTokenSummary, RightFileKind, SessionTokenSummary,
@@ -165,7 +165,10 @@ fn render_bottom_date_bar(frame: &mut Frame, app: &mut App, area: Rect) {
                 app.theme.fg_secondary
             };
             (
-                format!("内存 {:.1}/{:.1}G ({:.0}%)", m.used_gib, m.total_gib, m.percent),
+                format!(
+                    "内存 {:.1}/{:.1}G ({:.0}%)",
+                    m.used_gib, m.total_gib, m.percent
+                ),
                 fg,
             )
         }
@@ -347,7 +350,10 @@ fn render_border_tabs(
         div_st = div_st.bg(app.theme.bg_panel);
         tab_st = tab_st.bg(app.theme.bg_surface);
     }
-    let lines: Vec<Line<'static>> = titles.iter().map(|t| Line::from((*t).to_string())).collect();
+    let lines: Vec<Line<'static>> = titles
+        .iter()
+        .map(|t| Line::from((*t).to_string()))
+        .collect();
     let tabs = Tabs::new(lines)
         .select(selected.min(titles.len().saturating_sub(1)))
         .padding("", "")
@@ -506,30 +512,31 @@ fn render_top_brand_box(frame: &mut Frame, app: &mut App, area: Rect) {
             };
 
             let quit_active = matches!(app.modal, ModalState::ConfirmQuit);
-            let make_pill =
-                |inner_label: &str, accent_fg: Color, active_bg: Color, active: bool| -> Line<'static> {
-                    if active {
-                        let st = Style::default()
-                            .fg(app.theme.bg_base)
-                            .bg(active_bg)
-                            .add_modifier(Modifier::BOLD);
-                        Line::from(Span::styled(format!("[{inner_label}]"), st))
-                    } else {
-                        let mut bracket_st = Style::default().fg(app.theme.border_dim);
-                        let mut label_st = Style::default()
-                            .fg(accent_fg)
-                            .add_modifier(Modifier::BOLD);
-                        if !textured {
-                            bracket_st = bracket_st.bg(app.theme.bg_panel);
-                            label_st = label_st.bg(app.theme.bg_panel);
-                        }
-                        Line::from(vec![
-                            Span::styled("[", bracket_st),
-                            Span::styled(inner_label.to_string(), label_st),
-                            Span::styled("]", bracket_st),
-                        ])
+            let make_pill = |inner_label: &str,
+                             accent_fg: Color,
+                             active_bg: Color,
+                             active: bool|
+             -> Line<'static> {
+                if active {
+                    let st = Style::default()
+                        .fg(app.theme.bg_base)
+                        .bg(active_bg)
+                        .add_modifier(Modifier::BOLD);
+                    Line::from(Span::styled(format!("[{inner_label}]"), st))
+                } else {
+                    let mut bracket_st = Style::default().fg(app.theme.border_dim);
+                    let mut label_st = Style::default().fg(accent_fg).add_modifier(Modifier::BOLD);
+                    if !textured {
+                        bracket_st = bracket_st.bg(app.theme.bg_panel);
+                        label_st = label_st.bg(app.theme.bg_panel);
                     }
-                };
+                    Line::from(vec![
+                        Span::styled("[", bracket_st),
+                        Span::styled(inner_label.to_string(), label_st),
+                        Span::styled("]", bracket_st),
+                    ])
+                }
+            };
 
             frame.render_widget(
                 Paragraph::new(make_pill(
@@ -661,8 +668,8 @@ fn render_left_column(
     let left_rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(top_h),    // Top: 全局配置 (规则 / 技能 / MCP / About Me)
-            Constraint::Min(6),           // Middle: 会话(N) tree
+            Constraint::Length(top_h), // Top: 全局配置 (规则 / 技能 / MCP / About Me)
+            Constraint::Min(6),        // Middle: 会话(N) tree
             Constraint::Length(bottom_h), // Bottom: TODO / 汇率 / 定时任务 Tabs
         ])
         .split(area);
@@ -706,7 +713,10 @@ fn render_top_config_panel(frame: &mut Frame, app: &mut App, area: Rect) {
             let gap = w - left_w - hint_w;
             Line::from(vec![
                 Span::styled("· ", Style::default().fg(*dot_color)),
-                Span::styled((*label).to_string(), Style::default().fg(app.theme.fg_primary)),
+                Span::styled(
+                    (*label).to_string(),
+                    Style::default().fg(app.theme.fg_primary),
+                ),
                 Span::raw(" ".repeat(gap)),
                 Span::styled((*hint).to_string(), Style::default().fg(app.theme.fg_muted)),
             ])
@@ -714,7 +724,10 @@ fn render_top_config_panel(frame: &mut Frame, app: &mut App, area: Rect) {
             clip_line_to_width(
                 &Line::from(vec![
                     Span::styled("· ", Style::default().fg(*dot_color)),
-                    Span::styled((*label).to_string(), Style::default().fg(app.theme.fg_primary)),
+                    Span::styled(
+                        (*label).to_string(),
+                        Style::default().fg(app.theme.fg_primary),
+                    ),
                 ]),
                 w,
             )
@@ -897,7 +910,10 @@ fn render_btw_drawer_panel(
             close_st = close_st.bg(app.theme.bg_panel);
             expand_st = expand_st.bg(app.theme.bg_panel);
         }
-        frame.render_widget(Paragraph::new(Span::styled(close_lbl, close_st)), close_rect);
+        frame.render_widget(
+            Paragraph::new(Span::styled(close_lbl, close_st)),
+            close_rect,
+        );
         frame.render_widget(
             Paragraph::new(Span::styled(expand_lbl, expand_st)),
             expand_rect,
@@ -1060,7 +1076,11 @@ fn render_fx_tab_body(
     let build_fx_lines = |w: usize| -> Vec<Line<'static>> {
         let invert_lbl = "[⇄ ]";
         let invert_w = invert_lbl.width();
-        let refresh_lbl = if app.fx_refresh_in_flight { "[…]" } else { "[↻]" };
+        let refresh_lbl = if app.fx_refresh_in_flight {
+            "[…]"
+        } else {
+            "[↻]"
+        };
         let refresh_w = refresh_lbl.width();
         let header_base = if app.fx_inverted { "100=¥" } else { "¥100" };
         let left_hdr_w = header_base.width();
@@ -1168,7 +1188,12 @@ fn render_fx_tab_body(
 
     let w = content_w as usize;
     let invert_w = "[⇄ ]".width();
-    let refresh_w = if app.fx_refresh_in_flight { "[…]" } else { "[↻]" }.width();
+    let refresh_w = if app.fx_refresh_in_flight {
+        "[…]"
+    } else {
+        "[↻]"
+    }
+    .width();
     let left_hdr_w = if app.fx_inverted { "100=¥" } else { "¥100" }.width();
     let show_both_btns = w > left_hdr_w + invert_w + 1 + refresh_w;
     let show_refresh_only = !show_both_btns && w > left_hdr_w + refresh_w;
@@ -1494,19 +1519,19 @@ fn render_sidebar(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut Pape
                 width: fold_w,
                 height: 1,
             };
-            let search_st = if app.sidebar_search_active || !app.sidebar_search_query.text.is_empty()
-            {
-                Style::default()
-                    .fg(app.theme.bg_base)
-                    .bg(app.theme.accent_brand)
-                    .add_modifier(Modifier::BOLD)
-            } else if paper.textured {
-                Style::default().fg(app.theme.fg_secondary)
-            } else {
-                Style::default()
-                    .fg(app.theme.fg_secondary)
-                    .bg(app.theme.bg_panel)
-            };
+            let search_st =
+                if app.sidebar_search_active || !app.sidebar_search_query.text.is_empty() {
+                    Style::default()
+                        .fg(app.theme.bg_base)
+                        .bg(app.theme.accent_brand)
+                        .add_modifier(Modifier::BOLD)
+                } else if paper.textured {
+                    Style::default().fg(app.theme.fg_secondary)
+                } else {
+                    Style::default()
+                        .fg(app.theme.fg_secondary)
+                        .bg(app.theme.bg_panel)
+                };
             let mut add_st = Style::default()
                 .fg(app.theme.accent_green)
                 .add_modifier(Modifier::BOLD);
@@ -1552,8 +1577,7 @@ fn render_sidebar(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut Pape
         }
     }
 
-    let show_search_row =
-        app.sidebar_search_active || !app.sidebar_search_query.text.is_empty();
+    let show_search_row = app.sidebar_search_active || !app.sidebar_search_query.text.is_empty();
     let after_search_area = if show_search_row && inner.height >= 2 {
         let split = Layout::default()
             .direction(Direction::Vertical)
@@ -1594,8 +1618,11 @@ fn render_sidebar(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut Pape
             let cx = search_row
                 .x
                 .saturating_add(
-                    (prefix_w + app.sidebar_search_query.cursor_display_width().min(q_disp_w))
-                        as u16,
+                    (prefix_w
+                        + app
+                            .sidebar_search_query
+                            .cursor_display_width()
+                            .min(q_disp_w)) as u16,
                 )
                 .min(search_row.right().saturating_sub(1));
             frame.set_cursor_position((cx, search_row.y));
@@ -1882,7 +1909,9 @@ fn render_sidebar(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut Pape
         let header_rect = Rect {
             x: dock.x,
             y: header_y,
-            width: dock.width.saturating_sub(if dock.width >= 14 { add_w + 1 } else { 0 }),
+            width: dock
+                .width
+                .saturating_sub(if dock.width >= 14 { add_w + 1 } else { 0 }),
             height: 1,
         };
         app.hits.sidebar_archive_header = Some(Rect {
@@ -2251,7 +2280,10 @@ fn render_chat(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut PaperRe
                 .add_modifier(Modifier::BOLD),
         )
     } else {
-        ("· Idle".to_string(), Style::default().fg(app.theme.fg_muted))
+        (
+            "· Idle".to_string(),
+            Style::default().fg(app.theme.fg_muted),
+        )
     };
 
     let status_w = status_text.width();
@@ -2293,16 +2325,39 @@ fn render_chat(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut PaperRe
     frame.render_widget(outer, area);
     app.hits.chat_inner = Some(inner);
 
-    let cache_key = (
-        app.selected_session,
-        app.messages.len(),
-        app.show_thinking,
-        inner.width,
-        app.ui_settings.theme_preset.index(),
-        app.supports_truecolor(),
-    );
+    let (active_session_id, active_is_private, outline_override_count) = match app.active_session()
+    {
+        Some(s) => {
+            let overrides = app
+                .custom_outline_labels
+                .get(&s.id)
+                .map_or(0, std::collections::HashMap::len);
+            (s.id.clone(), app.is_session_private(s), overrides)
+        }
+        None => (String::new(), false, 0),
+    };
+    let (last_msg_len, last_thinking_len) = match app.messages.last() {
+        Some(last) => (
+            last.content.len(),
+            last.thinking.as_deref().map_or(0, str::len),
+        ),
+        None => (0, 0),
+    };
+    let cache_key = ChatCacheKey {
+        session_id: active_session_id,
+        chat_revision: app.chat_revision,
+        message_count: app.messages.len(),
+        last_msg_len,
+        last_thinking_len,
+        outline_override_count,
+        is_private: active_is_private,
+        show_thinking: app.show_thinking,
+        width: inner.width,
+        theme_index: app.ui_settings.theme_preset.index(),
+        truecolor: app.supports_truecolor(),
+    };
 
-    if app.chat_cache.key != Some(cache_key) {
+    if app.chat_cache.key.as_ref() != Some(&cache_key) {
         let (built, outline, copy_targets) = build_chat_lines(app, inner.width);
         app.chat_cache.wrapped_height = built.len();
         app.chat_cache.lines = built;
@@ -2646,8 +2701,10 @@ fn render_input_editor(
 
         for vc in &vrow.chars {
             let is_selected = sel_range.is_some_and(|(s, e)| vc.char_idx >= s && vc.char_idx < e);
-            let is_cursor_char =
-                sel_range.is_none() && focused && idx == layout.cursor_row && vc.char_idx == app.input.char_cursor;
+            let is_cursor_char = sel_range.is_none()
+                && focused
+                && idx == layout.cursor_row
+                && vc.char_idx == app.input.char_cursor;
             if is_cursor_char {
                 cursor_on_char = true;
             }
@@ -2754,71 +2811,65 @@ fn render_composer_status_line(frame: &mut Frame, app: &mut App, area: Rect) {
         app.theme.accent_brand
     };
 
-    let build_prefix = |bar_len: usize,
-                        ctx_gap: &str,
-                        sep: &str,
-                        include_ctx_label: bool,
-                        include_reset: bool| {
-        let mut filled = (ctx_ratio * bar_len as f64).round() as usize;
-        if app.context_tokens > 0 && filled == 0 {
-            filled = 1;
-        }
-        filled = filled.min(bar_len);
-        let empty = bar_len.saturating_sub(filled);
+    let build_prefix =
+        |bar_len: usize, ctx_gap: &str, sep: &str, include_ctx_label: bool, include_reset: bool| {
+            let mut filled = (ctx_ratio * bar_len as f64).round() as usize;
+            if app.context_tokens > 0 && filled == 0 {
+                filled = 1;
+            }
+            filled = filled.min(bar_len);
+            let empty = bar_len.saturating_sub(filled);
 
-        let quota_5h = app.quota.format_5h(&app.model_name, include_reset);
-        let quota_weekly = app.quota.format_weekly(&app.model_name, include_reset);
-        let color_5h = quota_text_color(&quota_5h, &app.theme);
-        let color_weekly = quota_text_color(&quota_weekly, &app.theme);
+            let quota_5h = app.quota.format_5h(&app.model_name, include_reset);
+            let quota_weekly = app.quota.format_weekly(&app.model_name, include_reset);
+            let color_5h = quota_text_color(&quota_5h, &app.theme);
+            let color_weekly = quota_text_color(&quota_weekly, &app.theme);
 
-        let mut spans = vec![Span::raw(" ")];
-        if include_ctx_label {
-            spans.push(Span::styled("上下文 ", Style::default().fg(app.theme.fg_muted)));
-        }
-        if filled > 0 {
+            let mut spans = vec![Span::raw(" ")];
+            if include_ctx_label {
+                spans.push(Span::styled(
+                    "上下文 ",
+                    Style::default().fg(app.theme.fg_muted),
+                ));
+            }
+            if filled > 0 {
+                spans.push(Span::styled(
+                    "█".repeat(filled),
+                    Style::default().fg(ctx_bar_color),
+                ));
+            }
+            if empty > 0 {
+                spans.push(Span::styled(
+                    "░".repeat(empty),
+                    Style::default().fg(app.theme.border_dim),
+                ));
+            }
+            if !ctx_gap.is_empty() {
+                spans.push(Span::raw(ctx_gap.to_string()));
+            }
             spans.push(Span::styled(
-                "█".repeat(filled),
-                Style::default().fg(ctx_bar_color),
+                ctx_pct_str.clone(),
+                Style::default().fg(app.theme.fg_secondary),
             ));
-        }
-        if empty > 0 {
+            spans.push(Span::raw(" "));
             spans.push(Span::styled(
-                "░".repeat(empty),
-                Style::default().fg(app.theme.border_dim),
+                speed_val.clone(),
+                Style::default().fg(speed_color),
             ));
-        }
-        if !ctx_gap.is_empty() {
-            spans.push(Span::raw(ctx_gap.to_string()));
-        }
-        spans.push(Span::styled(
-            ctx_pct_str.clone(),
-            Style::default().fg(app.theme.fg_secondary),
-        ));
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled(
-            speed_val.clone(),
-            Style::default().fg(speed_color),
-        ));
-        spans.push(Span::styled(
-            sep.to_string(),
-            Style::default().fg(app.theme.border_dim),
-        ));
-        spans.extend([
-            Span::styled("5h余：", Style::default().fg(app.theme.fg_muted)),
-            Span::styled(quota_5h, Style::default().fg(color_5h)),
-            Span::styled(
+            spans.push(Span::styled(
                 sep.to_string(),
                 Style::default().fg(app.theme.border_dim),
-            ),
-            Span::styled("周余: ", Style::default().fg(app.theme.fg_muted)),
-            Span::styled(quota_weekly, Style::default().fg(color_weekly)),
-            Span::styled(
-                sep.to_string(),
-                Style::default().fg(app.theme.border_dim),
-            ),
-        ]);
-        spans
-    };
+            ));
+            spans.extend([
+                Span::styled("5h余：", Style::default().fg(app.theme.fg_muted)),
+                Span::styled(quota_5h, Style::default().fg(color_5h)),
+                Span::styled(sep.to_string(), Style::default().fg(app.theme.border_dim)),
+                Span::styled("周余: ", Style::default().fg(app.theme.fg_muted)),
+                Span::styled(quota_weekly, Style::default().fg(color_weekly)),
+                Span::styled(sep.to_string(), Style::default().fg(app.theme.border_dim)),
+            ]);
+            spans
+        };
 
     struct StatusTier {
         bar_len: usize,
@@ -2830,14 +2881,78 @@ fn render_composer_status_line(frame: &mut Frame, app: &mut App, area: Rect) {
         min_model_cols: usize,
     }
     let tiers: [StatusTier; 8] = [
-        StatusTier { bar_len: 6, ctx_gap: " ", sep: " | ", inc_ctx_lbl: true,  inc_reset: true,  compact_mode: false, min_model_cols: usize::MAX },
-        StatusTier { bar_len: 6, ctx_gap: " ", sep: " | ", inc_ctx_lbl: false, inc_reset: true,  compact_mode: false, min_model_cols: usize::MAX },
-        StatusTier { bar_len: 5, ctx_gap: " ", sep: " | ", inc_ctx_lbl: false, inc_reset: true,  compact_mode: false, min_model_cols: usize::MAX },
-        StatusTier { bar_len: 4, ctx_gap: " ", sep: "│",   inc_ctx_lbl: false, inc_reset: true,  compact_mode: true,  min_model_cols: usize::MAX },
-        StatusTier { bar_len: 3, ctx_gap: "",  sep: "│",   inc_ctx_lbl: false, inc_reset: true,  compact_mode: true,  min_model_cols: usize::MAX },
-        StatusTier { bar_len: 3, ctx_gap: "",  sep: "│",   inc_ctx_lbl: false, inc_reset: true,  compact_mode: true,  min_model_cols: 12 },
-        StatusTier { bar_len: 4, ctx_gap: " ", sep: "│",   inc_ctx_lbl: false, inc_reset: false, compact_mode: true,  min_model_cols: 12 },
-        StatusTier { bar_len: 3, ctx_gap: "",  sep: "│",   inc_ctx_lbl: false, inc_reset: false, compact_mode: true,  min_model_cols: 8 },
+        StatusTier {
+            bar_len: 6,
+            ctx_gap: " ",
+            sep: " | ",
+            inc_ctx_lbl: true,
+            inc_reset: true,
+            compact_mode: false,
+            min_model_cols: usize::MAX,
+        },
+        StatusTier {
+            bar_len: 6,
+            ctx_gap: " ",
+            sep: " | ",
+            inc_ctx_lbl: false,
+            inc_reset: true,
+            compact_mode: false,
+            min_model_cols: usize::MAX,
+        },
+        StatusTier {
+            bar_len: 5,
+            ctx_gap: " ",
+            sep: " | ",
+            inc_ctx_lbl: false,
+            inc_reset: true,
+            compact_mode: false,
+            min_model_cols: usize::MAX,
+        },
+        StatusTier {
+            bar_len: 4,
+            ctx_gap: " ",
+            sep: "│",
+            inc_ctx_lbl: false,
+            inc_reset: true,
+            compact_mode: true,
+            min_model_cols: usize::MAX,
+        },
+        StatusTier {
+            bar_len: 3,
+            ctx_gap: "",
+            sep: "│",
+            inc_ctx_lbl: false,
+            inc_reset: true,
+            compact_mode: true,
+            min_model_cols: usize::MAX,
+        },
+        StatusTier {
+            bar_len: 3,
+            ctx_gap: "",
+            sep: "│",
+            inc_ctx_lbl: false,
+            inc_reset: true,
+            compact_mode: true,
+            min_model_cols: 12,
+        },
+        StatusTier {
+            bar_len: 4,
+            ctx_gap: " ",
+            sep: "│",
+            inc_ctx_lbl: false,
+            inc_reset: false,
+            compact_mode: true,
+            min_model_cols: 12,
+        },
+        StatusTier {
+            bar_len: 3,
+            ctx_gap: "",
+            sep: "│",
+            inc_ctx_lbl: false,
+            inc_reset: false,
+            compact_mode: true,
+            min_model_cols: 8,
+        },
     ];
 
     let mut chosen = Vec::new();
@@ -2924,9 +3039,7 @@ fn render_composer_status_line(frame: &mut Frame, app: &mut App, area: Rect) {
             spans.push(Span::raw(mode_gap));
             spans.push(Span::styled(
                 chosen_mode_lbl,
-                Style::default()
-                    .fg(mode_color)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
             ));
             app.hits.mode_btn = Some(Rect {
                 x: mode_x,
@@ -2961,11 +3074,7 @@ fn build_chat_lines(
                 .custom_outline_label_for_active(turn_idx)
                 .map(str::to_string)
                 .unwrap_or_else(|| {
-                    crate::markdown::summarize_turn_for_outline(
-                        &msg.content,
-                        assistant_reply,
-                        20,
-                    )
+                    crate::markdown::summarize_turn_for_outline(&msg.content, assistant_reply, 20)
                 });
             turn_idx += 1;
             outline.push(OutlineEntry {
@@ -3091,7 +3200,10 @@ fn build_pending_animation_lines(
         cycle - phase
     };
 
-    let mut orbit_spans = vec![Span::styled(" [", Style::default().fg(app.theme.border_dim))];
+    let mut orbit_spans = vec![Span::styled(
+        " [",
+        Style::default().fg(app.theme.border_dim),
+    )];
     for i in 0..track_len {
         let dist = (i - head).abs();
         let (sym, st) = if dist == 0 {
@@ -3110,7 +3222,10 @@ fn build_pending_animation_lines(
         };
         orbit_spans.push(Span::styled(sym, st));
     }
-    orbit_spans.push(Span::styled("] ", Style::default().fg(app.theme.border_dim)));
+    orbit_spans.push(Span::styled(
+        "] ",
+        Style::default().fg(app.theme.border_dim),
+    ));
 
     let avatar = crate::avatars::role_pixel_avatar_centered_on(
         MessageRole::Assistant,
@@ -3178,73 +3293,78 @@ fn build_pending_animation_lines(
         Line::from(avatar[0].clone()),
         Line::from(center_spans),
         Line::from(avatar[2].clone()),
-        Line::from(Span::styled(top_bar, Style::default().fg(app.theme.border_dim))),
+        Line::from(Span::styled(
+            top_bar,
+            Style::default().fg(app.theme.border_dim),
+        )),
     ];
 
-    let push_boxed_spans = |rows: &mut Vec<Line<'static>>, cont_indent: usize, segs: &[(String, Style)]| {
-        let indent = cont_indent.min(inner_w.saturating_sub(4));
-        let mut current_spans: Vec<Span<'static>> = Vec::new();
-        let mut cur_w = 0usize;
-        let mut line_idx = 0usize;
+    let push_boxed_spans =
+        |rows: &mut Vec<Line<'static>>, cont_indent: usize, segs: &[(String, Style)]| {
+            let indent = cont_indent.min(inner_w.saturating_sub(4));
+            let mut current_spans: Vec<Span<'static>> = Vec::new();
+            let mut cur_w = 0usize;
+            let mut line_idx = 0usize;
 
-        let flush_line =
-            |rows: &mut Vec<Line<'static>>, spans: &mut Vec<Span<'static>>, used_w: usize| {
-                let mut full_line = vec![Span::styled(
-                    "  │ ",
-                    Style::default().fg(app.theme.border_dim),
-                )];
-                full_line.append(spans);
-                let pad = inner_w.saturating_sub(used_w);
-                if pad > 0 {
-                    full_line.push(Span::raw(" ".repeat(pad)));
-                }
-                full_line.push(Span::styled(
-                    " │",
-                    Style::default().fg(app.theme.border_dim),
-                ));
-                rows.push(Line::from(full_line));
-            };
+            let flush_line =
+                |rows: &mut Vec<Line<'static>>, spans: &mut Vec<Span<'static>>, used_w: usize| {
+                    let mut full_line = vec![Span::styled(
+                        "  │ ",
+                        Style::default().fg(app.theme.border_dim),
+                    )];
+                    full_line.append(spans);
+                    let pad = inner_w.saturating_sub(used_w);
+                    if pad > 0 {
+                        full_line.push(Span::raw(" ".repeat(pad)));
+                    }
+                    full_line.push(Span::styled(
+                        " │",
+                        Style::default().fg(app.theme.border_dim),
+                    ));
+                    rows.push(Line::from(full_line));
+                };
 
-        for (seg_text, seg_style) in segs {
-            let mut buf = String::new();
-            for ch in seg_text.chars() {
-                if ch == '\n' {
-                    if !buf.is_empty() {
-                        current_spans.push(Span::styled(std::mem::take(&mut buf), *seg_style));
+            for (seg_text, seg_style) in segs {
+                let mut buf = String::new();
+                for ch in seg_text.chars() {
+                    if ch == '\n' {
+                        if !buf.is_empty() {
+                            current_spans.push(Span::styled(std::mem::take(&mut buf), *seg_style));
+                        }
+                        flush_line(rows, &mut current_spans, cur_w);
+                        line_idx += 1;
+                        cur_w = indent;
+                        if indent > 0 {
+                            current_spans.push(Span::raw(" ".repeat(indent)));
+                        }
+                        continue;
                     }
-                    flush_line(rows, &mut current_spans, cur_w);
-                    line_idx += 1;
-                    cur_w = indent;
-                    if indent > 0 {
-                        current_spans.push(Span::raw(" ".repeat(indent)));
+                    let cw = ch.width().unwrap_or(0);
+                    let limit_reached =
+                        cur_w + cw > inner_w && (cur_w > indent || line_idx == 0 && cur_w > 0);
+                    if limit_reached {
+                        if !buf.is_empty() {
+                            current_spans.push(Span::styled(std::mem::take(&mut buf), *seg_style));
+                        }
+                        flush_line(rows, &mut current_spans, cur_w);
+                        line_idx += 1;
+                        cur_w = indent;
+                        if indent > 0 {
+                            current_spans.push(Span::raw(" ".repeat(indent)));
+                        }
                     }
-                    continue;
+                    buf.push(ch);
+                    cur_w += cw;
                 }
-                let cw = ch.width().unwrap_or(0);
-                let limit_reached = cur_w + cw > inner_w && (cur_w > indent || line_idx == 0 && cur_w > 0);
-                if limit_reached {
-                    if !buf.is_empty() {
-                        current_spans.push(Span::styled(std::mem::take(&mut buf), *seg_style));
-                    }
-                    flush_line(rows, &mut current_spans, cur_w);
-                    line_idx += 1;
-                    cur_w = indent;
-                    if indent > 0 {
-                        current_spans.push(Span::raw(" ".repeat(indent)));
-                    }
+                if !buf.is_empty() {
+                    current_spans.push(Span::styled(buf, *seg_style));
                 }
-                buf.push(ch);
-                cur_w += cw;
             }
-            if !buf.is_empty() {
-                current_spans.push(Span::styled(buf, *seg_style));
-            }
-        }
 
-        if !current_spans.is_empty() || line_idx == 0 {
-            flush_line(rows, &mut current_spans, cur_w);
-        }
-    };
+            if !current_spans.is_empty() || line_idx == 0 {
+                flush_line(rows, &mut current_spans, cur_w);
+            }
+        };
 
     let state_icon_and_style = |state: LiveStepState, running_color: Color| -> (String, Style) {
         match state {
@@ -3284,13 +3404,20 @@ fn build_pending_animation_lines(
                 LiveStepState::Failed => Style::default().fg(app.theme.accent_red),
                 LiveStepState::Pending => Style::default().fg(app.theme.fg_secondary),
             };
-            push_boxed_spans(&mut raw_anim, 2, &[(icon, icon_st), (item.title.clone(), title_st)]);
+            push_boxed_spans(
+                &mut raw_anim,
+                2,
+                &[(icon, icon_st), (item.title.clone(), title_st)],
+            );
         }
         if !act.tool_steps.is_empty() {
             push_boxed_spans(
                 &mut raw_anim,
                 0,
-                &[("─".repeat(inner_w), Style::default().fg(app.theme.border_dim))],
+                &[(
+                    "─".repeat(inner_w),
+                    Style::default().fg(app.theme.border_dim),
+                )],
             );
         }
     }
@@ -3566,10 +3693,7 @@ fn render_todo_tab_body(
                     });
                 } else {
                     out.push(VisualTodoRow {
-                        line: Line::from(vec![
-                            Span::raw("  "),
-                            Span::styled(chunk, text_style),
-                        ]),
+                        line: Line::from(vec![Span::raw("  "), Span::styled(chunk, text_style)]),
                         todo_id: item.id,
                         has_checkbox: false,
                         cb_width: 0,
@@ -3727,9 +3851,14 @@ fn render_token_stats_panel(
 
     match app.token_stats_tab {
         TokenStatsTab::Heatmap => render_token_heatmap_body(frame, app, inner),
-        TokenStatsTab::CurrentSession => {
-            render_token_scope_body(frame, app, area, inner, paper, TokenStatsTab::CurrentSession)
-        }
+        TokenStatsTab::CurrentSession => render_token_scope_body(
+            frame,
+            app,
+            area,
+            inner,
+            paper,
+            TokenStatsTab::CurrentSession,
+        ),
         TokenStatsTab::Today => {
             render_token_scope_body(frame, app, area, inner, paper, TokenStatsTab::Today)
         }
@@ -4087,8 +4216,18 @@ fn render_token_scope_body(
             &u.current_session_by_model,
             None,
         ),
-        TokenStatsTab::Today => ("今日 ", &u.today, &u.today_by_model, Some(&u.today_per_session)),
-        _ => ("总计 ", &u.all_time, &u.all_time_by_model, Some(&u.per_session)),
+        TokenStatsTab::Today => (
+            "今日 ",
+            &u.today,
+            &u.today_by_model,
+            Some(&u.today_per_session),
+        ),
+        _ => (
+            "总计 ",
+            &u.all_time,
+            &u.all_time_by_model,
+            Some(&u.per_session),
+        ),
     };
 
     let build_lines = |content_w: usize| -> Vec<Line<'static>> {
@@ -4119,8 +4258,7 @@ fn render_token_scope_body(
             ),
         ];
         if let Some(cny_part) = cny_opt {
-            let used_w =
-                scope_label.width() + total_str.width() + " · ".width() + usd_str.width();
+            let used_w = scope_label.width() + total_str.width() + " · ".width() + usd_str.width();
             if used_w + cny_part.width() <= content_w {
                 total_spans.push(Span::styled(
                     cny_part,
@@ -4440,7 +4578,8 @@ fn render_slash_command_popup(frame: &mut Frame, app: &mut App) {
                 if !item.arg_hint.is_empty() {
                     left_parts.push(item.arg_hint.as_str());
                 }
-                let left_text = pad_or_truncate(&format!("{pfx}{}", left_parts.join(" ")), cmd_col_w);
+                let left_text =
+                    pad_or_truncate(&format!("{pfx}{}", left_parts.join(" ")), cmd_col_w);
                 let left_style = if is_sel {
                     Style::default()
                         .fg(app.theme.accent_brand)
@@ -4473,10 +4612,7 @@ fn render_slash_command_popup(frame: &mut Frame, app: &mut App) {
                     &Line::from(vec![
                         Span::styled(left_text, left_style),
                         Span::styled(" ", Style::default().bg(row_bg)),
-                        Span::styled(
-                            badge_text,
-                            Style::default().fg(badge_color).bg(row_bg),
-                        ),
+                        Span::styled(badge_text, Style::default().fg(badge_color).bg(row_bg)),
                         Span::styled(desc_text, desc_style),
                     ]),
                     row_w,
@@ -4521,7 +4657,13 @@ fn render_modal(frame: &mut Frame, app: &mut App, full_area: Rect) {
         ModalState::RenameSession { input, .. } => {
             let input = input.clone();
             let area = centered_rect(58, 7, full_area);
-            begin_frosted_modal_box(frame.buffer_mut(), &mut app.hits, full_area, area, app.theme);
+            begin_frosted_modal_box(
+                frame.buffer_mut(),
+                &mut app.hits,
+                full_area,
+                area,
+                app.theme,
+            );
 
             let block = Block::default()
                 .borders(Borders::ALL)
@@ -4592,7 +4734,13 @@ fn render_modal(frame: &mut Frame, app: &mut App, full_area: Rect) {
         ModalState::ConfirmDeleteSession { title, .. } => {
             let title = title.clone();
             let area = centered_rect(60, 7, full_area);
-            begin_frosted_modal_box(frame.buffer_mut(), &mut app.hits, full_area, area, app.theme);
+            begin_frosted_modal_box(
+                frame.buffer_mut(),
+                &mut app.hits,
+                full_area,
+                area,
+                app.theme,
+            );
 
             let block = Block::default()
                 .borders(Borders::ALL)
@@ -4620,7 +4768,10 @@ fn render_modal(frame: &mut Frame, app: &mut App, full_area: Rect) {
 
             let msg = vec![
                 Line::from(vec![
-                    Span::styled("确认永久删除会话：", Style::default().fg(app.theme.fg_primary)),
+                    Span::styled(
+                        "确认永久删除会话：",
+                        Style::default().fg(app.theme.fg_primary),
+                    ),
                     Span::styled(
                         format!("「{title}」"),
                         Style::default()
@@ -4677,8 +4828,7 @@ fn render_modal(frame: &mut Frame, app: &mut App, full_area: Rect) {
             selected,
             ..
         } => {
-            let entries: Vec<(&str, bool)> =
-                items.iter().map(|it| (it.label(), false)).collect();
+            let entries: Vec<(&str, bool)> = items.iter().map(|it| (it.label(), false)).collect();
             render_flat_context_menu(
                 frame,
                 app,
@@ -4851,8 +5001,7 @@ fn render_modal(frame: &mut Frame, app: &mut App, full_area: Rect) {
             selected,
             ..
         } => {
-            let entries: Vec<(&str, bool)> =
-                items.iter().map(|it| (it.label(), false)).collect();
+            let entries: Vec<(&str, bool)> = items.iter().map(|it| (it.label(), false)).collect();
             render_flat_context_menu(
                 frame,
                 app,
@@ -4963,7 +5112,13 @@ fn render_modal(frame: &mut Frame, app: &mut App, full_area: Rect) {
             let list_scroll = *list_scroll;
 
             let area = centered_rect(72, 16, full_area);
-            begin_frosted_modal_box(frame.buffer_mut(), &mut app.hits, full_area, area, app.theme);
+            begin_frosted_modal_box(
+                frame.buffer_mut(),
+                &mut app.hits,
+                full_area,
+                area,
+                app.theme,
+            );
 
             let block = Block::default()
                 .borders(Borders::ALL)
@@ -5247,9 +5402,12 @@ fn render_modal(frame: &mut Frame, app: &mut App, full_area: Rect) {
                     .collect();
                 frame.render_widget(Paragraph::new(err_lines), body_rect);
             } else if let Some(ans) = ans_opt {
-                let mut md_lines =
-                    crate::markdown::render_markdown_with_meta(&ans, inner.width.max(12), app.theme)
-                        .0;
+                let mut md_lines = crate::markdown::render_markdown_with_meta(
+                    &ans,
+                    inner.width.max(12),
+                    app.theme,
+                )
+                .0;
                 let has_sb = md_lines.len() > body_h as usize && body_h > 0 && inner.width > 16;
                 let content_w = if has_sb {
                     inner.width.saturating_sub(1).max(12)
@@ -5285,8 +5443,7 @@ fn render_modal(frame: &mut Frame, app: &mut App, full_area: Rect) {
                     );
                 }
             } else {
-                const BTW_SPINNER: [&str; 10] =
-                    ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+                const BTW_SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
                 let spin = BTW_SPINNER[app.global_spinner_frame() % BTW_SPINNER.len()];
                 let elapsed = app.btw_elapsed_secs();
                 let wait_lines = vec![
@@ -5353,7 +5510,11 @@ fn render_modal(frame: &mut Frame, app: &mut App, full_area: Rect) {
             let close_lbl = "[ 收回 Esc ]";
             let copy_w = if has_ans { copy_lbl.width() as u16 } else { 0 };
             let close_w = close_lbl.width() as u16;
-            let btns_w = if has_ans { copy_w + 1 + close_w } else { close_w };
+            let btns_w = if has_ans {
+                copy_w + 1 + close_w
+            } else {
+                close_w
+            };
             let left_hint = "独立侧问 · 不写入主对话";
             let max_left_w = (foot_rect.width.saturating_sub(btns_w + 2)) as usize;
             let left_shown = truncate_str(left_hint, max_left_w);
@@ -5514,7 +5675,13 @@ fn render_modal(frame: &mut Frame, app: &mut App, full_area: Rect) {
         }
         ModalState::ConfirmQuit => {
             let area = centered_rect(52, 7, full_area);
-            begin_frosted_modal_box(frame.buffer_mut(), &mut app.hits, full_area, area, app.theme);
+            begin_frosted_modal_box(
+                frame.buffer_mut(),
+                &mut app.hits,
+                full_area,
+                area,
+                app.theme,
+            );
             app.hits.center_modal_area = Some(area);
 
             let mut block = Block::default()
@@ -5595,7 +5762,13 @@ fn render_centered_dialog_box(
     title: &str,
 ) -> (Rect, Rect) {
     let area = centered_rect(w, h, full_area);
-    begin_frosted_modal_box(frame.buffer_mut(), &mut app.hits, full_area, area, app.theme);
+    begin_frosted_modal_box(
+        frame.buffer_mut(),
+        &mut app.hits,
+        full_area,
+        area,
+        app.theme,
+    );
 
     let mut block = Block::default()
         .borders(Borders::ALL)
@@ -5632,12 +5805,20 @@ fn render_agent_question_modal(
     session_key: &str,
     blink_on: bool,
 ) {
-    let Some(pq) = app.pending_agent_questions.get(session_key).cloned() else {
+    let Some(pq) = app
+        .pending_agent_questions
+        .get(session_key)
+        .and_then(|q| q.front())
+        .cloned()
+    else {
         return;
     };
     if pq.questions.is_empty() {
         return;
     }
+    let extra_queued = app
+        .pending_question_count_for_session(session_key)
+        .saturating_sub(1);
     let total_q = pq.questions.len();
     let q_idx = pq.current_q.min(total_q - 1);
     let q_item = &pq.questions[q_idx];
@@ -5655,10 +5836,16 @@ fn render_agent_question_modal(
         .min(full_area.height.saturating_sub(4))
         .max(10);
 
-    let title = if total_q > 1 {
-        format!(" 请选择 · 问题 {}/{} ", q_idx + 1, total_q)
-    } else {
-        " 请选择 · 交互提问 ".to_string()
+    let title = match (total_q > 1, extra_queued > 0) {
+        (true, true) => format!(
+            " 请选择 · 问题 {}/{} (+{} 待答) ",
+            q_idx + 1,
+            total_q,
+            extra_queued
+        ),
+        (true, false) => format!(" 请选择 · 问题 {}/{} ", q_idx + 1, total_q),
+        (false, true) => format!(" 请选择 · 交互提问 (+{} 待答) ", extra_queued),
+        (false, false) => " 请选择 · 交互提问 ".to_string(),
     };
     let (area, inner) = render_centered_dialog_box(frame, app, full_area, w, desired_h, &title);
     app.hits.center_modal_area = Some(area);
@@ -5892,8 +6079,7 @@ fn render_agent_question_modal(
                 ));
                 extra_blink = 1;
             }
-            let used =
-                2 + marker.width() + prefix_txt.width() + disp_input.width() + extra_blink;
+            let used = 2 + marker.width() + prefix_txt.width() + disp_input.width() + extra_blink;
             let pad = (inner.width as usize).saturating_sub(used);
             if pad > 0 {
                 spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
@@ -5912,7 +6098,9 @@ fn render_agent_question_modal(
                 frame.set_cursor_position((caret_x, row_rect.y));
             }
         }
-        app.hits.agent_question_option_rows.push((row_rect, row_idx));
+        app.hits
+            .agent_question_option_rows
+            .push((row_rect, row_idx));
         y += 1;
     }
 
@@ -6089,7 +6277,9 @@ fn render_action_dialog_footer(
     let foot_line = Line::from(vec![
         Span::styled(
             left_shown,
-            Style::default().fg(app.theme.fg_muted).bg(app.theme.bg_panel),
+            Style::default()
+                .fg(app.theme.fg_muted)
+                .bg(app.theme.bg_panel),
         ),
         Span::styled(" ".repeat(gap), row_bg),
         Span::styled(
@@ -6236,7 +6426,10 @@ fn render_global_config_doc_modal(frame: &mut Frame, app: &mut App, full_area: R
                     .fg(app.theme.fg_secondary)
                     .bg(app.theme.bg_panel),
             ),
-            Span::styled(" ".repeat(header_gap), Style::default().bg(app.theme.bg_panel)),
+            Span::styled(
+                " ".repeat(header_gap),
+                Style::default().bg(app.theme.bg_panel),
+            ),
             Span::styled(
                 count_badge,
                 Style::default()
@@ -6370,8 +6563,7 @@ fn render_global_config_doc_modal(frame: &mut Frame, app: &mut App, full_area: R
             right_pane.width
         };
         if has_sb {
-            md_lines =
-                crate::markdown::render_markdown_with_meta(sec_md, content_w, app.theme).0;
+            md_lines = crate::markdown::render_markdown_with_meta(sec_md, content_w, app.theme).0;
         }
         let max_s = md_lines.len().saturating_sub(right_pane.height as usize);
         let clamped = (scroll as usize).min(max_s);
@@ -6391,11 +6583,7 @@ fn render_global_config_doc_modal(frame: &mut Frame, app: &mut App, full_area: R
             let sb_rect = render_panel_scrollbar(frame, app, area, right_pane, max_s, clamped);
             app.hits.modal_body_scrollbar = Some(sb_rect);
         }
-        (
-            ol_scroll.min(u16::MAX as usize) as u16,
-            max_s,
-            clamped,
-        )
+        (ol_scroll.min(u16::MAX as usize) as u16, max_s, clamped)
     } else {
         app.hits.modal_right_pane_rect = Some(body_rect);
         let mut md_lines =
@@ -6407,8 +6595,7 @@ fn render_global_config_doc_modal(frame: &mut Frame, app: &mut App, full_area: R
             inner.width
         };
         if has_sb {
-            md_lines =
-                crate::markdown::render_markdown_with_meta(&content, content_w, app.theme).0;
+            md_lines = crate::markdown::render_markdown_with_meta(&content, content_w, app.theme).0;
         }
         let max_s = md_lines.len().saturating_sub(body_h as usize);
         let clamped = (scroll as usize).min(max_s);
@@ -6515,7 +6702,10 @@ fn append_skill_entry_lines(
     }
     lines.push(Line::from(title_spans));
 
-    for dline in wrap_plain_width(&sk.description, desc_w).into_iter().take(2) {
+    for dline in wrap_plain_width(&sk.description, desc_w)
+        .into_iter()
+        .take(2)
+    {
         lines.push(Line::from(vec![
             Span::styled("    ", bg),
             Span::styled(
@@ -6538,10 +6728,7 @@ fn build_skills_group_lines(
         .iter()
         .filter(|e| {
             e.category == group.category
-                && group
-                    .repo_key
-                    .as_ref()
-                    .is_none_or(|rk| &e.repo_group == rk)
+                && group.repo_key.as_ref().is_none_or(|rk| &e.repo_group == rk)
         })
         .collect();
 
@@ -7057,14 +7244,7 @@ fn render_settings_modal(
     let w = 82u16.min(full_area.width.saturating_sub(4)).max(36);
     let desired_h = (catalog.len() as u16 + 12).max(18);
     let h = desired_h.min(full_area.height.saturating_sub(4)).max(10);
-    let (area, inner) = render_centered_dialog_box(
-        frame,
-        app,
-        full_area,
-        w,
-        h,
-        " 设置 ",
-    );
+    let (area, inner) = render_centered_dialog_box(frame, app, full_area, w, h, " 设置 ");
     app.hits.center_modal_area = Some(area);
 
     if inner.width < 12 || inner.height < 6 {
@@ -7271,12 +7451,7 @@ fn render_settings_tab_bar(frame: &mut Frame, app: &mut App, area: Rect, active_
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn render_settings_font_tab(
-    frame: &mut Frame,
-    app: &mut App,
-    body: Rect,
-    font_cursor: usize,
-) {
+fn render_settings_font_tab(frame: &mut Frame, app: &mut App, body: Rect, font_cursor: usize) {
     if body.height == 0 || body.width < 12 {
         return;
     }
@@ -7439,12 +7614,7 @@ fn render_settings_font_tab(
     frame.render_widget(Paragraph::new(lines), body);
 }
 
-fn render_settings_theme_tab(
-    frame: &mut Frame,
-    app: &mut App,
-    body: Rect,
-    theme_cursor: usize,
-) {
+fn render_settings_theme_tab(frame: &mut Frame, app: &mut App, body: Rect, theme_cursor: usize) {
     if body.height == 0 || body.width < 12 {
         return;
     }
@@ -7492,9 +7662,7 @@ fn render_settings_theme_tab(
                 .bg(row_bg_cur)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default()
-                .fg(app.theme.fg_primary)
-                .bg(row_bg_cur)
+            Style::default().fg(app.theme.fg_primary).bg(row_bg_cur)
         };
 
         app.hits.settings_theme_rows.push((
@@ -7590,7 +7758,10 @@ fn render_settings_help_tab(frame: &mut Frame, app: &mut App, body: Rect, help_s
     let vis = help_rect.height as usize;
     let max_s = total.saturating_sub(vis.max(1)) as u16;
     let clamped_scroll = help_scroll.min(max_s);
-    if let ModalState::Settings { help_scroll: st, .. } = &mut app.modal {
+    if let ModalState::Settings {
+        help_scroll: st, ..
+    } = &mut app.modal
+    {
         *st = clamped_scroll;
     }
 
@@ -7693,7 +7864,9 @@ fn render_settings_model_tab(
     app.hits.model_family_scroll = scroll_start;
 
     let (active_fam, active_tier_opt) = crate::sessions::split_model_and_tier(&app.model_name);
-    let fam_col_w = 26usize.min((body.width as usize).saturating_sub(12)).max(12);
+    let fam_col_w = 26usize
+        .min((body.width as usize).saturating_sub(12))
+        .max(12);
     let row_bg_default = Style::default().bg(app.theme.bg_panel);
 
     let mut rendered_rows: Vec<Line<'static>> = Vec::with_capacity(vis_count);
@@ -7880,9 +8053,7 @@ fn render_settings_model_tab(
                 let tiers: Vec<String> = matched_spec
                     .map(|s| s.tiers.clone())
                     .filter(|t| !t.is_empty())
-                    .unwrap_or_else(|| {
-                        vec!["Low".into(), "Medium".into(), "High".into()]
-                    });
+                    .unwrap_or_else(|| vec!["Low".into(), "Medium".into(), "High".into()]);
 
                 let mut spans: Vec<Span<'static>> = Vec::new();
                 let mut cx = panel_rect.x;
@@ -7944,8 +8115,7 @@ fn render_settings_model_tab(
                         spans.push(Span::styled(" ", row_bg_default));
                         cx = cx.saturating_add(1);
                     }
-                    let is_active_tier = cur_tier_opt
-                        .is_some_and(|t| t.eq_ignore_ascii_case(tier));
+                    let is_active_tier = cur_tier_opt.is_some_and(|t| t.eq_ignore_ascii_case(tier));
                     let (pill_txt, pill_st) = if is_active_tier {
                         (
                             format!("[{tier}]"),
@@ -8054,44 +8224,98 @@ fn help_modal_lines(theme: Theme) -> Vec<Line<'static>> {
 
     vec![
         sec("窗口尺寸与全局控制"),
-        row("Ctrl + ← / →", "收缩或加宽窗口 (±6 列，同鼠标拖边框实时缩放)"),
-        row("Ctrl + ↑ / ↓", "减小或增加窗口高度 (±3 行，同鼠标拖边框实时缩放)"),
+        row(
+            "Ctrl + ← / →",
+            "收缩或加宽窗口 (±6 列，同鼠标拖边框实时缩放)",
+        ),
+        row(
+            "Ctrl + ↑ / ↓",
+            "减小或增加窗口高度 (±3 行，同鼠标拖边框实时缩放)",
+        ),
         row("Ctrl + Alt + 方向键", "整体平移终端窗口位置（松手不越界）"),
-        row("鼠标拖拽窗口边缘", "系统四边/四角自由拉伸，下次按上次尺寸启动"),
-        row("\u{F013} / F1", "打开统一设置面板（字体 / Claude 主题 / Help / 模型）"),
-        row("/update / [↻ 更新]", "在线更新底层 agy CLI 并自动同步新模型（设置内按 u）"),
-        row("[ \u{F05AD} ] / Esc", "关闭当前弹窗，或在主界面弹出确认退出框"),
+        row(
+            "鼠标拖拽窗口边缘",
+            "系统四边/四角自由拉伸，下次按上次尺寸启动",
+        ),
+        row(
+            "\u{F013} / F1",
+            "打开统一设置面板（字体 / Claude 主题 / Help / 模型）",
+        ),
+        row(
+            "/update / [↻ 更新]",
+            "在线更新底层 agy CLI 并自动同步新模型（设置内按 u）",
+        ),
+        row(
+            "[ \u{F05AD} ] / Esc",
+            "关闭当前弹窗，或在主界面弹出确认退出框",
+        ),
         row("F5", "立即刷新工作区会话与产物变更状态"),
         row("Ctrl+C", "复制已选中对话文本或当前输入框内容（不退出程序）"),
         blank(),
         sec("对话输入、模型与查看"),
         row("Enter", "发送消息（支持真实 agy 对话续写）"),
         row("Shift+Enter / ^J", "输入框插入换行（亦支持 Alt+Enter）"),
-        row("方向键 / 鼠标左键", "输入框内四向移动光标，鼠标点哪光标停哪"),
+        row(
+            "方向键 / 鼠标左键",
+            "输入框内四向移动光标，鼠标点哪光标停哪",
+        ),
         row("Insert 键", "切换输入框光标：插入模式(▁) / 改写覆盖模式(█)"),
-        row("@ / 输入框 [ + ]", "引用工作区文件，或点击 [ + ] 弹窗选择并上传本地文件"),
-        row("Ctrl+O / F3 / 点模型", "直接定位到设置面板的「模型切换」子页"),
+        row(
+            "@ / 输入框 [ + ]",
+            "引用工作区文件，或点击 [ + ] 弹窗选择并上传本地文件",
+        ),
+        row(
+            "Ctrl+O / F3 / 点模型",
+            "直接定位到设置面板的「模型切换」子页",
+        ),
         row("Ctrl+P / 点模式胶囊", "切换 Auto / Plan 执行模式"),
         row("Ctrl+T", "展开或折叠模型思考过程"),
         row("Ctrl+X / [停止 ^X]", "中断当前回答并把原提问放回输入框"),
-        row("鼠标拖选 / [⧉ ]", "拖选对话自动复制，或点日期旁 [⧉ ] / [复制代码]"),
+        row(
+            "鼠标拖选 / [⧉ ]",
+            "拖选对话自动复制，或点日期旁 [⧉ ] / [复制代码]",
+        ),
         row("PageUp / PageDown", "上下滚动对话内容（亦支持鼠标滚轮）"),
         blank(),
         sec("左侧工作区与会话树"),
         row("左键工作区 / F4", "折叠或展开对应工作区下的会话列表"),
-        row("右键工作区标题", "新增会话 / 打开对应目录 / 打开终端 / 添加工作区"),
+        row(
+            "右键工作区标题",
+            "新增会话 / 打开对应目录 / 打开终端 / 添加工作区",
+        ),
         row("Alt + ↑ / ↓ 或左键", "上下或点击切换当前会话与详情"),
         row("Alt + PgUp / PgDn", "快速跳转上一或下一工作区"),
         row("右键会话 / F2 / ^D", "重命名(F2) / 📌 置顶 / 删除(^D)"),
-        row("Ctrl+F / [🔍] [+] [\u{F0232}] [\u{F0236}]", "搜索 / 新增工作区 / 会话筛选 / 一键折叠展开工作区"),
-        row("/todo 内容", "切换 TODO / 汇率 标签；添加待办（左键打勾、右键删除）"),
-        row("/ 指令与技能补全", "输入 / 实时匹配本地指令、AGY 指令与已安装技能"),
+        row(
+            "Ctrl+F / [🔍] [+] [\u{F0232}] [\u{F0236}]",
+            "搜索 / 新增工作区 / 会话筛选 / 一键折叠展开工作区",
+        ),
+        row(
+            "/todo 内容",
+            "切换 TODO / 汇率 标签；添加待办（左键打勾、右键删除）",
+        ),
+        row(
+            "/ 指令与技能补全",
+            "输入 / 实时匹配本地指令、AGY 指令与已安装技能",
+        ),
         blank(),
         sec("右侧面板与顶部入口"),
-        row("右上角 Token统计", "4 标签切换：GitHub 热力图 / 当前 / 今日 / 总计与模型消耗"),
-        row("点击 对话大纲 / 改动与产物", "在右侧下方标签面板间快速切换大纲定位与产物变更列表"),
-        row("左键 / 右键 改动产物", "左键直接打开，产物右键可重命名或打开所在目录"),
-        row("[ MCP ] 按钮", "顶部栏右侧入口，打开 MCP 服务管理弹窗（预留）"),
+        row(
+            "右上角 Token统计",
+            "4 标签切换：GitHub 热力图 / 当前 / 今日 / 总计与模型消耗",
+        ),
+        row(
+            "点击 对话大纲 / 改动与产物",
+            "在右侧下方标签面板间快速切换大纲定位与产物变更列表",
+        ),
+        row(
+            "左键 / 右键 改动产物",
+            "左键直接打开，产物右键可重命名或打开所在目录",
+        ),
+        row(
+            "[ MCP ] 按钮",
+            "顶部栏右侧入口，打开 MCP 服务管理弹窗（预留）",
+        ),
     ]
 }
 
@@ -8233,7 +8457,13 @@ fn render_text_input_modal(
     error: Option<&str>,
 ) {
     let area = centered_rect(spec.width, 8, full_area);
-    begin_frosted_modal_box(frame.buffer_mut(), &mut app.hits, full_area, area, app.theme);
+    begin_frosted_modal_box(
+        frame.buffer_mut(),
+        &mut app.hits,
+        full_area,
+        area,
+        app.theme,
+    );
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -8369,10 +8599,7 @@ fn sync_host_modal_overlay(app: &mut App) {
         return;
     }
     let target = std::path::PathBuf::from(path);
-    let tmp = target.with_extension("json.tmp");
-    if std::fs::write(&tmp, payload.as_bytes()).is_ok()
-        && std::fs::rename(&tmp, &target).is_ok()
-    {
+    if crate::sessions::atomic_write_bytes(&target, payload.as_bytes()).is_ok() {
         app.last_synced_modal_overlay = payload;
     }
 }
@@ -8666,7 +8893,10 @@ mod tests {
 
         // 6. Bottom-left footer row (y = 41) displays Gregorian + Chinese Lunar date
         let footer = row_text(buf, 41);
-        assert!(footer.contains("农历") && footer.contains("周"), "footer={footer}");
+        assert!(
+            footer.contains("农历") && footer.contains("周"),
+            "footer={footer}"
+        );
     }
 
     #[test]
@@ -8859,14 +9089,27 @@ mod tests {
         }
         let (ty, top_line) = top_row.expect("closed wait box top row");
         let (by, bot_line) = bot_row.expect("closed wait box bottom row");
-        assert!(top_line.trim_end().ends_with('╮'), "top edge closed: {top_line}");
-        assert!(bot_line.trim_end().ends_with('╯'), "bottom edge closed: {bot_line}");
+        assert!(
+            top_line.trim_end().ends_with('╮'),
+            "top edge closed: {top_line}"
+        );
+        assert!(
+            bot_line.trim_end().ends_with('╯'),
+            "bottom edge closed: {bot_line}"
+        );
         assert_eq!(top_line.trim_end().width(), bot_line.trim_end().width());
-        assert!(top_line.trim_end().width() <= 74, "capped box width: {}", top_line.trim_end().width());
+        assert!(
+            top_line.trim_end().width() <= 74,
+            "capped box width: {}",
+            top_line.trim_end().width()
+        );
         let mut box_inner_rows = Vec::new();
         for y in (ty + 1)..by {
             let mid_line = chat_row(y);
-            assert!(mid_line.trim_end().ends_with('│'), "row {y} closed with │: {mid_line}");
+            assert!(
+                mid_line.trim_end().ends_with('│'),
+                "row {y} closed with │: {mid_line}"
+            );
             assert_eq!(mid_line.trim_end().width(), top_line.trim_end().width());
             box_inner_rows.push(mid_line);
         }
@@ -8878,12 +9121,21 @@ mod tests {
             "Bash Run unit tests · exit 0",
             "思考：",
         ] {
-            assert!(box_body.contains(expected), "missing '{expected}' in wait box:\n{box_body}");
+            assert!(
+                box_body.contains(expected),
+                "missing '{expected}' in wait box:\n{box_body}"
+            );
         }
-        assert!(!box_body.contains("吐槽："), "must remove roast:\n{box_body}");
+        assert!(
+            !box_body.contains("吐槽："),
+            "must remove roast:\n{box_body}"
+        );
         assert!(!box_body.contains("Tip ："), "must remove tip:\n{box_body}");
         // Waiting animation line must NOT contain the removed middle Braille sine wave
-        let wait_chat_text: String = (chat.y..chat.bottom()).map(&chat_row).collect::<Vec<_>>().join("\n");
+        let wait_chat_text: String = (chat.y..chat.bottom())
+            .map(&chat_row)
+            .collect::<Vec<_>>()
+            .join("\n");
         for wave_ch in ['⠁', '⠂', '⠄', '⡀', '⢀', '⠠', '⠐', '⠈'] {
             assert!(
                 !wait_chat_text.contains(wave_ch),
@@ -9011,19 +9263,35 @@ mod tests {
             let line = row_text(buf, y);
             if line.contains("2026-11-14 16:40:12") {
                 ts_row = Some(y);
-                assert!(line.contains("[⧉ ]"), "copy button should share timestamp row: {line}");
+                assert!(
+                    line.contains("[⧉ ]"),
+                    "copy button should share timestamp row: {line}"
+                );
                 break;
             }
         }
         let y = ts_row.expect("timestamp row must render in chat");
         assert!(y > chat.y && y + 1 < chat.bottom());
         // Top half-row uses `▄` only, middle row has avatar center sprite, bottom row uses `▀` only
-        let top_avatar: String = (0..5).map(|dx| buf[(chat.x + dx, y - 1)].symbol()).collect();
+        let top_avatar: String = (0..5)
+            .map(|dx| buf[(chat.x + dx, y - 1)].symbol())
+            .collect();
         let mid_avatar: String = (0..5).map(|dx| buf[(chat.x + dx, y)].symbol()).collect();
-        let bot_avatar: String = (0..5).map(|dx| buf[(chat.x + dx, y + 1)].symbol()).collect();
-        assert!(top_avatar.contains('▄'), "expected top edge band `▄`: {top_avatar:?}");
-        assert!(!mid_avatar.trim().is_empty(), "expected center sprite row on timestamp line");
-        assert!(bot_avatar.contains('▀'), "expected bottom edge band `▀`: {bot_avatar:?}");
+        let bot_avatar: String = (0..5)
+            .map(|dx| buf[(chat.x + dx, y + 1)].symbol())
+            .collect();
+        assert!(
+            top_avatar.contains('▄'),
+            "expected top edge band `▄`: {top_avatar:?}"
+        );
+        assert!(
+            !mid_avatar.trim().is_empty(),
+            "expected center sprite row on timestamp line"
+        );
+        assert!(
+            bot_avatar.contains('▀'),
+            "expected bottom edge band `▀`: {bot_avatar:?}"
+        );
     }
 
     #[test]
@@ -9083,7 +9351,10 @@ mod tests {
         assert!(!app.hits.settings_tab_btns.is_empty());
         assert_eq!(app.hits.settings_font_rows.len(), 1);
         assert!(app.hits.settings_font_slider_track.is_some());
-        assert_eq!(app.hits.settings_font_size_pills.len(), FONT_SIZE_OPTIONS.len());
+        assert_eq!(
+            app.hits.settings_font_size_pills.len(),
+            FONT_SIZE_OPTIONS.len()
+        );
 
         app.switch_settings_tab(crate::app::SettingsTab::Theme);
         app.select_theme_index(crate::theme::ThemePreset::ClaudeParchment.index(), false);

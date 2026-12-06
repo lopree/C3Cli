@@ -20,9 +20,39 @@ use ratatui::crossterm::execute;
 use ratatui::layout::Rect;
 use std::io::{self, IsTerminal};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const MACOS_SHELL_PY: &str = include_str!("macos_shell.py");
+
+static TERMINATE_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_termination_signal(_sig: i32) {
+    TERMINATE_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+#[cfg(unix)]
+fn install_termination_signal_handlers() {
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    const SIGHUP: i32 = 1;
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    TERMINATE_REQUESTED.store(false, Ordering::Relaxed);
+    // SAFETY: `handle_termination_signal` only stores to an `AtomicBool`, which is async-signal-safe.
+    unsafe {
+        let _ = signal(SIGHUP, handle_termination_signal);
+        let _ = signal(SIGINT, handle_termination_signal);
+        let _ = signal(SIGTERM, handle_termination_signal);
+    }
+}
+
+#[cfg(not(unix))]
+fn install_termination_signal_handlers() {
+    TERMINATE_REQUESTED.store(false, Ordering::Relaxed);
+}
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -120,7 +150,7 @@ fn spawn_in_rounded_shell(original_args: &[String]) -> io::Result<bool> {
     }
     let existing = std::fs::read_to_string(&script_path).ok();
     if existing.as_deref() != Some(MACOS_SHELL_PY) {
-        std::fs::write(&script_path, MACOS_SHELL_PY)?;
+        sessions::atomic_write_bytes(&script_path, MACOS_SHELL_PY.as_bytes())?;
     }
 
     let mut cmd = Command::new("python3");
@@ -303,41 +333,70 @@ fn run_tui(app: &mut App) -> io::Result<()> {
         Err(_) => None,
     };
 
-    while !app.should_quit {
-        app.on_tick();
-        terminal.draw(|frame| ui::render(frame, app))?;
+    install_termination_signal_handlers();
 
-        let timeout = if app.has_any_running_animation() {
-            Duration::from_millis(80)
-        } else {
-            Duration::from_millis(100)
-        };
+    let loop_result: io::Result<()> = (|| {
+        while !app.should_quit {
+            if TERMINATE_REQUESTED.load(Ordering::Relaxed) {
+                app.should_quit = true;
+                break;
+            }
+            app.on_tick();
+            terminal.draw(|frame| ui::render(frame, app))?;
 
-        if event::poll(timeout)? {
-            loop {
-                match event::read()? {
-                    Event::Key(key) if key.kind == KeyEventKind::Press => {
-                        handle_key(app, key);
+            let timeout = if app.has_any_running_animation() {
+                Duration::from_millis(80)
+            } else {
+                Duration::from_millis(100)
+            };
+
+            let has_event = match event::poll(timeout) {
+                Ok(ready) => ready,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
+            if has_event {
+                loop {
+                    if TERMINATE_REQUESTED.load(Ordering::Relaxed) {
+                        app.should_quit = true;
+                        break;
                     }
-                    Event::Mouse(mouse) => {
-                        if !matches!(mouse.kind, MouseEventKind::Moved) {
-                            handle_mouse(app, mouse);
+                    let ev = match event::read() {
+                        Ok(ev) => ev,
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => break,
+                        Err(err) => return Err(err),
+                    };
+                    match ev {
+                        Event::Key(key) if key.kind == KeyEventKind::Press => {
+                            handle_key(app, key);
                         }
+                        Event::Mouse(mouse) => {
+                            if !matches!(mouse.kind, MouseEventKind::Moved) {
+                                handle_mouse(app, mouse);
+                            }
+                        }
+                        Event::Paste(pasted) => {
+                            handle_paste(app, &pasted);
+                        }
+                        Event::Resize(cols, rows) => {
+                            app.on_terminal_resized(cols, rows, true);
+                        }
+                        _ => {}
                     }
-                    Event::Paste(pasted) => {
-                        handle_paste(app, &pasted);
+                    if app.should_quit {
+                        break;
                     }
-                    Event::Resize(cols, rows) => {
-                        app.on_terminal_resized(cols, rows, true);
+                    match event::poll(Duration::ZERO) {
+                        Ok(true) => continue,
+                        Ok(false) => break,
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => break,
+                        Err(err) => return Err(err),
                     }
-                    _ => {}
-                }
-                if app.should_quit || !event::poll(Duration::ZERO)? {
-                    break;
                 }
             }
         }
-    }
+        Ok(())
+    })();
 
     app.cancel_all_active_turns();
 
@@ -346,7 +405,10 @@ fn run_tui(app: &mut App) -> io::Result<()> {
     }
     let _ = sessions::save_window_dimensions(app.window_dims);
     app.persist_active_session_if(true);
-    Ok(())
+    if TERMINATE_REQUESTED.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    loop_result
 }
 
 fn handle_paste(app: &mut App, pasted: &str) {
@@ -374,9 +436,8 @@ fn handle_paste(app: &mut App, pasted: &str) {
             app.update_file_picker_filter();
             app.note_user_input();
         }
-        ModalState::AgentQuestion { session_key } => {
-            let sk = session_key.clone();
-            if let Some(pq) = app.pending_agent_questions.get_mut(&sk)
+        ModalState::AgentQuestion { .. } => {
+            if let Some(pq) = app.active_agent_question_mut()
                 && pq.editing_custom
                 && let Some(buf) = pq.custom_inputs.get_mut(pq.current_q)
             {
@@ -567,9 +628,7 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                     | ModalState::ComposerContextMenu { .. }
                     | ModalState::OutlineContextMenu { .. }
             );
-            if can_open_context
-                && rect_contains(app.hits.composer_editor_rect, x, y)
-            {
+            if can_open_context && rect_contains(app.hits.composer_editor_rect, x, y) {
                 app.open_composer_context_menu(x, y);
                 return;
             }
@@ -923,7 +982,8 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                                     if (!spec.has_multi_tiers || clicked_fam == *family_idx)
                                         && !is_orch
                                     {
-                                        let t_idx = tier_indices.get(clicked_fam).copied().unwrap_or(0);
+                                        let t_idx =
+                                            tier_indices.get(clicked_fam).copied().unwrap_or(0);
                                         let chosen = spec.compose_name(t_idx);
                                         app.apply_model(chosen, persist);
                                         app.close_modal();
@@ -1369,7 +1429,8 @@ fn handle_mouse_with_persistence(app: &mut App, mouse: MouseEvent, persist: bool
                         } else if let Some(arch_rect) = app.hits.sidebar_archive_list
                             && rect_contains(Some(arch_rect), x, y)
                         {
-                            let idx_in_arch = app.archive_scroll_offset + (y - arch_rect.y) as usize;
+                            let idx_in_arch =
+                                app.archive_scroll_offset + (y - arch_rect.y) as usize;
                             match app.archive_tree_rows.get(idx_in_arch).cloned() {
                                 Some(ArchiveTreeRow::FolderHeader { folder_name, .. }) => {
                                     app.toggle_archive_folder_collapse(&folder_name);
@@ -1790,7 +1851,9 @@ fn handle_key_with_persistence(app: &mut App, key: KeyEvent, persist: bool) {
             }
             return;
         }
-        ModalState::ArchiveHeaderContextMenu { items, selected, .. } => {
+        ModalState::ArchiveHeaderContextMenu {
+            items, selected, ..
+        } => {
             match key.code {
                 KeyCode::Esc => app.close_modal(),
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -1955,10 +2018,7 @@ fn handle_key_with_persistence(app: &mut App, key: KeyEvent, persist: bool) {
             return;
         }
         ModalState::McpPlaceholder => {
-            if matches!(
-                key.code,
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')
-            ) {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
                 app.close_modal();
             }
             return;
@@ -3271,7 +3331,10 @@ mod tests {
                 sb_text.push_str(pin_buf[(x, y)].symbol());
             }
         }
-        assert!(sb_text.contains("📌"), "pinned session should show pushpin: {sb_text}");
+        assert!(
+            sb_text.contains("📌"),
+            "pinned session should show pushpin: {sb_text}"
+        );
         assert!(!sb_text.contains("[顶]"), "old [顶] badge must be removed");
 
         handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Esc), false);
@@ -3328,9 +3391,11 @@ mod tests {
         match &app.modal {
             ModalState::SessionContextMenu { items, .. } => {
                 assert_eq!(items.len(), 5);
-                assert!(!items
-                    .iter()
-                    .any(|it| it.label().contains("Markdown") || it.label().contains("导出")));
+                assert!(
+                    !items
+                        .iter()
+                        .any(|it| it.label().contains("Markdown") || it.label().contains("导出"))
+                );
             }
             other => panic!("expected SessionContextMenu, got {other:?}"),
         }
@@ -3399,13 +3464,18 @@ mod tests {
         }
         let pct_pos = status_row.find('%').expect("context percentage in status");
         let speed_pos = status_row.find("48 tok/s").expect("status={status_row}");
-        let h5_pos = status_row.find("5h余：94.2%(2h)").expect("status={status_row}");
+        let h5_pos = status_row
+            .find("5h余：94.2%(2h)")
+            .expect("status={status_row}");
         assert!(
             pct_pos < speed_pos && speed_pos < h5_pos,
             "tok/s speed must sit right after context % and before 5h quota: {status_row}"
         );
         assert!(status_row.contains('█') || status_row.contains('░'));
-        assert!(status_row.contains("周余: 98.3%(1d)"), "status={status_row}");
+        assert!(
+            status_row.contains("周余: 98.3%(1d)"),
+            "status={status_row}"
+        );
         assert!(
             status_row.contains("Orchestrator (Carbon)"),
             "status={status_row}"
@@ -3515,7 +3585,10 @@ mod tests {
         let sb_glyphs: String = (sb_rect.y..sb_rect.bottom())
             .map(|y| terminal.backend().buffer()[(sb_rect.x, y)].symbol())
             .collect();
-        assert!(sb_glyphs.contains('┃') || sb_glyphs.contains('│'), "sb={sb_glyphs}");
+        assert!(
+            sb_glyphs.contains('┃') || sb_glyphs.contains('│'),
+            "sb={sb_glyphs}"
+        );
 
         // 2. Click top of scrollbar -> scrolls outline_scroll to 0 and reveals earliest turns cleanly
         handle_mouse_with_persistence(
@@ -3551,8 +3624,14 @@ mod tests {
             !top_outline.contains("截断"),
             "long prompt overflow suffix must be truncated: {top_outline}"
         );
-        assert!(!top_outline.contains("01 09:01"), "unexpected index/ts: {top_outline}");
-        assert!(!top_outline.contains("09:01"), "unexpected timestamp: {top_outline}");
+        assert!(
+            !top_outline.contains("01 09:01"),
+            "unexpected index/ts: {top_outline}"
+        );
+        assert!(
+            !top_outline.contains("09:01"),
+            "unexpected timestamp: {top_outline}"
+        );
     }
 
     #[test]
@@ -3651,7 +3730,10 @@ mod tests {
 
         assert!(matches!(app.modal, ModalState::None));
         assert_eq!(app.right_files[0].label, "renamed_spec.md");
-        assert_eq!(app.right_files[0].full_path, tmp_dir.join("renamed_spec.md"));
+        assert_eq!(
+            app.right_files[0].full_path,
+            tmp_dir.join("renamed_spec.md")
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -3703,15 +3785,42 @@ mod tests {
         );
         assert!(screen.contains("改动与产物("), "missing 改动与产物");
         assert!(screen.contains("[ CLI ]"), "missing [ CLI ] button");
-        assert!(screen.contains("[ \u{F05B0} ]"), "missing minimize icon button");
-        assert!(screen.contains("[ \u{F05AF} ]"), "missing maximize icon button");
-        assert!(screen.contains("[ \u{F05AD} ]"), "missing close icon button");
-        assert!(screen.contains(" \u{F013} "), "missing gear settings button");
-        assert!(!screen.contains("[ \u{F013} ]"), "gear button must not have brackets");
-        assert!(!screen.contains("[ MCP ]"), "[ MCP ] should move out of top bar");
-        assert!(!screen.contains("[ 设置 ]"), "[ 设置 ] should become footer gear icon");
-        assert!(!screen.contains("[ 最小化 ]"), "[ 最小化 ] should become icon");
-        assert!(!screen.contains("[ 最大化 ]"), "[ 最大化 ] should become icon");
+        assert!(
+            screen.contains("[ \u{F05B0} ]"),
+            "missing minimize icon button"
+        );
+        assert!(
+            screen.contains("[ \u{F05AF} ]"),
+            "missing maximize icon button"
+        );
+        assert!(
+            screen.contains("[ \u{F05AD} ]"),
+            "missing close icon button"
+        );
+        assert!(
+            screen.contains(" \u{F013} "),
+            "missing gear settings button"
+        );
+        assert!(
+            !screen.contains("[ \u{F013} ]"),
+            "gear button must not have brackets"
+        );
+        assert!(
+            !screen.contains("[ MCP ]"),
+            "[ MCP ] should move out of top bar"
+        );
+        assert!(
+            !screen.contains("[ 设置 ]"),
+            "[ 设置 ] should become footer gear icon"
+        );
+        assert!(
+            !screen.contains("[ 最小化 ]"),
+            "[ 最小化 ] should become icon"
+        );
+        assert!(
+            !screen.contains("[ 最大化 ]"),
+            "[ 最大化 ] should become icon"
+        );
         assert!(!screen.contains("[ 关闭 ]"), "[ 关闭 ] should become icon");
 
         // Top-bar & footer buttons must NOT have a gray `bg_surface` backing plate when inactive
@@ -3722,12 +3831,22 @@ mod tests {
         assert_ne!(buf[(min_hit.x + 1, min_hit.y)].bg, app.theme.bg_surface);
         assert_eq!(buf[(max_hit.x + 1, max_hit.y)].bg, app.theme.bg_panel);
         assert_ne!(buf[(max_hit.x + 1, max_hit.y)].bg, app.theme.bg_surface);
-        assert_eq!(buf[(settings_hit.x + 1, settings_hit.y)].bg, app.theme.bg_base);
-        assert_ne!(buf[(settings_hit.x + 1, settings_hit.y)].bg, app.theme.bg_surface);
+        assert_eq!(
+            buf[(settings_hit.x + 1, settings_hit.y)].bg,
+            app.theme.bg_base
+        );
+        assert_ne!(
+            buf[(settings_hit.x + 1, settings_hit.y)].bg,
+            app.theme.bg_surface
+        );
 
         // 2. All bottom-right hints removed
-        for removed_hint in ["点击轮次跳转", "左键打开 · 右键菜单", "左键选/折", "^O 切换模型"]
-        {
+        for removed_hint in [
+            "点击轮次跳转",
+            "左键打开 · 右键菜单",
+            "左键选/折",
+            "^O 切换模型",
+        ] {
             assert!(
                 !screen.contains(removed_hint),
                 "removed bottom-right hint still rendered: {removed_hint}"
@@ -3798,10 +3917,17 @@ mod tests {
             "expected Token统计 on y=3: {stats_top_txt}"
         );
         let right_row_txt = read_row_slice(buf, rp_rect.x, rp_rect.right(), rp_rect.y);
-        let outline_pos = right_row_txt.find("对话大纲").expect("对话大纲 on right_panel_rect.y");
-        let files_pos = right_row_txt.find("改动与产物(").expect("改动与产物 on right_panel_rect.y");
+        let outline_pos = right_row_txt
+            .find("对话大纲")
+            .expect("对话大纲 on right_panel_rect.y");
+        let files_pos = right_row_txt
+            .find("改动与产物(")
+            .expect("改动与产物 on right_panel_rect.y");
         assert!(outline_pos < files_pos);
-        assert!(!right_row_txt.contains("快捷功能"), "unexpected 快捷功能: {right_row_txt}");
+        assert!(
+            !right_row_txt.contains("快捷功能"),
+            "unexpected 快捷功能: {right_row_txt}"
+        );
         assert!(app.hits.left_bottom_fx_tab.is_some());
 
         handle_mouse_with_persistence(
@@ -3899,7 +4025,10 @@ mod tests {
             }
             help_txt.push('\n');
         }
-        assert!(help_txt.contains("Ctrl + ← / →"), "help missing resize shortcut: {help_txt}");
+        assert!(
+            help_txt.contains("Ctrl + ← / →"),
+            "help missing resize shortcut: {help_txt}"
+        );
         // Fixed modal height scrolls Help cleanly via PageDown to reveal conversation shortcuts
         handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::PageDown), false);
         terminal
@@ -3922,7 +4051,10 @@ mod tests {
             }
             help_txt2.push('\n');
         }
-        assert!(help_txt2.contains("Shift+Enter"), "help missing newline shortcut: {help_txt2}");
+        assert!(
+            help_txt2.contains("Shift+Enter"),
+            "help missing newline shortcut: {help_txt2}"
+        );
 
         // Underlying sidebar click is blocked while Settings modal is open
         let prev_sel = app.selected_session;
@@ -4133,8 +4265,14 @@ mod tests {
         let settings_btn = app.hits.settings_btn.expect("settings_btn");
         let quit_btn = app.hits.quit_btn.expect("quit_btn");
         assert!(quit_btn.y < settings_btn.y);
-        assert_eq!(t160.backend().buffer()[(quit_btn.x + 1, quit_btn.y)].bg, app.theme.bg_panel);
-        assert_ne!(t160.backend().buffer()[(quit_btn.x + 1, quit_btn.y)].bg, app.theme.bg_surface);
+        assert_eq!(
+            t160.backend().buffer()[(quit_btn.x + 1, quit_btn.y)].bg,
+            app.theme.bg_panel
+        );
+        assert_ne!(
+            t160.backend().buffer()[(quit_btn.x + 1, quit_btn.y)].bg,
+            app.theme.bg_surface
+        );
 
         handle_mouse_with_persistence(
             &mut app,
@@ -4312,13 +4450,21 @@ mod tests {
 
         // 1. `/todo` and `/TODO:` in center composer work case-insensitively with zero backend turn (0 token cost)
         let msg_before = app.messages.len();
-        for ch in "/todo 完成验收测试以及超长文本自动换行显示检查看看能不能顺利折行到第二行".chars() {
+        for ch in "/todo 完成验收测试以及超长文本自动换行显示检查看看能不能顺利折行到第二行".chars()
+        {
             handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Char(ch)), false);
         }
         handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
         assert_eq!(app.todos.len(), 1);
-        assert!(!app.is_waiting_response(), "/todo must stay purely local with 0 backend call");
-        assert_eq!(app.messages.len(), msg_before, "/todo must not append chat turn");
+        assert!(
+            !app.is_waiting_response(),
+            "/todo must stay purely local with 0 backend call"
+        );
+        assert_eq!(
+            app.messages.len(),
+            msg_before,
+            "/todo must not append chat turn"
+        );
 
         for ch in "/TODO: 整理实验记录".chars() {
             handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Char(ch)), false);
@@ -4352,7 +4498,10 @@ mod tests {
         let wrapped_block: String = (0..3)
             .map(|dy| row_line(terminal.backend().buffer(), hit0.row_rect.y + dy, 38))
             .collect();
-        assert!(wrapped_block.contains("折行到第二行"), "wrapped={wrapped_block}");
+        assert!(
+            wrapped_block.contains("折行到第二行"),
+            "wrapped={wrapped_block}"
+        );
 
         // Mouse wheel scrolls down inside TODO panel
         handle_mouse_with_persistence(
@@ -4444,7 +4593,10 @@ mod tests {
 
         // 4. Bottom-left footer row renders Gregorian + Chinese Lunar date
         let footer = row_line(buf, 45, 60);
-        assert!(footer.contains("农历") && footer.contains("周"), "footer={footer}");
+        assert!(
+            footer.contains("农历") && footer.contains("周"),
+            "footer={footer}"
+        );
 
         // 5. Right-click TODO item opens TodoContextMenu and clicking "删除待办" deletes it
         let before_count = app.todos.len();
@@ -4567,7 +4719,10 @@ mod tests {
             let line = row_line(buf, y, 42);
             line.contains("并行任务A") && spin_chars.iter().any(|ch| line.contains(*ch))
         });
-        assert!(found_spinner, "expected running spinner on 并行任务A in sidebar");
+        assert!(
+            found_spinner,
+            "expected running spinner on 并行任务A in sidebar"
+        );
 
         // 3. Start a second concurrent turn on sess-b simultaneously
         let _tx_b = app.inject_mock_active_turn("sess-b", "编写测试B");
@@ -4635,7 +4790,8 @@ mod tests {
     }
 
     #[test]
-    fn bottom_footer_renders_pipe_separated_cpu_and_memory_and_session_switch_never_persists_in_test_mode() {
+    fn bottom_footer_renders_pipe_separated_cpu_and_memory_and_session_switch_never_persists_in_test_mode()
+     {
         let backend = TestBackend::new(160, 46);
         let mut terminal = Terminal::new(backend).expect("test terminal");
         let mut app = App::new();
@@ -4658,7 +4814,9 @@ mod tests {
             "footer={footer}"
         );
         assert!(
-            footer.trim_end().ends_with("tester.account@gmail.com  \u{F013}"),
+            footer
+                .trim_end()
+                .ends_with("tester.account@gmail.com  \u{F013}"),
             "expected right-aligned logged-in account followed by bracketless gear in bottom-right corner: {footer}"
         );
         let settings_hit = app.hits.settings_btn.expect("footer settings_btn hit zone");
@@ -4729,7 +4887,10 @@ mod tests {
             },
             false,
         );
-        assert_eq!(app.selected_session, 0, "right click must not change active session");
+        assert_eq!(
+            app.selected_session, 0,
+            "right click must not change active session"
+        );
         assert_eq!(app.active_session_title(), "公开会话Alpha");
         assert!(
             app.messages
@@ -4803,19 +4964,19 @@ mod tests {
             app.sidebar_search_query = InputBuffer::from_text(query);
             app.rebuild_sidebar_tree();
             assert!(
-                !app.sidebar_tree_rows.iter().any(|r| matches!(
-                    r,
-                    SidebarTreeRow::SessionLeaf { session_idx: 1, .. }
-                )),
+                !app.sidebar_tree_rows
+                    .iter()
+                    .any(|r| matches!(r, SidebarTreeRow::SessionLeaf { session_idx: 1, .. })),
                 "private session must not match search query {query:?}"
             );
         }
         app.sidebar_search_query = InputBuffer::from_text("公开");
         app.rebuild_sidebar_tree();
-        assert!(app.sidebar_tree_rows.iter().any(|r| matches!(
-            r,
-            SidebarTreeRow::SessionLeaf { session_idx: 0, .. }
-        )));
+        assert!(
+            app.sidebar_tree_rows
+                .iter()
+                .any(|r| matches!(r, SidebarTreeRow::SessionLeaf { session_idx: 0, .. }))
+        );
         app.clear_sidebar_search();
 
         // 4. Right-clicking private sess-b shows masked header "********" and clicking "关闭私密模式" restores original title
@@ -4880,10 +5041,11 @@ mod tests {
         app.sidebar_search_active = true;
         app.sidebar_search_query = InputBuffer::from_text("Beta");
         app.rebuild_sidebar_tree();
-        assert!(app.sidebar_tree_rows.iter().any(|r| matches!(
-            r,
-            SidebarTreeRow::SessionLeaf { session_idx: 1, .. }
-        )));
+        assert!(
+            app.sidebar_tree_rows
+                .iter()
+                .any(|r| matches!(r, SidebarTreeRow::SessionLeaf { session_idx: 1, .. }))
+        );
         app.clear_sidebar_search();
 
         // 5. Right-clicking workspace header toggles workspace-level Private Mode on ALL sessions inside it
@@ -5055,7 +5217,10 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n");
             for sym in forbidden {
-                assert!(!txt.contains(sym), "context menu leaked symbol {sym:?}:\n{txt}");
+                assert!(
+                    !txt.contains(sym),
+                    "context menu leaked symbol {sym:?}:\n{txt}"
+                );
             }
             for item in expected {
                 assert!(txt.contains(item), "missing menu item {item:?}:\n{txt}");
@@ -5067,7 +5232,13 @@ mod tests {
         assert_menu_pure(
             &terminal,
             &app,
-            &["新增会话", "打开对应目录", "在此打开终端", "开启私密模式", "添加新工作区"],
+            &[
+                "新增会话",
+                "打开对应目录",
+                "在此打开终端",
+                "开启私密模式",
+                "添加新工作区",
+            ],
         );
         app.close_modal();
 
@@ -5176,10 +5347,16 @@ mod tests {
 
         handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Up), false);
         assert_eq!(app.selected_session, 0);
-        assert_eq!(app.input.text.chars().nth(app.input.char_cursor), Some('\n')); // end of row 0
+        assert_eq!(
+            app.input.text.chars().nth(app.input.char_cursor),
+            Some('\n')
+        ); // end of row 0
 
         handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Left), false);
-        assert_eq!(app.input.text.chars().nth(app.input.char_cursor), Some('好'));
+        assert_eq!(
+            app.input.text.chars().nth(app.input.char_cursor),
+            Some('好')
+        );
         handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Down), false);
         handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Down), false);
         handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Right), false);
@@ -5227,7 +5404,10 @@ mod tests {
         );
         assert!(!app.sidebar_search_active);
         assert_eq!(app.input.char_cursor, 3);
-        assert_eq!(app.input.text.chars().nth(app.input.char_cursor), Some('你'));
+        assert_eq!(
+            app.input.text.chars().nth(app.input.char_cursor),
+            Some('你')
+        );
 
         // Clicking right half of '你' (rel_col = 7) in Insert mode moves after '你' (index 4 = '好')
         handle_mouse_with_persistence(
@@ -5241,7 +5421,10 @@ mod tests {
             false,
         );
         assert_eq!(app.input.char_cursor, 4);
-        assert_eq!(app.input.text.chars().nth(app.input.char_cursor), Some('好'));
+        assert_eq!(
+            app.input.text.chars().nth(app.input.char_cursor),
+            Some('好')
+        );
 
         // Clicking past end of row 1 places cursor right before second '\n' (index 11)
         handle_mouse_with_persistence(
@@ -5255,7 +5438,10 @@ mod tests {
             false,
         );
         assert_eq!(app.input.char_cursor, 11);
-        assert_eq!(app.input.text.chars().nth(app.input.char_cursor), Some('\n'));
+        assert_eq!(
+            app.input.text.chars().nth(app.input.char_cursor),
+            Some('\n')
+        );
 
         // 4. Insert key toggles Overwrite (OVR) vs Insert (INS) mode + block cursor rendering
         assert!(!app.overwrite_mode);
@@ -5584,7 +5770,11 @@ mod tests {
             .hits
             .token_stats_panel_rect
             .expect("token_stats_panel_rect");
-        let stats_hdr = row_line(terminal.backend().buffer(), stats_panel.y, stats_panel.right());
+        let stats_hdr = row_line(
+            terminal.backend().buffer(),
+            stats_panel.y,
+            stats_panel.right(),
+        );
         assert!(
             stats_hdr.contains("热力")
                 && stats_hdr.contains("当前")
@@ -5599,16 +5789,37 @@ mod tests {
             .join("\n");
         let cur_ym_label = format!("{cur_y:04}年{cur_m:02}月");
         let prev_ym_label = format!("{prev_y:04}年{prev_m:02}月");
-        assert!(heatmap_body.contains("一  二  三  四  五  六  日"), "heatmap={heatmap_body}");
+        assert!(
+            heatmap_body.contains("一  二  三  四  五  六  日"),
+            "heatmap={heatmap_body}"
+        );
         assert!(heatmap_body.contains("■"), "heatmap={heatmap_body}");
-        assert!(heatmap_body.contains(&cur_ym_label), "heatmap={heatmap_body}");
-        assert!(!heatmap_body.contains("少"), "legend must be removed: {heatmap_body}");
-        assert!(!heatmap_body.contains("峰值"), "peak must be removed: {heatmap_body}");
-        assert!(!heatmap_body.contains("累计"), "cumulative must be removed: {heatmap_body}");
+        assert!(
+            heatmap_body.contains(&cur_ym_label),
+            "heatmap={heatmap_body}"
+        );
+        assert!(
+            !heatmap_body.contains("少"),
+            "legend must be removed: {heatmap_body}"
+        );
+        assert!(
+            !heatmap_body.contains("峰值"),
+            "peak must be removed: {heatmap_body}"
+        );
+        assert!(
+            !heatmap_body.contains("累计"),
+            "cumulative must be removed: {heatmap_body}"
+        );
 
         // Clicking `[ ◂ ]` switches to the earliest recorded month and clamps there; `[ ▸ ]` returns
-        let prev_btn = app.hits.heatmap_prev_month_btn.expect("heatmap_prev_month_btn");
-        let next_btn = app.hits.heatmap_next_month_btn.expect("heatmap_next_month_btn");
+        let prev_btn = app
+            .hits
+            .heatmap_prev_month_btn
+            .expect("heatmap_prev_month_btn");
+        let next_btn = app
+            .hits
+            .heatmap_next_month_btn
+            .expect("heatmap_next_month_btn");
         handle_mouse_with_persistence(
             &mut app,
             MouseEvent {
@@ -5800,9 +6011,18 @@ mod tests {
             .map(|y| row_line(terminal.backend().buffer(), y, stats_panel.right()))
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(scrolled_joined.contains("公开会话"), "scrolled={scrolled_joined}");
-        assert!(scrolled_joined.contains("****"), "private session must be masked: {scrolled_joined}");
-        assert!(!scrolled_joined.contains("私密项目"), "private session leaked: {scrolled_joined}");
+        assert!(
+            scrolled_joined.contains("公开会话"),
+            "scrolled={scrolled_joined}"
+        );
+        assert!(
+            scrolled_joined.contains("****"),
+            "private session must be masked: {scrolled_joined}"
+        );
+        assert!(
+            !scrolled_joined.contains("私密项目"),
+            "private session leaked: {scrolled_joined}"
+        );
 
         // 3. Click `TODO` tab -> switches cleanly back
         let todo_tab = app.hits.left_bottom_todo_tab.expect("todo tab rect");
@@ -5990,7 +6210,10 @@ mod tests {
         app.transcript_pending = false;
 
         terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let fx_tab = app.hits.left_bottom_fx_tab.expect("left_bottom_fx_tab hit rect");
+        let fx_tab = app
+            .hits
+            .left_bottom_fx_tab
+            .expect("left_bottom_fx_tab hit rect");
         handle_mouse_with_persistence(
             &mut app,
             MouseEvent {
@@ -6028,20 +6251,8 @@ mod tests {
             .join("\n");
 
         for expected in [
-            "汇率",
-            "¥100",
-            "[⇄ ]",
-            "[↻]",
-            "US $",
-            "14.97",
-            "JP ¥",
-            "2,390",
-            "AU $",
-            "22.22",
-            "TR ₺",
-            "751.9",
-            "AR $",
-            "23,201",
+            "汇率", "¥100", "[⇄ ]", "[↻]", "US $", "14.97", "JP ¥", "2,390", "AU $", "22.22",
+            "TR ₺", "751.9", "AR $", "23,201",
         ] {
             assert!(
                 panel_text.contains(expected),
@@ -6087,7 +6298,9 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        for expected in ["100=¥", "[⇄ ]", "[↻]", "¥667.9", "¥4.18", "¥450.1", "¥13.30", "¥0.431"] {
+        for expected in [
+            "100=¥", "[⇄ ]", "[↻]", "¥667.9", "¥4.18", "¥450.1", "¥13.30", "¥0.431",
+        ] {
             assert!(
                 inv_interior.contains(expected),
                 "missing inverted '{expected}':\n{inv_interior}"
@@ -6126,8 +6339,15 @@ mod tests {
             },
             false,
         );
-        let toast_msg = app.copy_toast.as_ref().map(|(_, s)| s.as_str()).unwrap_or("");
-        assert!(toast_msg.contains("已刷新 ¥100 基准汇率"), "toast={toast_msg}");
+        let toast_msg = app
+            .copy_toast
+            .as_ref()
+            .map(|(_, s)| s.as_str())
+            .unwrap_or("");
+        assert!(
+            toast_msg.contains("已刷新 ¥100 基准汇率"),
+            "toast={toast_msg}"
+        );
     }
 
     #[test]
@@ -6150,22 +6370,23 @@ mod tests {
         }
         app.input = InputBuffer::default();
 
-        let read_row = |buf: &ratatui::buffer::Buffer, y: u16, x_start: u16, x_end: u16| -> String {
-            let mut s = String::new();
-            let mut skip_next = false;
-            for x in x_start..x_end {
-                if skip_next {
-                    skip_next = false;
-                    continue;
+        let read_row =
+            |buf: &ratatui::buffer::Buffer, y: u16, x_start: u16, x_end: u16| -> String {
+                let mut s = String::new();
+                let mut skip_next = false;
+                for x in x_start..x_end {
+                    if skip_next {
+                        skip_next = false;
+                        continue;
+                    }
+                    let sym = buf[(x, y)].symbol();
+                    s.push_str(sym);
+                    if unicode_width::UnicodeWidthStr::width(sym) > 1 {
+                        skip_next = true;
+                    }
                 }
-                let sym = buf[(x, y)].symbol();
-                s.push_str(sym);
-                if unicode_width::UnicodeWidthStr::width(sym) > 1 {
-                    skip_next = true;
-                }
-            }
-            s
-        };
+                s
+            };
 
         // 2. Settings modal displays local `agy v1.5.13` badge and clickable `[↻ 更新]` button across tabs
         app.open_settings_modal();
@@ -6174,7 +6395,12 @@ mod tests {
             .expect("settings modal draw");
         let picker = app.hits.center_modal_area.expect("center_modal_area");
         assert_eq!(picker.width, 82);
-        let tab_row = read_row(terminal.backend().buffer(), picker.y + 1, picker.x, picker.right());
+        let tab_row = read_row(
+            terminal.backend().buffer(),
+            picker.y + 1,
+            picker.x,
+            picker.right(),
+        );
         assert!(
             tab_row.contains("agy v1.5.13") && tab_row.contains("[↻ 更新]"),
             "expected agy version + update button in settings tab row: {tab_row}"
@@ -6195,7 +6421,11 @@ mod tests {
             },
             false,
         );
-        let toast_msg = app.copy_toast.as_ref().map(|(_, s)| s.as_str()).unwrap_or("");
+        let toast_msg = app
+            .copy_toast
+            .as_ref()
+            .map(|(_, s)| s.as_str())
+            .unwrap_or("");
         assert!(
             toast_msg.contains("已触发 agy 更新检查"),
             "unexpected toast: {toast_msg}"
@@ -6206,7 +6436,12 @@ mod tests {
         terminal
             .draw(|frame| ui::render(frame, &mut app))
             .expect("settings modal in-flight draw");
-        let busy_row = read_row(terminal.backend().buffer(), picker.y + 1, picker.x, picker.right());
+        let busy_row = read_row(
+            terminal.backend().buffer(),
+            picker.y + 1,
+            picker.x,
+            picker.right(),
+        );
         assert!(
             busy_row.contains("[↻ 更新中]"),
             "expected in-flight label: {busy_row}"
@@ -6222,12 +6457,9 @@ mod tests {
         });
         assert!(!app.agy_update_in_flight);
         assert_eq!(app.agy_version.as_deref(), Some("1.5.14"));
-        assert!(
-            app.messages
-                .last()
-                .is_some_and(|m| m.role == crate::app::MessageRole::System
-                    && m.content.contains("v1.5.14"))
-        );
+        assert!(app.messages.last().is_some_and(
+            |m| m.role == crate::app::MessageRole::System && m.content.contains("v1.5.14")
+        ));
     }
 
     #[test]
@@ -6331,7 +6563,11 @@ mod tests {
             },
             false,
         );
-        let cli_toast = app.copy_toast.as_ref().map(|(_, s)| s.as_str()).unwrap_or("");
+        let cli_toast = app
+            .copy_toast
+            .as_ref()
+            .map(|(_, s)| s.as_str())
+            .unwrap_or("");
         assert!(
             cli_toast.contains("已在默认终端打开 CLI"),
             "expected CLI launch toast, got: {cli_toast}"
@@ -6370,7 +6606,10 @@ mod tests {
         assert_eq!(app.ui_settings.font_size, 14);
         terminal.draw(|f| ui::render(f, &mut app)).unwrap();
         let slider_mid = row_line(terminal.backend().buffer(), track.y, track.right() + 6);
-        assert!(slider_mid.contains("14pt"), "expected 14pt thumb: {slider_mid}");
+        assert!(
+            slider_mid.contains("14pt"),
+            "expected 14pt thumb: {slider_mid}"
+        );
 
         handle_mouse_with_persistence(
             &mut app,
@@ -6480,7 +6719,10 @@ mod tests {
         app.input = InputBuffer::default();
 
         // 2. Start a mock running main turn, then ask `/btw` mid-turn without interrupting or mutating chat
-        let sid = app.active_session().map(|s| s.id.clone()).unwrap_or_default();
+        let sid = app
+            .active_session()
+            .map(|s| s.id.clone())
+            .unwrap_or_default();
         let _tx = app.inject_mock_active_turn(&sid, "正在运行的主任务");
         assert!(app.is_waiting_response());
         let msg_count_before = app.messages.len();
@@ -6499,7 +6741,10 @@ mod tests {
             .expect("render /btw right-bottom pull-out card");
         let full_right_panel = app.hits.right_panel_rect.expect("right_panel_rect");
         let drawer_rect = app.hits.btw_drawer_rect.expect("btw_drawer_rect");
-        assert!(drawer_rect.x >= 120, "drawer must be in right column: {drawer_rect:?}");
+        assert!(
+            drawer_rect.x >= 120,
+            "drawer must be in right column: {drawer_rect:?}"
+        );
         assert!(
             drawer_rect.y >= full_right_panel.bottom(),
             "drawer must sit below outline/files card: {drawer_rect:?} vs {full_right_panel:?}"
@@ -6569,7 +6814,10 @@ mod tests {
         assert!(app.btw_drawer.is_none());
         terminal.draw(|f| ui::render(f, &mut app)).unwrap();
         assert!(app.hits.btw_drawer_rect.is_none());
-        let restored_right_panel = app.hits.right_panel_rect.expect("restored right_panel_rect");
+        let restored_right_panel = app
+            .hits
+            .right_panel_rect
+            .expect("restored right_panel_rect");
         assert!(restored_right_panel.height > full_right_panel.height);
 
         app.last_copied_text = None;
@@ -6880,8 +7128,14 @@ mod tests {
 
         terminal.draw(|f| ui::render(f, &mut app)).unwrap();
         let buf = terminal.backend().buffer();
-        assert_eq!(buf[(ed_rect.x + 2 + 2, ed_rect.y)].bg, app.theme.selection_bg);
-        assert_eq!(buf[(ed_rect.x + 2 + 6, ed_rect.y)].bg, app.theme.selection_bg);
+        assert_eq!(
+            buf[(ed_rect.x + 2 + 2, ed_rect.y)].bg,
+            app.theme.selection_bg
+        );
+        assert_eq!(
+            buf[(ed_rect.x + 2 + 6, ed_rect.y)].bg,
+            app.theme.selection_bg
+        );
         assert_ne!(buf[(ed_rect.x + 2, ed_rect.y)].bg, app.theme.selection_bg);
 
         // 2. Ctrl+C copies ONLY the selected substring; Event::Paste replaces selection
@@ -6901,7 +7155,10 @@ mod tests {
             KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
             false,
         );
-        assert_eq!(app.composer_selected_text().as_deref(), Some("你XYZld\n第二行XY"));
+        assert_eq!(
+            app.composer_selected_text().as_deref(),
+            Some("你XYZld\n第二行XY")
+        );
         app.last_copied_text = Some("全新粘贴".into());
         handle_key_with_persistence(
             &mut app,
@@ -6982,7 +7239,9 @@ mod tests {
 
         // 5. Heatmap weekday headers (`一..日`) and every `■` square share exact x columns!
         // Pin a completed historical month (`2026-01`) so the assertion is deterministic on days 1..=27 of any month.
-        app.token_usage.daily_totals.insert("2026-01-15".to_string(), 120_000);
+        app.token_usage
+            .daily_totals
+            .insert("2026-01-15".to_string(), 120_000);
         app.heatmap_month = Some((2026, 1));
         app.token_stats_tab = crate::app::TokenStatsTab::Heatmap;
         terminal.draw(|f| ui::render(f, &mut app)).unwrap();
@@ -7023,7 +7282,10 @@ mod tests {
                 }
             }
         }
-        assert!(square_count >= 28, "expected full month of squares, got {square_count}");
+        assert!(
+            square_count >= 28,
+            "expected full month of squares, got {square_count}"
+        );
     }
 
     #[test]
@@ -7063,7 +7325,9 @@ mod tests {
             "# Global Rules\n\n## 规范一：音频转写\n- **第一条规范**：禁止硬编码密钥。\n\n",
         );
         for i in 1..=35 {
-            rules_md.push_str(&format!("- 扩展规则条目 #{i}：确保单节长文档也支持滚动。\n"));
+            rules_md.push_str(&format!(
+                "- 扩展规则条目 #{i}：确保单节长文档也支持滚动。\n"
+            ));
         }
         rules_md.push_str("\n## 规范二：工程归档\n- KDENLIVE_UNIQUE_MARKER 工程归档路径。\n\n## 规范三：字体规范\n- 霞鹜文楷等宽。\n");
         std::fs::write(cfg_dir.join("GEMINI.md"), &rules_md).unwrap();
@@ -7214,9 +7478,16 @@ mod tests {
             },
             false,
         );
-        assert!(app.active_copy_toast().is_some_and(|t| t.contains("GEMINI.md")));
+        assert!(
+            app.active_copy_toast()
+                .is_some_and(|t| t.contains("GEMINI.md"))
+        );
 
-        std::fs::write(cfg_dir.join("GEMINI.md"), "# Rules\n\n## 刷新后章节\n- 全新条款已生效。\n").unwrap();
+        std::fs::write(
+            cfg_dir.join("GEMINI.md"),
+            "# Rules\n\n## 刷新后章节\n- 全新条款已生效。\n",
+        )
+        .unwrap();
         let refresh_btn = app.hits.modal_secondary_btn.expect("refresh btn");
         handle_mouse_with_persistence(
             &mut app,
@@ -7386,7 +7657,10 @@ mod tests {
             },
             false,
         );
-        assert!(app.active_copy_toast().is_some_and(|t| t.contains("skills")));
+        assert!(
+            app.active_copy_toast()
+                .is_some_and(|t| t.contains("skills"))
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -7474,7 +7748,10 @@ mod tests {
             },
             false,
         );
-        assert!(matches!(app.modal, ModalState::EditOutlineItem { turn_idx: 1, .. }));
+        assert!(matches!(
+            app.modal,
+            ModalState::EditOutlineItem { turn_idx: 1, .. }
+        ));
         if let ModalState::EditOutlineItem { input, .. } = &mut app.modal {
             input.text = "自定义大纲标题A".into();
             input.char_cursor = input.text.chars().count();
@@ -7864,7 +8141,9 @@ mod tests {
                 assert!(items.contains(&ArchiveMoveTarget::CreateNewFolder));
                 items
                     .iter()
-                    .position(|t| matches!(t, ArchiveMoveTarget::ExistingFolder(f) if f == "项目归档"))
+                    .position(
+                        |t| matches!(t, ArchiveMoveTarget::ExistingFolder(f) if f == "项目归档"),
+                    )
                     .expect("ExistingFolder 项目归档")
             }
             other => panic!("expected MoveArchiveSessionMenu, got {other:?}"),
@@ -7882,7 +8161,9 @@ mod tests {
             false,
         );
         assert_eq!(
-            app.archived_session_folders.get("sess-b").map(String::as_str),
+            app.archived_session_folders
+                .get("sess-b")
+                .map(String::as_str),
             Some("项目归档")
         );
 
@@ -7905,15 +8186,11 @@ mod tests {
             false,
         );
         assert!(app.collapsed_archive_folders.contains("项目归档"));
-        assert!(!app.archive_tree_rows.iter().any(|r| {
-            matches!(
-                r,
-                ArchiveTreeRow::SessionLeaf {
-                    session_idx: 1,
-                    ..
-                }
-            )
-        }));
+        assert!(
+            !app.archive_tree_rows
+                .iter()
+                .any(|r| { matches!(r, ArchiveTreeRow::SessionLeaf { session_idx: 1, .. }) })
+        );
         handle_mouse_with_persistence(
             &mut app,
             MouseEvent {
@@ -8004,7 +8281,9 @@ mod tests {
         }
         handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
         assert_eq!(
-            app.archived_session_folders.get("sess-c").map(String::as_str),
+            app.archived_session_folders
+                .get("sess-c")
+                .map(String::as_str),
             Some("重要客户")
         );
 
@@ -8117,7 +8396,9 @@ mod tests {
         assert!(app.archive_folders.contains(&"VIP客户".to_string()));
         assert!(!app.archive_folders.contains(&"重要客户".to_string()));
         assert_eq!(
-            app.archived_session_folders.get("sess-c").map(String::as_str),
+            app.archived_session_folders
+                .get("sess-c")
+                .map(String::as_str),
             Some("VIP客户")
         );
 
@@ -8165,7 +8446,9 @@ mod tests {
         // 9. Moving into folder then unarchiving cleans up folder mapping
         assert!(app.move_archived_session_to_folder("sess-c", Some("项目归档"), false));
         assert_eq!(
-            app.archived_session_folders.get("sess-c").map(String::as_str),
+            app.archived_session_folders
+                .get("sess-c")
+                .map(String::as_str),
             Some("项目归档")
         );
         assert!(!app.toggle_archive_session("sess-c", false));
@@ -8236,7 +8519,10 @@ mod tests {
         for x in sb.x..sb.right() {
             bg_row_txt.push_str(terminal.backend().buffer()[(x, sb.y + 2)].symbol());
         }
-        assert!(bg_row_txt.contains("[?]"), "expected [?] badge on background row: {bg_row_txt:?}");
+        assert!(
+            bg_row_txt.contains("[?]"),
+            "expected [?] badge on background row: {bg_row_txt:?}"
+        );
 
         // 2. Foreground multi-question (single-select + multi-select with custom input) opens modal immediately
         let (fg_reply_tx, fg_reply_rx) = mpsc::channel::<AskBridgeResponse>();
@@ -8359,7 +8645,10 @@ mod tests {
         assert!(footer.contains(" \u{F013} "), "footer={footer}");
         assert!(!footer.contains("[ \u{F013} ]"), "footer={footer}");
         assert_eq!(buf[(settings_btn.x, settings_btn.y)].symbol(), " ");
-        assert_eq!(buf[(settings_btn.x + 1, settings_btn.y)].symbol(), "\u{F013}");
+        assert_eq!(
+            buf[(settings_btn.x + 1, settings_btn.y)].symbol(),
+            "\u{F013}"
+        );
         assert_eq!(buf[(settings_btn.x + 2, settings_btn.y)].symbol(), " ");
         assert_eq!(
             buf[(settings_btn.x + 1, settings_btn.y)].fg,
@@ -8496,7 +8785,10 @@ mod tests {
             },
             false,
         );
-        assert!(matches!(app.modal, ModalState::SidebarFilterMenu { selected: 0, .. }));
+        assert!(matches!(
+            app.modal,
+            ModalState::SidebarFilterMenu { selected: 0, .. }
+        ));
         terminal.draw(|f| ui::render(f, &mut app)).unwrap();
         let menu_screen: String = {
             let b = terminal.backend().buffer();
@@ -8618,7 +8910,10 @@ mod tests {
         let f_btn = app.hits.sidebar_filter_btn.unwrap();
         assert_eq!(work_buf[(f_btn.x + 1, f_btn.y)].bg, app.theme.accent_brand);
         let fold_btn = app.hits.toggle_all_workspaces_btn.unwrap();
-        assert_eq!(work_buf[(fold_btn.x + 1, fold_btn.y)].fg, app.theme.fg_muted);
+        assert_eq!(
+            work_buf[(fold_btn.x + 1, fold_btn.y)].fg,
+            app.theme.fg_muted
+        );
         let clear_btn = app.hits.sidebar_filter_clear_btn.expect("filter clear [×]");
         let banner = row_line(work_buf, clear_btn.y, 38);
         assert!(
@@ -8633,7 +8928,9 @@ mod tests {
             .sidebar_tree_rows
             .iter()
             .map(|r| match r {
-                SidebarTreeRow::FlatSession { session_idx, .. } => app.sessions[*session_idx].id.as_str(),
+                SidebarTreeRow::FlatSession { session_idx, .. } => {
+                    app.sessions[*session_idx].id.as_str()
+                }
                 other => panic!("expected FlatSession, got {other:?}"),
             })
             .collect();
@@ -8642,10 +8939,16 @@ mod tests {
             vec!["s-ws2-ext", "s-ws1-run", "s-ws2-ask", "s-ws1-old"]
         );
         // Private workspace badge is masked as asterisks (9 chars for "ws-secret")
-        if let SidebarTreeRow::FlatSession { workspace_badge, .. } = &app.sidebar_tree_rows[0] {
+        if let SidebarTreeRow::FlatSession {
+            workspace_badge, ..
+        } = &app.sidebar_tree_rows[0]
+        {
             assert_eq!(workspace_badge, "*********");
         }
-        if let SidebarTreeRow::FlatSession { workspace_badge, .. } = &app.sidebar_tree_rows[1] {
+        if let SidebarTreeRow::FlatSession {
+            workspace_badge, ..
+        } = &app.sidebar_tree_rows[1]
+        {
             assert_eq!(workspace_badge, "ws-alpha");
         }
 
@@ -8761,7 +9064,7 @@ mod tests {
 
     #[test]
     fn center_chat_top_border_renders_waiting_working_idle_status_and_truncates_long_title_with_toast()
-    {
+     {
         use crate::sessions::{
             AgentQuestionItem, AskBridgeRequest, IncomingAgentQuestion, SessionItem,
         };
@@ -8994,17 +9297,26 @@ mod tests {
 
         let pool_old_y = find_tree_row_y(&app, 1);
         let pool_old_row = row_line(buf, pool_old_y, 38);
-        assert!(pool_old_row.contains("\u{F035B} "), "pool_old_row={pool_old_row}");
+        assert!(
+            pool_old_row.contains("\u{F035B} "),
+            "pool_old_row={pool_old_row}"
+        );
         let chip_x = (sb.x..sb.right())
             .find(|&x| buf[(x, pool_old_y)].symbol() == "\u{F035B}")
             .expect("chip icon cell");
         assert_eq!(buf[(chip_x, pool_old_y)].fg, app.theme.accent_soft);
 
         let running_row = row_line(buf, find_tree_row_y(&app, 3), 38);
-        assert!(!running_row.contains('\u{F035B}'), "running must not stack chip: {running_row}");
+        assert!(
+            !running_row.contains('\u{F035B}'),
+            "running must not stack chip: {running_row}"
+        );
         let question_row = row_line(buf, find_tree_row_y(&app, 4), 38);
         assert!(question_row.contains("[?] "), "question_row={question_row}");
-        assert!(!question_row.contains('\u{F035B}'), "question must not stack chip: {question_row}");
+        assert!(
+            !question_row.contains('\u{F035B}'),
+            "question must not stack chip: {question_row}"
+        );
 
         // 2. Click `[󰈲]` -> 4-item dropdown menu with accurate live counts (`内存常驻 (4)`)
         let f_btn = app.hits.sidebar_filter_btn.expect("filter btn");
@@ -9033,7 +9345,10 @@ mod tests {
 
         // Click item 2 (`内存常驻`)
         let menu_inner = app.hits.context_menu_items_inner.expect("menu inner");
-        assert_eq!(menu_inner.height, 4, "dropdown must show all 4 filter items");
+        assert_eq!(
+            menu_inner.height, 4,
+            "dropdown must show all 4 filter items"
+        );
         handle_mouse_with_persistence(
             &mut app,
             MouseEvent {
@@ -9057,7 +9372,10 @@ mod tests {
                 other => panic!("expected FlatSession, got {other:?}"),
             })
             .collect();
-        assert_eq!(res_ids, vec!["s-question", "s-running", "s-pool-new", "s-pool-old"]);
+        assert_eq!(
+            res_ids,
+            vec!["s-question", "s-running", "s-pool-new", "s-pool-old"]
+        );
 
         terminal.draw(|f| ui::render(f, &mut app)).unwrap();
         let res_buf = terminal.backend().buffer();
@@ -9191,5 +9509,436 @@ mod tests {
             false,
         );
         assert_eq!(app.sidebar_filter, SidebarSessionFilter::All);
+    }
+
+    fn collect_rs_files_recursively(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+            paths.sort();
+            for path in paths {
+                if path.is_dir() {
+                    collect_rs_files_recursively(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+    }
+
+    fn prod_lines_before_mod_tests(content: &str) -> Vec<(usize, &str)> {
+        let mut out = Vec::new();
+        for (idx, line) in content.lines().enumerate() {
+            if line.trim_start().starts_with("mod tests") {
+                break;
+            }
+            out.push((idx + 1, line));
+        }
+        out
+    }
+
+    #[test]
+    fn chat_render_cache_invalidates_across_same_index_sessions_and_streaming_edits() {
+        let mut app = App::new();
+        app.live_backend = false;
+        app.sessions = vec![
+            sessions::SessionItem {
+                id: "sess-alpha".into(),
+                title: "Alpha".into(),
+                workspace: "/tmp/ws".into(),
+                updated_at: "2026-12-06 12:00".into(),
+                preview: "hello alpha".into(),
+            },
+            sessions::SessionItem {
+                id: "sess-beta".into(),
+                title: "Beta".into(),
+                workspace: "/tmp/ws".into(),
+                updated_at: "2026-12-06 11:00".into(),
+                preview: "hello beta".into(),
+            },
+        ];
+        app.selected_session = 0;
+        app.messages = vec![app::ChatMessage {
+            role: app::MessageRole::Assistant,
+            timestamp: "2026-12-06 12:00".into(),
+            thinking: None,
+            content: "UNIQUE_ALPHA_BODY".into(),
+        }];
+        app.invalidate_chat_cache();
+
+        let backend = TestBackend::new(160, 42);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let frame1 = {
+            let b = terminal.backend().buffer();
+            (0..b.area.height)
+                .map(|y| row_line(b, y, b.area.width))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(frame1.contains("UNIQUE_ALPHA_BODY"));
+
+        // Swap index 0 to a different session_id with identical message count WITHOUT calling invalidate_chat_cache()
+        app.sessions.swap(0, 1);
+        app.messages = vec![app::ChatMessage {
+            role: app::MessageRole::Assistant,
+            timestamp: "2026-12-06 11:00".into(),
+            thinking: None,
+            content: "UNIQUE_BETA_BODY".into(),
+        }];
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let frame2 = {
+            let b = terminal.backend().buffer();
+            (0..b.area.height)
+                .map(|y| row_line(b, y, b.area.width))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(
+            frame2.contains("UNIQUE_BETA_BODY") && !frame2.contains("UNIQUE_ALPHA_BODY"),
+            "ChatRenderCache must auto-invalidate when session_id changes at same index"
+        );
+
+        // Mutate last message content length in place WITHOUT invalidating cache manually
+        app.messages[0].content.push_str(" STREAM_DELTA_42");
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let frame3 = {
+            let b = terminal.backend().buffer();
+            (0..b.area.height)
+                .map(|y| row_line(b, y, b.area.width))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(
+            frame3.contains("STREAM_DELTA_42"),
+            "ChatRenderCache must auto-invalidate when last message length grows"
+        );
+
+        // Toggling private mode must also invalidate cached key automatically
+        let prev_key = app.chat_cache.key.clone();
+        app.private_session_ids.insert("sess-beta".into());
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        assert_ne!(app.chat_cache.key, prev_key);
+    }
+
+    #[test]
+    fn concurrent_same_session_ask_questions_queue_fifo_and_cancel_drains_all() {
+        let mut app = App::new();
+        app.live_backend = false;
+        app.sessions = vec![sessions::SessionItem {
+            id: "sess-ask-fifo".into(),
+            title: "Ask FIFO".into(),
+            workspace: "/tmp/ws".into(),
+            updated_at: "2026-12-06 12:00".into(),
+            preview: String::new(),
+        }];
+        app.selected_session = 0;
+        app.rebuild_sidebar_tree();
+        let sid = app.active_session().unwrap().id.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.attach_ask_question_rx(rx);
+
+        let (reply_tx1, reply_rx1) = std::sync::mpsc::channel();
+        let (reply_tx2, reply_rx2) = std::sync::mpsc::channel();
+        tx.send(sessions::IncomingAgentQuestion {
+            request: sessions::AskBridgeRequest {
+                request_id: "req-1".into(),
+                session_id: sid.clone(),
+                conversation_id: sid.clone(),
+                questions: vec![sessions::AgentQuestionItem {
+                    question: "问题一：选择方案？".into(),
+                    options: vec!["方案 A".into(), "方案 B".into()],
+                    is_multi_select: false,
+                }],
+            },
+            reply_tx: reply_tx1,
+        })
+        .unwrap();
+        tx.send(sessions::IncomingAgentQuestion {
+            request: sessions::AskBridgeRequest {
+                request_id: "req-2".into(),
+                session_id: sid.clone(),
+                conversation_id: sid.clone(),
+                questions: vec![sessions::AgentQuestionItem {
+                    question: "问题二：确认发布？".into(),
+                    options: vec!["立刻发布".into(), "稍后".into()],
+                    is_multi_select: false,
+                }],
+            },
+            reply_tx: reply_tx2,
+        })
+        .unwrap();
+
+        app.poll_incoming_agent_questions();
+        assert_eq!(app.pending_question_count_for_session(&sid), 2);
+        // Q1 must NOT have been cancelled by Q2 arriving
+        assert!(reply_rx1.try_recv().is_err());
+        assert!(matches!(
+            &app.modal,
+            app::ModalState::AgentQuestion { session_key } if session_key == &sid
+        ));
+
+        let backend = TestBackend::new(160, 42);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let screen_q1 = {
+            let b = terminal.backend().buffer();
+            (0..b.area.height)
+                .map(|y| row_line(b, y, b.area.width))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(screen_q1.contains("(+1 待答)"));
+        assert!(screen_q1.contains("问题一：选择方案？"));
+
+        // Confirm Q1 -> delivers Q1 answer and seamlessly shows Q2
+        assert!(app.agent_question_confirm_or_advance());
+        let resp1 = reply_rx1.try_recv().expect("Q1 reply delivered");
+        assert!(!resp1.cancelled);
+        assert_eq!(resp1.answers[0].selected, vec!["方案 A".to_string()]);
+        assert_eq!(app.pending_question_count_for_session(&sid), 1);
+        assert!(matches!(
+            &app.modal,
+            app::ModalState::AgentQuestion { session_key } if session_key == &sid
+        ));
+
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let screen_q2 = {
+            let b = terminal.backend().buffer();
+            (0..b.area.height)
+                .map(|y| row_line(b, y, b.area.width))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(screen_q2.contains("问题二：确认发布？"));
+
+        // Confirm Q2 -> delivers Q2 answer and closes modal
+        assert!(app.agent_question_confirm_or_advance());
+        let resp2 = reply_rx2.try_recv().expect("Q2 reply delivered");
+        assert!(!resp2.cancelled);
+        assert_eq!(resp2.answers[0].selected, vec!["立刻发布".to_string()]);
+        assert_eq!(app.pending_question_count_for_session(&sid), 0);
+        assert!(matches!(app.modal, app::ModalState::None));
+
+        // Enqueue 2 more questions and verify cancel_pending_question_for_session cancels ALL
+        let (c_tx1, c_rx1) = std::sync::mpsc::channel();
+        let (c_tx2, c_rx2) = std::sync::mpsc::channel();
+        for (req_id, rtx) in [("req-3", c_tx1), ("req-4", c_tx2)] {
+            tx.send(sessions::IncomingAgentQuestion {
+                request: sessions::AskBridgeRequest {
+                    request_id: req_id.into(),
+                    session_id: sid.clone(),
+                    conversation_id: sid.clone(),
+                    questions: vec![sessions::AgentQuestionItem {
+                        question: format!("问题 {req_id}"),
+                        options: vec!["是".into()],
+                        is_multi_select: false,
+                    }],
+                },
+                reply_tx: rtx,
+            })
+            .unwrap();
+        }
+        app.poll_incoming_agent_questions();
+        assert_eq!(app.pending_question_count_for_session(&sid), 2);
+        app.cancel_pending_question_for_session(&sid);
+        assert_eq!(app.pending_question_count_for_session(&sid), 0);
+        assert!(matches!(app.modal, app::ModalState::None));
+        assert!(c_rx1.try_recv().expect("req-3 cancelled").cancelled);
+        assert!(c_rx2.try_recv().expect("req-4 cancelled").cancelled);
+    }
+
+    #[test]
+    fn lint_no_unpadded_ambiguous_glyphs_in_brackets() {
+        const AMBIG_GLYPHS: &[char] = &['□', '⧉', '⇄', '↗', '▼', '▶', '◀', '■', '●', '◆'];
+        let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut rs_files = Vec::new();
+        collect_rs_files_recursively(&src_root, &mut rs_files);
+        assert!(!rs_files.is_empty());
+
+        let mut violations = Vec::new();
+        for file in &rs_files {
+            let content = std::fs::read_to_string(file).unwrap();
+            for (line_no, line) in prod_lines_before_mod_tests(&content) {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                for &g in AMBIG_GLYPHS {
+                    let needle = format!("{g}]");
+                    if line.contains(&needle) {
+                        violations.push(format!(
+                            "{}:{}: unpadded ambiguous glyph `{needle}` in `{}`",
+                            file.display(),
+                            line_no,
+                            trimmed
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "East Asian ambiguous glyphs in brackets must have trailing space:\n{}",
+            violations.join("\n")
+        );
+
+        // Also scan rendered 160x42 main frame + `/btw` drawer frame for `[<glyph>]`
+        let mut app = App::new();
+        app.live_backend = false;
+        app.btw_drawer = Some(app::BtwDrawerState {
+            question: "测试".into(),
+            model_label: "Gemini".into(),
+            answer: Some("回答正文".into()),
+            error: None,
+            opened_at: std::time::Instant::now(),
+            scroll: 0,
+            max_scroll: 0,
+        });
+        let backend = TestBackend::new(160, 42);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        for y in 0..buf.area.height {
+            let line = row_line(buf, y, buf.area.width);
+            for &g in AMBIG_GLYPHS {
+                let bad = format!("[{g}]");
+                assert!(
+                    !line.contains(&bad),
+                    "rendered row {y} contains unpadded `{bad}`: {line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lint_ui_copy_invariants_across_views() {
+        let mut app = App::new();
+        app.live_backend = false;
+        app.left_bottom_tab = app::LeftBottomTab::FxRates;
+
+        let backend = TestBackend::new(160, 42);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        for inverted in [false, true] {
+            app.fx_inverted = inverted;
+            terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+            let buf = terminal.backend().buffer();
+
+            // 1. ExchangeRates panel body rows must contain zero CJK ideographs
+            let fx_rect = app.hits.todo_panel_rect.expect("left bottom panel rect");
+            for y in (fx_rect.y + 1)..fx_rect.bottom().saturating_sub(1) {
+                let mut text = String::new();
+                for x in (fx_rect.x + 1)..fx_rect.right().saturating_sub(1) {
+                    text.push_str(buf[(x, y)].symbol());
+                }
+                assert!(
+                    !text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                    "FX panel row {y} (inverted={inverted}) must not contain Chinese characters: `{text}`"
+                );
+            }
+
+            // 2. Bottom status bar and composer status rows must not contain uppercase `"Token"`
+            let bottom_row = row_line(buf, buf.area.height - 1, buf.area.width);
+            assert!(
+                !bottom_row.contains("Token"),
+                "bottom status bar must not contain uppercase `Token`: `{bottom_row}`"
+            );
+            if let Some(comp) = app.hits.composer_rect {
+                for y in comp.y..comp.bottom() {
+                    let mut row_txt = String::new();
+                    for x in comp.x..comp.right() {
+                        row_txt.push_str(buf[(x, y)].symbol());
+                    }
+                    assert!(
+                        !row_txt.contains("Token"),
+                        "composer row {y} must not contain uppercase `Token`: `{row_txt}`"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lint_agy_protocol_invariants() {
+        let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut rs_files = Vec::new();
+        collect_rs_files_recursively(&src_root, &mut rs_files);
+
+        let mut all_prod = String::new();
+        for file in &rs_files {
+            let content = std::fs::read_to_string(file).unwrap();
+            for (line_no, line) in prod_lines_before_mod_tests(&content) {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                assert!(
+                    !line.contains("\"acp\"") && !line.contains("agy acp"),
+                    "{}:{}: forbidden `agy acp` protocol usage detected: {}",
+                    file.display(),
+                    line_no,
+                    trimmed
+                );
+                all_prod.push_str(line);
+                all_prod.push('\n');
+            }
+        }
+
+        let btw_start = all_prod
+            .find("fn run_btw_side_question_with_options")
+            .expect("run_btw_side_question_with_options must exist");
+        let btw_slice = &all_prod[btw_start..(btw_start + 2200).min(all_prod.len())];
+        assert!(
+            btw_slice.contains("\"--dangerously-skip-permissions\""),
+            "/btw command must pass --dangerously-skip-permissions"
+        );
+        assert!(
+            btw_slice.contains("\"plan\""),
+            "/btw command must pass --mode plan"
+        );
+        assert!(
+            !btw_slice.contains("\"--disable-slash-commands\""),
+            "/btw command must NOT pass --disable-slash-commands"
+        );
+    }
+
+    #[test]
+    fn lint_no_raw_non_atomic_fs_write_in_prod() {
+        let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut rs_files = Vec::new();
+        collect_rs_files_recursively(&src_root, &mut rs_files);
+
+        let mut violations = Vec::new();
+        for file in &rs_files {
+            let content = std::fs::read_to_string(file).unwrap();
+            let mut in_atomic_fn = false;
+            let mut brace_depth: i32 = 0;
+            for (line_no, line) in prod_lines_before_mod_tests(&content) {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                if trimmed.starts_with("pub fn atomic_write_bytes(") {
+                    in_atomic_fn = true;
+                    brace_depth = 0;
+                }
+                if in_atomic_fn {
+                    brace_depth += line.chars().filter(|&c| c == '{').count() as i32;
+                    brace_depth -= line.chars().filter(|&c| c == '}').count() as i32;
+                    if brace_depth <= 0 && line.contains('}') {
+                        in_atomic_fn = false;
+                    }
+                    continue;
+                }
+                if line.contains("fs::write(") {
+                    violations.push(format!("{}:{}: {}", file.display(), line_no, trimmed));
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "production code must use atomic_write_bytes / save_json_atomic instead of raw fs::write:\n{}",
+            violations.join("\n")
+        );
     }
 }

@@ -113,7 +113,11 @@ pub fn value_noise_2d(x: f32, y: f32, seed: u64) -> f32 {
 /// Two-octave fractal Brownian motion noise returning `[0.0, 1.0]`.
 pub fn fbm_noise_2d(x: f32, y: f32, seed: u64) -> f32 {
     let o1 = value_noise_2d(x, y, seed);
-    let o2 = value_noise_2d(x * 2.03 + 17.1, y * 2.07 + 31.7, seed ^ 0x517C_C1B7_2722_0A95);
+    let o2 = value_noise_2d(
+        x * 2.03 + 17.1,
+        y * 2.07 + 31.7,
+        seed ^ 0x517C_C1B7_2722_0A95,
+    );
     (o1 * 0.65 + o2 * 0.35).clamp(0.0, 1.0)
 }
 
@@ -123,12 +127,7 @@ pub fn fbm_noise_2d(x: f32, y: f32, seed: u64) -> f32 {
 /// 1. Aspect-compensated edge oxidation vignette (`1:2` cell aspect ratio),
 /// 2. Low-frequency scrolled damp mottling and tea stains (`scroll_offset` linked),
 /// 3. High-frequency bamboo paper grain and subtle laid chain lines.
-pub fn sample_aged_paper_rgb(
-    x: u16,
-    y: u16,
-    viewport: Rect,
-    scroll_offset: u16,
-) -> (u8, u8, u8) {
+pub fn sample_aged_paper_rgb(x: u16, y: u16, viewport: Rect, scroll_offset: u16) -> (u8, u8, u8) {
     let vw = viewport.width.max(1) as f32;
     let vh = viewport.height.max(1) as f32;
 
@@ -142,13 +141,12 @@ pub fn sample_aged_paper_rgb(
     let half_diag_phys = (half_w * half_w + half_h_phys * half_h_phys)
         .sqrt()
         .max(1.0);
-    let radial_phys = ((dx_phys * dx_phys + dy_phys * dy_phys).sqrt() / half_diag_phys)
-        .clamp(0.0, 1.0);
+    let radial_phys =
+        ((dx_phys * dx_phys + dy_phys * dy_phys).sqrt() / half_diag_phys).clamp(0.0, 1.0);
     let edge_box = (dx_phys.abs() / half_w)
         .max(dy_phys.abs() / half_h_phys)
         .clamp(0.0, 1.0);
-    let vig_raw =
-        ((radial_phys * 0.65 + edge_box * 0.35 - 0.24).max(0.0) / 0.76).clamp(0.0, 1.0);
+    let vig_raw = ((radial_phys * 0.65 + edge_box * 0.35 - 0.24).max(0.0) / 0.76).clamp(0.0, 1.0);
     let vignette = vig_raw.powf(1.45) * 0.72;
 
     // 2. Scrolled macro tea stain & damp mottling (also aspect-compensated in Y).
@@ -171,11 +169,7 @@ pub fn sample_aged_paper_rgb(
 
     // 3. Micro paper pulp grain & faint bamboo laid lines.
     let sy_i = i64::from(y) + i64::from(scroll_offset);
-    let micro_h = hash2d(
-        i64::from(x),
-        sy_i,
-        AGED_PAPER_SEED ^ 0xD6E8_FEB8_6659_FD93,
-    );
+    let micro_h = hash2d(i64::from(x), sy_i, AGED_PAPER_SEED ^ 0xD6E8_FEB8_6659_FD93);
     let grain = (((micro_h & 0xFF) as f32 / 255.0) - 0.5) * 7.0;
     let laid_rib = if sy_i.rem_euclid(5) == 0 { -1.6 } else { 0.8 };
     let chain_rib = if i64::from(x).rem_euclid(11) == 0 {
@@ -224,11 +218,7 @@ pub fn sample_fiber_speck(
     bg_rgb: (u8, u8, u8),
 ) -> Option<(&'static str, Color)> {
     let sy = i64::from(y) + i64::from(scroll_offset);
-    let h = hash2d(
-        i64::from(x),
-        sy,
-        AGED_PAPER_SEED ^ 0x9E37_79B9_7F4A_7C15,
-    );
+    let h = hash2d(i64::from(x), sy, AGED_PAPER_SEED ^ 0x9E37_79B9_7F4A_7C15);
     // ~4.3% density (11/256), suppressed cleanly at deterministic spacing.
     if (h & 0xFF) >= 11 {
         return None;

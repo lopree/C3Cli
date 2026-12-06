@@ -7,38 +7,37 @@ use crate::sessions::{
     MemUsageSnapshot, ModelFamilySpec, NativeFileDialogOutcome, OrchestratorConfig, QuotaInfo,
     RightFileEntry, RightFileKind, SessionItem, SkillCategory, TodoItem, TokenUsageSummary,
     TranscriptStamp, TurnChildSlot, UiSettings, WindowDimensions, alive_persistent_agy_worker_ids,
-    build_model_catalog,
-    build_session_cli_args, check_session_transcript_stamp, check_statusline_stamp,
-    collect_right_panel_files, collect_token_usage_summary, collect_workspace_files_for_picker,
-    collect_workspace_git_diff_summary, compute_cpu_usage_pct, create_session_in_storage,
-    delete_session_in_storage, enqueue_host_window_move, enqueue_host_window_resize,
-    evict_persistent_agy_worker, extract_live_turn_activity, fetch_cny_fx_rates, format_token_cn,
-    format_token_count, format_uploaded_file_token, generate_session_uuid,
-    group_sessions_by_workspace_with_pins, has_real_conversation_db, init_picker_selection,
-    is_orchestrator_model, is_quota_refresh_in_flight, is_session_locked_by_other_process,
-    launch_session_cli_in_default_terminal, load_archive_store, load_collapsed_workspaces,
-    load_custom_outline_labels, load_default_model, load_last_session_id,
-    load_orchestrator_config, load_pinned_session_ids, load_quota_info, load_session_models,
-    load_session_transcript, load_sessions_from_default_db, load_statusline_snapshot,
-    load_today_todos, load_window_dimensions_or_default, mask_title_asterisks,
-    migrate_custom_session_title_in_storage, now_local_datetime_str,
+    build_model_catalog, build_session_cli_args, check_session_transcript_stamp,
+    check_statusline_stamp, collect_right_panel_files, collect_token_usage_summary,
+    collect_workspace_files_for_picker, collect_workspace_git_diff_summary, compute_cpu_usage_pct,
+    create_session_in_storage, delete_session_in_storage, enqueue_host_window_move,
+    enqueue_host_window_resize, evict_persistent_agy_worker, extract_live_turn_activity,
+    fetch_cny_fx_rates, format_token_cn, format_token_count, format_uploaded_file_token,
+    generate_session_uuid, group_sessions_by_workspace_with_pins, has_real_conversation_db,
+    init_picker_selection, is_orchestrator_model, is_quota_refresh_in_flight,
+    is_session_locked_by_other_process, launch_session_cli_in_default_terminal, load_archive_store,
+    load_collapsed_workspaces, load_custom_outline_labels, load_default_model,
+    load_last_session_id, load_orchestrator_config, load_pinned_session_ids, load_quota_info,
+    load_session_models, load_session_transcript, load_sessions_from_default_db,
+    load_statusline_snapshot, load_today_todos, load_window_dimensions_or_default,
+    mask_title_asterisks, migrate_custom_session_title_in_storage, now_local_datetime_str,
     orchestrator_variant_to_planner_family, pick_local_files_via_os_dialog,
     planner_family_to_orchestrator_variant, prune_expired_todos, read_proc_meminfo,
-    read_proc_stat_cpu, reap_expired_persistent_agy_workers,
-    remove_placeholder_session_in_storage, rename_artifact_on_disk,
-    rename_session_in_storage, resolve_agy_binary, resolve_initial_session_index,
-    run_agy_turn_cancellable, run_agy_update, run_btw_side_question_cancellable,
-    save_archive_store, save_collapsed_workspaces, save_custom_outline_labels, save_default_model,
-    save_last_session_id, save_orchestrator_config, save_pinned_session_ids, save_private_mode,
-    save_session_models, save_today_todos, save_ui_settings, save_window_dimensions,
-    shutdown_all_persistent_agy_workers, split_model_and_tier, store_discovered_models_cache,
-    today_local_ymd_str, trigger_background_quota_refresh, validate_artifact_filename,
+    read_proc_stat_cpu, reap_expired_persistent_agy_workers, remove_placeholder_session_in_storage,
+    rename_artifact_on_disk, rename_session_in_storage, resolve_agy_binary,
+    resolve_initial_session_index, run_agy_turn_cancellable, run_agy_update,
+    run_btw_side_question_cancellable, save_archive_store, save_collapsed_workspaces,
+    save_custom_outline_labels, save_default_model, save_last_session_id, save_orchestrator_config,
+    save_pinned_session_ids, save_private_mode, save_session_models, save_today_todos,
+    save_ui_settings, save_window_dimensions, shutdown_all_persistent_agy_workers,
+    split_model_and_tier, store_discovered_models_cache, today_local_ymd_str,
+    trigger_background_quota_refresh, validate_artifact_filename,
 };
 use crate::theme::{FONT_OPTIONS, FONT_SIZE_OPTIONS, Theme, ThemePreset};
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use ratatui::widgets::ListState;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -203,11 +202,7 @@ impl VisualInputLayout {
 
             let cw = ch.width().unwrap_or(0);
             if col + cw > wrap_w && col > 0 {
-                rows[row].end_char_idx = rows[row]
-                    .chars
-                    .last()
-                    .map(|c| c.char_idx)
-                    .unwrap_or(idx);
+                rows[row].end_char_idx = rows[row].chars.last().map(|c| c.char_idx).unwrap_or(idx);
                 rows[row].soft_wrapped = true;
                 rows.push(VisualInputRow::default());
                 row += 1;
@@ -650,12 +645,7 @@ pub enum SkillsFilterTab {
 }
 
 impl SkillsFilterTab {
-    pub const ALL: &'static [Self] = &[
-        Self::All,
-        Self::Builtin,
-        Self::ThirdParty,
-        Self::Workspace,
-    ];
+    pub const ALL: &'static [Self] = &[Self::All, Self::Builtin, Self::ThirdParty, Self::Workspace];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -1733,10 +1723,24 @@ pub struct CopyTarget {
     pub toast_label: &'static str,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatCacheKey {
+    pub session_id: String,
+    pub chat_revision: u64,
+    pub message_count: usize,
+    pub last_msg_len: usize,
+    pub last_thinking_len: usize,
+    pub outline_override_count: usize,
+    pub is_private: bool,
+    pub show_thinking: bool,
+    pub width: u16,
+    pub theme_index: usize,
+    pub truecolor: bool,
+}
+
 #[derive(Default)]
 pub struct ChatRenderCache {
-    /// Cache key: `(selected_session, message_count, show_thinking, inner_width, theme_index, supports_truecolor)`.
-    pub key: Option<(usize, usize, bool, u16, usize, bool)>,
+    pub key: Option<ChatCacheKey>,
     pub lines: Vec<Line<'static>>,
     pub wrapped_height: usize,
     pub outline: Vec<OutlineEntry>,
@@ -1797,6 +1801,7 @@ pub struct App {
     pub sidebar_scroll_offset: usize,
     pub archive_scroll_offset: usize,
     pub messages: Vec<ChatMessage>,
+    pub chat_revision: u64,
     pub chat_cache: ChatRenderCache,
     /// Full currently displayed chat lines (including pending animation if active) for text selection/copy.
     pub last_rendered_chat_lines: Vec<Line<'static>>,
@@ -1869,7 +1874,7 @@ pub struct App {
     pub resident_pool_session_ids: HashSet<String>,
     last_pool_reap_at: Instant,
     ask_question_rx: Option<Receiver<IncomingAgentQuestion>>,
-    pub pending_agent_questions: HashMap<String, PendingAgentQuestion>,
+    pub pending_agent_questions: HashMap<String, VecDeque<PendingAgentQuestion>>,
     active_btw_turn: Option<ActiveBtwTurn>,
     pub btw_drawer: Option<BtwDrawerState>,
     pub btw_scrollbar_dragging: bool,
@@ -1964,10 +1969,11 @@ impl App {
         let sys_cpu_pct = prev_cpu_sample
             .and_then(|s| compute_cpu_usage_pct(CpuTickSample { total: 0, idle: 0 }, s));
         let sys_mem = read_proc_meminfo();
-        let initial_status_tokens = match (status_snap.conversation_id, status_snap.total_output_tokens) {
-            (Some(cid), Some(out_tok)) => Some((cid, out_tok, now)),
-            _ => None,
-        };
+        let initial_status_tokens =
+            match (status_snap.conversation_id, status_snap.total_output_tokens) {
+                (Some(cid), Some(out_tok)) => Some((cid, out_tok, now)),
+                _ => None,
+            };
         #[cfg(not(test))]
         let ui_settings = crate::sessions::load_ui_settings();
         #[cfg(test)]
@@ -2065,6 +2071,7 @@ impl App {
             sidebar_scroll_offset: 0,
             archive_scroll_offset: 0,
             messages: Vec::new(),
+            chat_revision: 0,
             chat_cache: ChatRenderCache::default(),
             last_rendered_chat_lines: Vec::new(),
             chat_selection: None,
@@ -2129,7 +2136,11 @@ impl App {
             live_activity_session_id: None,
             live_activity_last_poll_at: now.checked_sub(Duration::from_secs(5)).unwrap_or(now),
             live_backend: true,
-            agy_version: if cfg!(test) { Some("1.5.13".to_string()) } else { None },
+            agy_version: if cfg!(test) {
+                Some("1.5.13".to_string())
+            } else {
+                None
+            },
             agy_update_in_flight: false,
             agy_version_rx,
             agy_models_sync_rx,
@@ -2209,9 +2220,7 @@ impl App {
     }
 
     pub fn persist_active_session_if(&self, persist: bool) {
-        if persist
-            && let Some(session) = self.active_session()
-        {
+        if persist && let Some(session) = self.active_session() {
             let _ = save_last_session_id(&session.id);
         }
     }
@@ -2266,8 +2275,15 @@ impl App {
         ));
     }
 
-    fn composer_char_idx_at(&self, target_visual_row: usize, rel_col: usize, for_drag: bool) -> usize {
-        let layout = self.input.visual_layout(self.effective_composer_wrap_width());
+    fn composer_char_idx_at(
+        &self,
+        target_visual_row: usize,
+        rel_col: usize,
+        for_drag: bool,
+    ) -> usize {
+        let layout = self
+            .input
+            .visual_layout(self.effective_composer_wrap_width());
         if target_visual_row >= layout.rows.len() {
             self.input.char_len()
         } else {
@@ -2278,7 +2294,10 @@ impl App {
                     .map(|c| c.char_idx + 1)
                     .unwrap_or(vrow.end_char_idx)
             } else {
-                vrow.char_idx_for_mouse_col(rel_col, if for_drag { false } else { self.overwrite_mode })
+                vrow.char_idx_for_mouse_col(
+                    rel_col,
+                    if for_drag { false } else { self.overwrite_mode },
+                )
             }
         }
     }
@@ -2408,7 +2427,9 @@ impl App {
             return;
         }
         let visible_h = ed_rect.height.max(1) as usize;
-        let layout = self.input.visual_layout(self.effective_composer_wrap_width());
+        let layout = self
+            .input
+            .visual_layout(self.effective_composer_wrap_width());
         let max_scroll = layout.rows.len().saturating_sub(visible_h);
         if y < ed_rect.y {
             self.composer_scroll_y = self.composer_scroll_y.saturating_sub(1);
@@ -2552,7 +2573,7 @@ impl App {
                 thinking: None,
                 content: prompt.to_string(),
             });
-            self.chat_cache.key = None;
+            self.invalidate_chat_cache();
             self.anim_started_at = now;
         }
         self.active_agy_turns.insert(
@@ -2608,6 +2629,11 @@ impl App {
         self.live_activity_last_poll_at = Instant::now()
             .checked_sub(Duration::from_secs(5))
             .unwrap_or_else(Instant::now);
+    }
+
+    pub fn invalidate_chat_cache(&mut self) {
+        self.chat_revision = self.chat_revision.wrapping_add(1);
+        self.chat_cache.key = None;
     }
 
     pub fn active_copy_toast(&self) -> Option<&str> {
@@ -2967,13 +2993,14 @@ impl App {
                     let contains_active = indices.contains(&self.selected_session);
                     let header_row_idx = self.sidebar_tree_rows.len();
 
-                    self.sidebar_tree_rows.push(SidebarTreeRow::WorkspaceHeader {
-                        workspace: ws,
-                        label,
-                        count: indices.len(),
-                        collapsed,
-                        contains_active,
-                    });
+                    self.sidebar_tree_rows
+                        .push(SidebarTreeRow::WorkspaceHeader {
+                            workspace: ws,
+                            label,
+                            count: indices.len(),
+                            collapsed,
+                            contains_active,
+                        });
 
                     if collapsed {
                         if contains_active {
@@ -3020,9 +3047,7 @@ impl App {
                             return false;
                         }
                         match self.sidebar_filter {
-                            SidebarSessionFilter::Working => {
-                                self.is_session_working_locally(&s.id)
-                            }
+                            SidebarSessionFilter::Working => self.is_session_working_locally(&s.id),
                             SidebarSessionFilter::Resident => {
                                 self.is_session_resident_in_memory(&s.id)
                             }
@@ -3431,11 +3456,7 @@ impl App {
         // Poll background ephemeral `/btw` side-question turn if running
         let btw_outcome_opt = if let Some(turn) = &self.active_btw_turn {
             match turn.rx.try_recv() {
-                Ok(out) => Some(Some((
-                    turn.question.clone(),
-                    turn.model_label.clone(),
-                    out,
-                ))),
+                Ok(out) => Some(Some((turn.question.clone(), turn.model_label.clone(), out))),
                 Err(TryRecvError::Disconnected) => Some(None),
                 Err(TryRecvError::Empty) => None,
             }
@@ -3488,13 +3509,13 @@ impl App {
                 thinking: None,
                 content,
             });
-            self.chat_cache.key = None;
+            self.invalidate_chat_cache();
             self.auto_follow_chat = true;
             self.auto_follow_outline = true;
         }
 
         // 2. While `active_agy_turn` is executing on the currently viewed session, suppress mid-turn
-        //    partial tool-call reloads so ONLY the waiting animation + roast + tip is shown!
+        //    partial tool-call reloads while live execution steps render in the waiting box.
         if self.last_fs_poll.elapsed() >= Duration::from_millis(600) {
             self.last_fs_poll = Instant::now();
             if self.local_pending_reply.is_none()
@@ -3506,7 +3527,7 @@ impl App {
                     let was_pending = self.transcript_pending;
                     let transcript = load_session_transcript(&session, &self.default_model);
                     self.messages = transcript.messages;
-                    self.chat_cache.key = None;
+                    self.invalidate_chat_cache();
                     self.model_name =
                         self.resolve_model_for_session(&session.id, transcript.model_name);
                     self.context_tokens = transcript.context_tokens;
@@ -3544,7 +3565,8 @@ impl App {
                 let snap = load_statusline_snapshot();
                 self.last_statusline_stamp = snap.stamp;
                 self.quota = snap.quota;
-                if let (Some(cid), Some(cur_out)) = (snap.conversation_id, snap.total_output_tokens) {
+                if let (Some(cid), Some(cur_out)) = (snap.conversation_id, snap.total_output_tokens)
+                {
                     if self.active_session().is_some_and(|s| s.id == cid)
                         && let Some((prev_cid, prev_out, prev_at)) = &self.last_statusline_tokens
                         && prev_cid == &cid
@@ -3747,6 +3769,19 @@ impl App {
         for (_, turn) in self.active_agy_turns.drain() {
             Self::terminate_turn_handle(&turn);
         }
+        for (_, mut queue) in self.pending_agent_questions.drain() {
+            while let Some(mut pq) = queue.pop_front() {
+                if let Some(tx) = pq.reply_tx.take() {
+                    let _ = tx.send(AskBridgeResponse {
+                        cancelled: true,
+                        answers: Vec::new(),
+                    });
+                }
+            }
+        }
+        if matches!(self.modal, ModalState::AgentQuestion { .. }) {
+            self.modal = ModalState::None;
+        }
         shutdown_all_persistent_agy_workers();
         self.resident_pool_session_ids.clear();
         self.rebuild_sidebar_tree();
@@ -3805,7 +3840,7 @@ impl App {
             thinking: None,
             content: "已停止当前回复生成；原提问已保留，可直接修改重发。".into(),
         });
-        self.chat_cache.key = None;
+        self.invalidate_chat_cache();
         self.auto_follow_chat = true;
         self.auto_follow_outline = true;
         self.copy_toast = Some((
@@ -3829,7 +3864,7 @@ impl App {
             };
             if was_viewing_turn_session {
                 self.messages.push(notice);
-                self.chat_cache.key = None;
+                self.invalidate_chat_cache();
                 self.auto_follow_chat = true;
             } else {
                 self.pending_session_notices
@@ -3873,11 +3908,15 @@ impl App {
                     .archived_session_folders
                     .remove(&outcome.requested_session_id)
                 {
-                    self.archived_session_folders.insert(target_id.clone(), folder);
+                    self.archived_session_folders
+                        .insert(target_id.clone(), folder);
                 }
                 self.persist_archive_store(self.live_backend);
             }
-            if self.private_session_ids.remove(&outcome.requested_session_id) {
+            if self
+                .private_session_ids
+                .remove(&outcome.requested_session_id)
+            {
                 self.private_session_ids.insert(target_id.clone());
                 let _ = save_private_mode(&self.private_session_ids, &self.private_workspaces);
             }
@@ -3896,12 +3935,19 @@ impl App {
                     .or_default()
                     .extend(old_notices);
             }
-            if let Some(mut pq) = self
+            if let Some(mut old_queue) = self
                 .pending_agent_questions
                 .remove(&outcome.requested_session_id)
             {
-                pq.session_id = target_id.clone();
-                self.pending_agent_questions.insert(target_id.clone(), pq);
+                for pq in &mut old_queue {
+                    pq.session_id = target_id.clone();
+                }
+                let dest = self
+                    .pending_agent_questions
+                    .entry(target_id.clone())
+                    .or_default();
+                old_queue.append(dest);
+                *dest = old_queue;
                 if let ModalState::AgentQuestion { session_key } = &mut self.modal
                     && *session_key == outcome.requested_session_id
                 {
@@ -4009,7 +4055,7 @@ impl App {
                     thinking: None,
                     content: err_msg,
                 });
-                self.chat_cache.key = None;
+                self.invalidate_chat_cache();
             } else if let Some(resp_text) = outcome.response_text
                 && self
                     .messages
@@ -4030,7 +4076,7 @@ impl App {
                     thinking: None,
                     content: resp_text,
                 });
-                self.chat_cache.key = None;
+                self.invalidate_chat_cache();
             }
             self.transcript_pending = false;
             self.auto_follow_chat = true;
@@ -4038,10 +4084,7 @@ impl App {
             self.refresh_right_files();
             self.refresh_token_usage();
         } else if let Some(err_msg) = outcome.error_message {
-            let bucket = self
-                .pending_session_notices
-                .entry(target_id)
-                .or_default();
+            let bucket = self.pending_session_notices.entry(target_id).or_default();
             bucket.push(ChatMessage {
                 role: MessageRole::User,
                 timestamp: turn.user_timestamp,
@@ -4062,10 +4105,7 @@ impl App {
             if !self.live_backend
                 && let Some(resp_text) = outcome.response_text
             {
-                let bucket = self
-                    .pending_session_notices
-                    .entry(target_id)
-                    .or_default();
+                let bucket = self.pending_session_notices.entry(target_id).or_default();
                 bucket.push(ChatMessage {
                     role: MessageRole::User,
                     timestamp: turn.user_timestamp,
@@ -4105,13 +4145,16 @@ impl App {
         self.selected_outline_idx = None;
         self.last_outline_click = None;
         self.files_scroll = 0;
-        let target_activity_sid = self.sessions.get(self.selected_session).map(|s| s.id.clone());
+        let target_activity_sid = self
+            .sessions
+            .get(self.selected_session)
+            .map(|s| s.id.clone());
         if self.live_activity_session_id != target_activity_sid {
             self.reset_live_turn_activity(target_activity_sid);
         }
         let Some(session) = self.sessions.get(self.selected_session).cloned() else {
             self.messages.clear();
-            self.chat_cache.key = None;
+            self.invalidate_chat_cache();
             self.last_rendered_chat_lines.clear();
             self.right_files.clear();
             self.context_tokens = 0;
@@ -4163,7 +4206,7 @@ impl App {
                 }
             }
         }
-        self.chat_cache.key = None;
+        self.invalidate_chat_cache();
         self.model_name = self.resolve_model_for_session(&session.id, transcript.model_name);
         self.context_tokens = transcript.context_tokens;
         self.token_speed_tps = transcript.token_speed_tps;
@@ -4174,7 +4217,8 @@ impl App {
         self.workspace_path = session.workspace;
         #[cfg(not(test))]
         if ws_changed && self.live_backend {
-            self.installed_skills = crate::sessions::discover_installed_skills(&self.workspace_path);
+            self.installed_skills =
+                crate::sessions::discover_installed_skills(&self.workspace_path);
             self.categorized_skills =
                 crate::sessions::discover_categorized_skills(&self.workspace_path);
         }
@@ -4487,14 +4531,11 @@ impl App {
                 .insert(idx, cleaned);
             " ✓ 已更新大纲内容 "
         };
-        self.chat_cache.key = None;
+        self.invalidate_chat_cache();
         if persist {
             let _ = save_custom_outline_labels(&self.custom_outline_labels);
         }
-        self.copy_toast = Some((
-            Instant::now() + Duration::from_millis(2400),
-            toast.into(),
-        ));
+        self.copy_toast = Some((Instant::now() + Duration::from_millis(2400), toast.into()));
         true
     }
 
@@ -4513,7 +4554,7 @@ impl App {
         {
             self.custom_outline_labels.remove(&sid);
         }
-        self.chat_cache.key = None;
+        self.invalidate_chat_cache();
         if persist && removed {
             let _ = save_custom_outline_labels(&self.custom_outline_labels);
         }
@@ -4748,7 +4789,8 @@ impl App {
         self.refresh_open_settings_catalog();
         #[cfg(not(test))]
         if self.live_backend {
-            self.installed_skills = crate::sessions::discover_installed_skills(&self.workspace_path);
+            self.installed_skills =
+                crate::sessions::discover_installed_skills(&self.workspace_path);
             self.categorized_skills =
                 crate::sessions::discover_categorized_skills(&self.workspace_path);
         }
@@ -4758,7 +4800,7 @@ impl App {
             thinking: None,
             content: outcome.detail_message,
         });
-        self.chat_cache.key = None;
+        self.invalidate_chat_cache();
         self.auto_follow_chat = true;
         self.copy_toast = Some((
             Instant::now() + Duration::from_millis(3200),
@@ -4798,7 +4840,7 @@ impl App {
                 .trim_end()
                 .to_string(),
             });
-            self.chat_cache.key = None;
+            self.invalidate_chat_cache();
             self.auto_follow_chat = true;
             self.copy_toast = Some((
                 Instant::now() + Duration::from_millis(2400),
@@ -4865,10 +4907,7 @@ impl App {
     }
 
     pub fn scroll_fx_down(&mut self, delta: u16) {
-        self.fx_scroll = self
-            .fx_scroll
-            .saturating_add(delta)
-            .min(self.fx_max_scroll);
+        self.fx_scroll = self.fx_scroll.saturating_add(delta).min(self.fx_max_scroll);
     }
 
     pub fn refresh_sessions(&mut self) {
@@ -4888,8 +4927,10 @@ impl App {
             self.archived_session_folders = archive_store.session_folders.into_iter().collect();
             self.session_models = load_session_models();
         }
-        self.sessions =
-            group_sessions_by_workspace_with_pins(load_sessions_from_default_db(), &self.pinned_ids);
+        self.sessions = group_sessions_by_workspace_with_pins(
+            load_sessions_from_default_db(),
+            &self.pinned_ids,
+        );
         self.selected_session = prev_id
             .and_then(|id| self.sessions.iter().position(|s| s.id == id))
             .unwrap_or(0);
@@ -4897,7 +4938,8 @@ impl App {
         self.sync_active_session();
         #[cfg(not(test))]
         if self.live_backend {
-            self.installed_skills = crate::sessions::discover_installed_skills(&self.workspace_path);
+            self.installed_skills =
+                crate::sessions::discover_installed_skills(&self.workspace_path);
             self.categorized_skills =
                 crate::sessions::discover_categorized_skills(&self.workspace_path);
         }
@@ -4978,12 +5020,7 @@ impl App {
         let _ = save_archive_store(&store);
     }
 
-    pub fn open_session_context_menu(
-        &mut self,
-        session_idx: usize,
-        anchor_x: u16,
-        anchor_y: u16,
-    ) {
+    pub fn open_session_context_menu(&mut self, session_idx: usize, anchor_x: u16, anchor_y: u16) {
         if let Some(s) = self.sessions.get(session_idx) {
             self.chat_selection = None;
             let pinned = self.is_session_pinned(&s.id);
@@ -5391,6 +5428,7 @@ impl App {
         if persist {
             let _ = save_private_mode(&self.private_session_ids, &self.private_workspaces);
         }
+        self.invalidate_chat_cache();
         self.rebuild_sidebar_tree();
         let msg = if now_private {
             " ✓ 已开启会话私密模式 "
@@ -5422,6 +5460,7 @@ impl App {
         if persist {
             let _ = save_private_mode(&self.private_session_ids, &self.private_workspaces);
         }
+        self.invalidate_chat_cache();
         self.rebuild_sidebar_tree();
         let msg = if now_private {
             " ✓ 已开启文件夹私密模式 "
@@ -5444,8 +5483,10 @@ impl App {
         }
 
         let active_id = self.active_session().map(|s| s.id.clone());
-        self.sessions =
-            group_sessions_by_workspace_with_pins(std::mem::take(&mut self.sessions), &self.pinned_ids);
+        self.sessions = group_sessions_by_workspace_with_pins(
+            std::mem::take(&mut self.sessions),
+            &self.pinned_ids,
+        );
         if let Some(aid) = active_id
             && let Some(pos) = self.sessions.iter().position(|s| s.id == aid)
         {
@@ -5518,7 +5559,12 @@ impl App {
 
     /// Copies the plain text of the daily TODO item matching `id` to the clipboard.
     pub fn copy_todo_by_id(&mut self, id: u64, copy_to_os: bool) -> bool {
-        let Some(text) = self.todos.iter().find(|t| t.id == id).map(|t| t.text.clone()) else {
+        let Some(text) = self
+            .todos
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.text.clone())
+        else {
             return false;
         };
         self.copy_snippet(&text, "已复制待办", copy_to_os);
@@ -5558,7 +5604,12 @@ impl App {
         true
     }
 
-    pub fn execute_todo_menu_action(&mut self, todo_id: u64, action: TodoMenuAction, persist: bool) {
+    pub fn execute_todo_menu_action(
+        &mut self,
+        todo_id: u64,
+        action: TodoMenuAction,
+        persist: bool,
+    ) {
         match action {
             TodoMenuAction::Delete => {
                 let _ = self.delete_todo_by_id(todo_id, persist);
@@ -5600,8 +5651,8 @@ impl App {
                 third_party_dir.as_deref(),
                 &ws_dirs,
             );
-            let skills_dir = third_party_dir
-                .unwrap_or_else(|| PathBuf::from("~/.gemini/config/skills"));
+            let skills_dir =
+                third_party_dir.unwrap_or_else(|| PathBuf::from("~/.gemini/config/skills"));
             return Ok((skills_dir, entries));
         }
 
@@ -5647,35 +5698,34 @@ impl App {
                 } else {
                     " About Me · HUMAN.md ".to_string()
                 };
-                let (file_path, content) = if let Some(cfg_dir) =
-                    self.resolve_global_config_dir(persist)
-                {
-                    let ensured = if is_rules {
-                        crate::sessions::ensure_global_rules_in_dir(&cfg_dir)
-                    } else {
-                        crate::sessions::ensure_human_profile_in_dir(&cfg_dir)
-                    };
-                    match ensured.and_then(|p| std::fs::read_to_string(&p).map(|c| (p, c))) {
-                        Ok(pair) => pair,
-                        Err(e) => {
-                            self.copy_toast = Some((
-                                Instant::now() + Duration::from_millis(2600),
-                                format!(" ⚠ 读取配置失败：{e} "),
-                            ));
-                            return false;
+                let (file_path, content) =
+                    if let Some(cfg_dir) = self.resolve_global_config_dir(persist) {
+                        let ensured = if is_rules {
+                            crate::sessions::ensure_global_rules_in_dir(&cfg_dir)
+                        } else {
+                            crate::sessions::ensure_human_profile_in_dir(&cfg_dir)
+                        };
+                        match ensured.and_then(|p| std::fs::read_to_string(&p).map(|c| (p, c))) {
+                            Ok(pair) => pair,
+                            Err(e) => {
+                                self.copy_toast = Some((
+                                    Instant::now() + Duration::from_millis(2600),
+                                    format!(" ⚠ 读取配置失败：{e} "),
+                                ));
+                                return false;
+                            }
                         }
-                    }
-                } else if is_rules {
-                    (
-                        PathBuf::from("~/.gemini/config/GEMINI.md"),
-                        GLOBAL_RULES_TEMPLATE.to_string(),
-                    )
-                } else {
-                    (
-                        PathBuf::from("~/.gemini/config/HUMAN.md"),
-                        HUMAN_PROFILE_TEMPLATE.to_string(),
-                    )
-                };
+                    } else if is_rules {
+                        (
+                            PathBuf::from("~/.gemini/config/GEMINI.md"),
+                            GLOBAL_RULES_TEMPLATE.to_string(),
+                        )
+                    } else {
+                        (
+                            PathBuf::from("~/.gemini/config/HUMAN.md"),
+                            HUMAN_PROFILE_TEMPLATE.to_string(),
+                        )
+                    };
                 let sections = parse_markdown_doc_sections(&content);
                 self.modal = ModalState::GlobalConfigDoc {
                     item,
@@ -5827,7 +5877,8 @@ impl App {
         };
         if persist {
             self.categorized_skills = fresh_entries.clone();
-            self.installed_skills = crate::sessions::discover_installed_skills(&self.workspace_path);
+            self.installed_skills =
+                crate::sessions::discover_installed_skills(&self.workspace_path);
         }
         if let ModalState::SkillsCatalog {
             skills_dir: cur_dir,
@@ -6019,7 +6070,10 @@ impl App {
     pub fn scroll_todo_down(&mut self, lines: usize) {
         match self.left_bottom_tab {
             LeftBottomTab::Todo => {
-                self.todo_scroll = self.todo_scroll.saturating_add(lines).min(self.todo_max_scroll)
+                self.todo_scroll = self
+                    .todo_scroll
+                    .saturating_add(lines)
+                    .min(self.todo_max_scroll)
             }
             LeftBottomTab::FxRates => self.scroll_fx_down(lines as u16),
             LeftBottomTab::Schedules => {}
@@ -6217,9 +6271,7 @@ impl App {
             launch_session_cli_in_default_terminal(&target_ws, resolve_agy_binary(), cli_args);
         }
 
-        let toast = if has_real
-            && let Some((_, title, _)) = active_meta
-        {
+        let toast = if has_real && let Some((_, title, _)) = active_meta {
             format!(" ✓ 已在默认终端打开 CLI 会话：{title} ")
         } else {
             let short_ws = self.display_workspace_short_name(&target_ws);
@@ -6277,12 +6329,7 @@ impl App {
         if self.input.char_cursor == 0 {
             return true;
         }
-        let prev = self
-            .input
-            .text
-            .chars()
-            .take(self.input.char_cursor)
-            .last();
+        let prev = self.input.text.chars().take(self.input.char_cursor).last();
         match prev {
             None => true,
             Some(ch) if ch.is_whitespace() => true,
@@ -6426,11 +6473,7 @@ impl App {
             }
             let token = format_uploaded_file_token(path, &ws);
             if self.input.char_cursor > 0
-                && let Some(prev) = self
-                    .input
-                    .text
-                    .chars()
-                    .nth(self.input.char_cursor - 1)
+                && let Some(prev) = self.input.text.chars().nth(self.input.char_cursor - 1)
                 && !prev.is_whitespace()
             {
                 self.input.insert_char(' ');
@@ -6548,8 +6591,10 @@ impl App {
         } else {
             self.sessions.insert(0, new_item.clone());
         }
-        self.sessions =
-            group_sessions_by_workspace_with_pins(std::mem::take(&mut self.sessions), &self.pinned_ids);
+        self.sessions = group_sessions_by_workspace_with_pins(
+            std::mem::take(&mut self.sessions),
+            &self.pinned_ids,
+        );
         self.selected_session = self
             .sessions
             .iter()
@@ -6585,7 +6630,10 @@ impl App {
     pub fn font_option_index(&self) -> usize {
         FONT_OPTIONS
             .iter()
-            .position(|opt| opt.family.eq_ignore_ascii_case(&self.ui_settings.font_family))
+            .position(|opt| {
+                opt.family
+                    .eq_ignore_ascii_case(&self.ui_settings.font_family)
+            })
             .unwrap_or(0)
     }
 
@@ -6648,7 +6696,7 @@ impl App {
         let preset = ThemePreset::from_index(clamped);
         self.ui_settings.theme_preset = preset;
         self.theme = preset.theme();
-        self.chat_cache.key = None;
+        self.invalidate_chat_cache();
         if let ModalState::Settings { theme_cursor, .. } = &mut self.modal {
             *theme_cursor = clamped;
         }
@@ -6988,13 +7036,27 @@ impl App {
     }
 
     pub fn pending_question_key_for_session(&self, session_id: &str) -> Option<String> {
-        if self.pending_agent_questions.contains_key(session_id) {
+        if self
+            .pending_agent_questions
+            .get(session_id)
+            .is_some_and(|q| !q.is_empty())
+        {
             return Some(session_id.to_string());
         }
         self.pending_agent_questions
             .iter()
-            .find(|(_, pq)| pq.session_id == session_id || pq.conversation_id == session_id)
+            .find(|(_, queue)| {
+                queue
+                    .iter()
+                    .any(|pq| pq.session_id == session_id || pq.conversation_id == session_id)
+            })
             .map(|(k, _)| k.clone())
+    }
+
+    pub fn pending_question_count_for_session(&self, session_key: &str) -> usize {
+        self.pending_agent_questions
+            .get(session_key)
+            .map_or(0, VecDeque::len)
     }
 
     pub fn has_pending_question_for_session(&self, session_id: &str) -> bool {
@@ -7003,13 +7065,15 @@ impl App {
 
     pub fn cancel_pending_question_for_session(&mut self, session_id: &str) {
         if let Some(key) = self.pending_question_key_for_session(session_id)
-            && let Some(mut pq) = self.pending_agent_questions.remove(&key)
+            && let Some(mut queue) = self.pending_agent_questions.remove(&key)
         {
-            if let Some(tx) = pq.reply_tx.take() {
-                let _ = tx.send(AskBridgeResponse {
-                    cancelled: true,
-                    answers: Vec::new(),
-                });
+            while let Some(mut pq) = queue.pop_front() {
+                if let Some(tx) = pq.reply_tx.take() {
+                    let _ = tx.send(AskBridgeResponse {
+                        cancelled: true,
+                        answers: Vec::new(),
+                    });
+                }
             }
             if let ModalState::AgentQuestion { session_key } = &self.modal
                 && *session_key == key
@@ -7038,8 +7102,7 @@ impl App {
                 .iter()
                 .find(|s| {
                     s.id == request.session_id
-                        || (!request.conversation_id.is_empty()
-                            && s.id == request.conversation_id)
+                        || (!request.conversation_id.is_empty() && s.id == request.conversation_id)
                 })
                 .map(|s| s.id.clone())
                 .unwrap_or_else(|| {
@@ -7056,14 +7119,6 @@ impl App {
                 });
                 continue;
             }
-            if let Some(mut old) = self.pending_agent_questions.remove(&matched_sid)
-                && let Some(old_tx) = old.reply_tx.take()
-            {
-                let _ = old_tx.send(AskBridgeResponse {
-                    cancelled: true,
-                    answers: Vec::new(),
-                });
-            }
             let n = request.questions.len();
             let pq = PendingAgentQuestion {
                 request_id: request.request_id,
@@ -7077,7 +7132,10 @@ impl App {
                 editing_custom: false,
                 reply_tx: Some(reply_tx),
             };
-            self.pending_agent_questions.insert(matched_sid.clone(), pq);
+            self.pending_agent_questions
+                .entry(matched_sid.clone())
+                .or_default()
+                .push_back(pq);
 
             if active_id.as_deref() == Some(matched_sid.as_str()) {
                 if matches!(self.modal, ModalState::None) {
@@ -7100,14 +7158,18 @@ impl App {
         let ModalState::AgentQuestion { session_key } = &self.modal else {
             return None;
         };
-        self.pending_agent_questions.get(session_key)
+        self.pending_agent_questions
+            .get(session_key)
+            .and_then(VecDeque::front)
     }
 
     pub fn active_agent_question_mut(&mut self) -> Option<&mut PendingAgentQuestion> {
         let ModalState::AgentQuestion { session_key } = &self.modal else {
             return None;
         };
-        self.pending_agent_questions.get_mut(session_key)
+        self.pending_agent_questions
+            .get_mut(session_key)
+            .and_then(VecDeque::front_mut)
     }
 
     pub fn agent_question_step_cursor(&mut self, delta: isize) {
@@ -7115,7 +7177,8 @@ impl App {
             let q = pq.current_q.min(pq.questions.len().saturating_sub(1));
             let row_count = pq.questions[q].options.len() + 1;
             let cur = pq.cursors[q].min(row_count.saturating_sub(1));
-            let next = (cur as isize + delta).clamp(0, row_count.saturating_sub(1) as isize) as usize;
+            let next =
+                (cur as isize + delta).clamp(0, row_count.saturating_sub(1) as isize) as usize;
             pq.cursors[q] = next;
             pq.editing_custom = false;
         }
@@ -7176,12 +7239,15 @@ impl App {
         let key = session_key.clone();
         let mut need_input_blink = false;
         let mut should_submit = false;
-        if let Some(pq) = self.pending_agent_questions.get_mut(&key) {
+        if let Some(pq) = self
+            .pending_agent_questions
+            .get_mut(&key)
+            .and_then(VecDeque::front_mut)
+        {
             let q = pq.current_q.min(pq.questions.len().saturating_sub(1));
             let opt_len = pq.questions[q].options.len();
             let cur = pq.cursors[q].min(opt_len);
-            if cur == opt_len && !pq.editing_custom && pq.custom_inputs[q].text.trim().is_empty()
-            {
+            if cur == opt_len && !pq.editing_custom && pq.custom_inputs[q].text.trim().is_empty() {
                 pq.editing_custom = true;
                 need_input_blink = true;
             } else {
@@ -7208,7 +7274,11 @@ impl App {
             return false;
         }
 
-        if let Some(mut pq) = self.pending_agent_questions.remove(&key) {
+        let popped = self
+            .pending_agent_questions
+            .get_mut(&key)
+            .and_then(VecDeque::pop_front);
+        if let Some(mut pq) = popped {
             let mut answers = Vec::with_capacity(pq.questions.len());
             for (idx, item) in pq.questions.iter().enumerate() {
                 let custom = pq.custom_inputs[idx].text.trim().to_string();
@@ -7248,11 +7318,27 @@ impl App {
                 });
             }
         }
-        self.modal = ModalState::None;
+        let has_more = self
+            .pending_agent_questions
+            .get(&key)
+            .is_some_and(|q| !q.is_empty());
+        if !has_more {
+            self.pending_agent_questions.remove(&key);
+            self.modal = ModalState::None;
+        } else {
+            self.modal = ModalState::AgentQuestion {
+                session_key: key.clone(),
+            };
+        }
         self.rebuild_sidebar_tree();
+        let toast_msg = if has_more {
+            " ✓ 已提交选择，请继续回答队列中的下一项提问 "
+        } else {
+            " ✓ 已提交选择，继续执行 "
+        };
         self.copy_toast = Some((
             Instant::now() + Duration::from_millis(2200),
-            " ✓ 已提交选择，继续执行 ".into(),
+            toast_msg.into(),
         ));
         true
     }
@@ -7262,7 +7348,11 @@ impl App {
             return;
         };
         let key = session_key.clone();
-        if let Some(mut pq) = self.pending_agent_questions.remove(&key)
+        let popped = self
+            .pending_agent_questions
+            .get_mut(&key)
+            .and_then(VecDeque::pop_front);
+        if let Some(mut pq) = popped
             && let Some(tx) = pq.reply_tx.take()
         {
             let _ = tx.send(AskBridgeResponse {
@@ -7270,7 +7360,18 @@ impl App {
                 answers: Vec::new(),
             });
         }
-        self.modal = ModalState::None;
+        let has_more = self
+            .pending_agent_questions
+            .get(&key)
+            .is_some_and(|q| !q.is_empty());
+        if !has_more {
+            self.pending_agent_questions.remove(&key);
+            self.modal = ModalState::None;
+        } else {
+            self.modal = ModalState::AgentQuestion {
+                session_key: key.clone(),
+            };
+        }
         self.rebuild_sidebar_tree();
         self.copy_toast = Some((
             Instant::now() + Duration::from_millis(2000),
@@ -7407,7 +7508,10 @@ impl App {
 
     pub fn scroll_chat_down(&mut self, lines: u16) {
         self.selected_outline_idx = None;
-        let next = self.chat_scroll.saturating_add(lines).min(self.chat_max_scroll);
+        let next = self
+            .chat_scroll
+            .saturating_add(lines)
+            .min(self.chat_max_scroll);
         self.chat_scroll = next;
         if self.chat_scroll >= self.chat_max_scroll {
             self.auto_follow_chat = true;
@@ -7637,14 +7741,8 @@ impl App {
                     return None;
                 }
                 let candidates = [
-                    (
-                        "auto",
-                        "Auto 自动执行模式（自动读写修改与运行命令）",
-                    ),
-                    (
-                        "plan",
-                        "Plan 只读规划模式（先分析出方案，不直接改文件）",
-                    ),
+                    ("auto", "Auto 自动执行模式（自动读写修改与运行命令）"),
+                    ("plan", "Plan 只读规划模式（先分析出方案，不直接改文件）"),
                 ];
                 let items: Vec<SlashSuggestionItem> = candidates
                     .into_iter()
@@ -7683,9 +7781,7 @@ impl App {
                     .iter()
                     .find(|s| s.family == active_fam && !s.tiers.is_empty())
                     .map(|s| s.tiers.clone())
-                    .unwrap_or_else(|| {
-                        vec!["Low".into(), "Medium".into(), "High".into()]
-                    });
+                    .unwrap_or_else(|| vec!["Low".into(), "Medium".into(), "High".into()]);
                 if tiers.iter().any(|t| t.eq_ignore_ascii_case(arg_trimmed)) {
                     return None;
                 }
@@ -7972,7 +8068,10 @@ impl App {
                             self.on_composer_text_edited();
                             self.copy_toast = Some((
                                 Instant::now() + Duration::from_millis(2600),
-                                format!(" ℹ 用法：{} {}（请继续输入后按 Enter 发送） ", spec.cmd, spec.arg_hint),
+                                format!(
+                                    " ℹ 用法：{} {}（请继续输入后按 Enter 发送） ",
+                                    spec.cmd, spec.arg_hint
+                                ),
                             ));
                             return;
                         }
@@ -7985,10 +8084,7 @@ impl App {
                 .iter()
                 .any(|s| s.name.eq_ignore_ascii_case(cmd_raw))
             {
-                self.handle_slash_command(
-                    trimmed.strip_prefix('/').unwrap_or(trimmed),
-                    persist,
-                );
+                self.handle_slash_command(trimmed.strip_prefix('/').unwrap_or(trimmed), persist);
                 return;
             }
         }
@@ -8028,7 +8124,7 @@ impl App {
                     thinking: None,
                     content: "该会话当前正在另一个终端的 `agy` 窗口中打开运行（会话锁占用中）。\n为避免两个窗口同时写入造成历史覆盖与请求冲突，已为你保留输入框中的文字：你可以切换到左侧其他会话，或右键工作区选择「新增会话」后直接按 `Enter` 发送。".into(),
                 });
-                self.chat_cache.key = None;
+                self.invalidate_chat_cache();
                 self.auto_follow_chat = true;
             }
             return;
@@ -8052,7 +8148,7 @@ impl App {
             thinking: None,
             content: prompt_str.clone(),
         });
-        self.chat_cache.key = None;
+        self.invalidate_chat_cache();
         self.auto_follow_chat = true;
         self.auto_follow_outline = true;
 
@@ -8188,7 +8284,10 @@ impl App {
 
     pub fn scroll_btw(&mut self, delta: i16) {
         if let Some(drawer) = &mut self.btw_drawer {
-            drawer.scroll = drawer.scroll.saturating_add_signed(delta).min(drawer.max_scroll);
+            drawer.scroll = drawer
+                .scroll
+                .saturating_add_signed(delta)
+                .min(drawer.max_scroll);
         }
     }
 
@@ -8434,13 +8533,13 @@ impl App {
                         self.model_name
                     ),
                 });
-                self.chat_cache.key = None;
+                self.invalidate_chat_cache();
                 self.auto_follow_chat = true;
             }
             "thinking" => match arg.to_ascii_lowercase().as_str() {
                 "on" | "1" | "true" => {
                     self.show_thinking = true;
-                    self.chat_cache.key = None;
+                    self.invalidate_chat_cache();
                     self.copy_toast = Some((
                         Instant::now() + Duration::from_millis(2200),
                         " ✓ 已展开思考过程 (/thinking on) ".into(),
@@ -8448,7 +8547,7 @@ impl App {
                 }
                 "off" | "0" | "false" => {
                     self.show_thinking = false;
-                    self.chat_cache.key = None;
+                    self.invalidate_chat_cache();
                     self.copy_toast = Some((
                         Instant::now() + Duration::from_millis(2200),
                         " ✓ 已收起思考过程 (/thinking off) ".into(),
@@ -8456,7 +8555,7 @@ impl App {
                 }
                 _ => {
                     self.toggle_thinking();
-                    self.chat_cache.key = None;
+                    self.invalidate_chat_cache();
                     self.copy_toast = Some((
                         Instant::now() + Duration::from_millis(2200),
                         if self.show_thinking {
@@ -8499,7 +8598,7 @@ impl App {
                     thinking: None,
                     content: summary,
                 });
-                self.chat_cache.key = None;
+                self.invalidate_chat_cache();
                 self.auto_follow_chat = true;
             }
             "open" => {
@@ -8599,7 +8698,7 @@ impl App {
                         - `@` 引用文件 · `Ctrl+X` 停止回复 · `Ctrl+F` 搜索会话 · `Ctrl+C` 复制纯文本"
                         .into(),
                 });
-                self.chat_cache.key = None;
+                self.invalidate_chat_cache();
                 self.auto_follow_chat = true;
             }
             "usage" | "quota" => {
@@ -8629,7 +8728,7 @@ impl App {
                          - **Claude / GPT**：5h 剩余 `{tp_5h}` ｜ 周剩余 `{tp_wk}`"
                     ),
                 });
-                self.chat_cache.key = None;
+                self.invalidate_chat_cache();
                 self.auto_follow_chat = true;
             }
             "mode" => match arg.to_ascii_lowercase().as_str() {
@@ -8742,7 +8841,7 @@ impl App {
                 self.local_pending_reply = None;
                 self.demo_anim = false;
                 self.chat_selection = None;
-                self.chat_cache.key = None;
+                self.invalidate_chat_cache();
                 self.last_rendered_chat_lines.clear();
                 self.chat_scroll = 0;
             }
@@ -8756,7 +8855,7 @@ impl App {
                     thinking: None,
                     content: format!("未知命令：`/{other}`（输入 `/help` 查看可用命令）"),
                 });
-                self.chat_cache.key = None;
+                self.invalidate_chat_cache();
                 self.auto_follow_chat = true;
             }
         }
@@ -9008,15 +9107,11 @@ fn emit_host_window_action(action: &str, seq: u64, maximized: bool) {
         std::env::var_os("RATATUI_ANTICLI_WINDOW_ACTION_FILE").filter(|v| !v.is_empty())
     {
         let target = PathBuf::from(path);
-        let tmp = target.with_extension("json.tmp");
         let payload = serde_json::json!({
             "seq": seq,
             "action": action,
-        })
-        .to_string();
-        if std::fs::write(&tmp, payload.as_bytes()).is_ok() {
-            let _ = std::fs::rename(&tmp, &target);
-        }
+        });
+        let _ = crate::sessions::save_json_compact_atomic(&target, &payload);
         return;
     }
 

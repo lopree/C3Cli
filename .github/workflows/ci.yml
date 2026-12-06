@@ -18,7 +18,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libsqlite3-dev
+          sudo apt-get install -y pkg-config libsqlite3-dev python3-gi python3-cairo gir1.2-gtk-3.0 gir1.2-vte-2.91
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -28,11 +28,17 @@ jobs:
       - name: Cache Cargo registry and build
         uses: Swatinem/rust-cache@v2
 
+      - name: Run rustfmt check
+        run: cargo fmt --all -- --check
+
       - name: Run Clippy
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Run unit tests
         run: cargo test
+
+      - name: Run macos_shell self-test
+        run: python3 src/macos_shell.py --self-test
 
       - name: Run smoke test
         run: cargo run -- --smoke-test

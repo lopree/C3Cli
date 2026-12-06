@@ -1,12 +1,13 @@
 use crate::app::{ChatMessage, MessageRole};
 use rusqlite::{Connection, OpenFlags, params};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -125,9 +126,7 @@ fn format_bucket(bucket: Option<&QuotaBucket>, include_reset: bool) -> String {
         return "--".to_string();
     };
     let pct = (frac * 100.0).clamp(0.0, 100.0);
-    if include_reset
-        && let Some(secs) = b.effective_reset_secs()
-    {
+    if include_reset && let Some(secs) = b.effective_reset_secs() {
         format!("{pct:.1}%({})", format_seconds(secs))
     } else {
         format!("{pct:.1}%")
@@ -223,7 +222,9 @@ pub struct TokenBucketTotals {
 impl TokenBucketTotals {
     pub fn add_assign(&mut self, other: &Self) {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
-        self.cache_read_tokens = self.cache_read_tokens.saturating_add(other.cache_read_tokens);
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(other.cache_read_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.step_count = self.step_count.saturating_add(other.step_count);
         self.cost_nanodollars = self.cost_nanodollars.saturating_add(other.cost_nanodollars);
@@ -379,6 +380,80 @@ pub fn format_token_speed(tps: Option<f64>) -> String {
     }
 }
 
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically writes `bytes` to `path` via a unique same-directory temp file (`write_all` +
+/// `sync_data` + `rename`), removing the temp file on any failure.
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("atomic");
+    let pid = std::process::id();
+
+    let (mut file, tmp_path) = loop {
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".{base_name}.tmp.{pid}.{seq}");
+        let candidate = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(&tmp_name),
+            _ => PathBuf::from(&tmp_name),
+        };
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (f, candidate),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_data()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(file);
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub(crate) fn load_json_opt<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim_start_matches('\u{FEFF}');
+    serde_json::from_str::<T>(trimmed).ok()
+}
+
+pub(crate) fn load_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> T {
+    load_json_opt(path).unwrap_or_default()
+}
+
+pub(crate) fn save_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<()> {
+    let mut buf = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
+    buf.push(b'\n');
+    atomic_write_bytes(path, &buf)
+}
+
+pub(crate) fn save_json_compact_atomic<T: Serialize + ?Sized>(
+    path: &Path,
+    value: &T,
+) -> io::Result<()> {
+    let buf = serde_json::to_vec(value).map_err(io::Error::other)?;
+    atomic_write_bytes(path, &buf)
+}
+
 pub fn antigravity_cli_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".gemini").join("antigravity-cli"))
 }
@@ -404,7 +479,7 @@ pub fn ensure_human_profile_in_dir(config_dir: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(config_dir)?;
     let path = config_dir.join("HUMAN.md");
     if !path.exists() {
-        fs::write(&path, HUMAN_PROFILE_TEMPLATE)?;
+        atomic_write_bytes(&path, HUMAN_PROFILE_TEMPLATE.as_bytes())?;
     }
     Ok(path)
 }
@@ -414,7 +489,7 @@ pub fn ensure_global_rules_in_dir(config_dir: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(config_dir)?;
     let path = config_dir.join("GEMINI.md");
     if !path.exists() {
-        fs::write(&path, GLOBAL_RULES_TEMPLATE)?;
+        atomic_write_bytes(&path, GLOBAL_RULES_TEMPLATE.as_bytes())?;
     }
     Ok(path)
 }
@@ -434,10 +509,7 @@ pub fn load_default_model() -> String {
     let Some(path) = antigravity_cli_dir().map(|d| d.join("settings.json")) else {
         return "Gemini".into();
     };
-    let Ok(raw) = fs::read_to_string(path) else {
-        return "Gemini".into();
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+    let Some(val) = load_json_opt::<serde_json::Value>(&path) else {
         return "Gemini".into();
     };
     val.get("model")
@@ -510,10 +582,7 @@ fn load_discovered_models_from_disk() -> Vec<DiscoveredAgyModel> {
     let Some(path) = discovered_models_cache_path() else {
         return Vec::new();
     };
-    let Ok(raw) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    serde_json::from_str::<Vec<DiscoveredAgyModel>>(&raw).unwrap_or_default()
+    load_json_or_default(&path)
 }
 
 /// Populates the in-memory dynamic model registry once from `~/.gemini/antigravity-cli/ratatui_models_cache.json`.
@@ -544,12 +613,7 @@ pub fn store_discovered_models_cache(models: &[DiscoveredAgyModel]) {
             *guard = models.to_vec();
         }
         if let Some(path) = discovered_models_cache_path() {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if let Ok(formatted) = serde_json::to_string_pretty(models) {
-                let _ = fs::write(path, format!("{formatted}\n"));
-            }
+            let _ = save_json_atomic(&path, models);
         }
     }
     #[cfg(test)]
@@ -625,23 +689,28 @@ pub fn parse_agy_models_output(raw: &str) -> Vec<DiscoveredAgyModel> {
     let mut out = Vec::new();
     let mut seen_ids = HashSet::new();
 
-    let push_entry = |id: &str, label: &str, out: &mut Vec<DiscoveredAgyModel>, seen: &mut HashSet<String>| {
-        let clean_id = id.trim();
-        let clean_label = label.trim();
-        if !clean_id.is_empty() && !clean_label.is_empty() && seen.insert(clean_id.to_string()) {
-            out.push(DiscoveredAgyModel {
-                id: clean_id.to_string(),
-                label: clean_label.to_string(),
-            });
-        }
-    };
+    let push_entry =
+        |id: &str, label: &str, out: &mut Vec<DiscoveredAgyModel>, seen: &mut HashSet<String>| {
+            let clean_id = id.trim();
+            let clean_label = label.trim();
+            if !clean_id.is_empty() && !clean_label.is_empty() && seen.insert(clean_id.to_string())
+            {
+                out.push(DiscoveredAgyModel {
+                    id: clean_id.to_string(),
+                    label: clean_label.to_string(),
+                });
+            }
+        };
 
-    let parse_tsv_block = |text: &str, out: &mut Vec<DiscoveredAgyModel>, seen: &mut HashSet<String>| {
+    let parse_tsv_block = |text: &str,
+                           out: &mut Vec<DiscoveredAgyModel>,
+                           seen: &mut HashSet<String>| {
         for line in text.lines() {
             if let Some((id, label)) = line.split_once('\t') {
                 let id_t = id.trim();
                 let label_t = label.trim();
-                if !id_t.is_empty() && !id_t.chars().any(char::is_whitespace) && !label_t.is_empty() {
+                if !id_t.is_empty() && !id_t.chars().any(char::is_whitespace) && !label_t.is_empty()
+                {
                     push_entry(id_t, label_t, out, seen);
                 }
             }
@@ -879,7 +948,8 @@ pub fn build_model_catalog_with_discovered(
                     if a.tiers.len() > 1
                         && a.tiers.iter().all(|t| standard_effort_rank(t).is_some())
                     {
-                        a.tiers.sort_by_key(|t| standard_effort_rank(t).unwrap_or(99));
+                        a.tiers
+                            .sort_by_key(|t| standard_effort_rank(t).unwrap_or(99));
                     }
                     let default_tier_idx = if a
                         .first_seen_tier
@@ -942,7 +1012,10 @@ pub fn build_model_catalog(current: &str, default_model: &str) -> Vec<ModelFamil
 }
 
 /// Finds `(family_idx, tier_indices_per_family)` for initializing the model picker UI.
-pub fn init_picker_selection(catalog: &[ModelFamilySpec], active_model: &str) -> (usize, Vec<usize>) {
+pub fn init_picker_selection(
+    catalog: &[ModelFamilySpec],
+    active_model: &str,
+) -> (usize, Vec<usize>) {
     let mut tier_indices: Vec<usize> = catalog.iter().map(|c| c.default_tier_idx).collect();
     let (fam, tier_opt) = split_model_and_tier(active_model);
 
@@ -989,7 +1062,8 @@ impl OrchestratorConfig {
 
 pub fn is_orchestrator_model(model_name: &str) -> bool {
     let (fam, _) = split_model_and_tier(model_name);
-    fam.eq_ignore_ascii_case("Orchestrator") || model_name.to_ascii_lowercase().contains("orchestrator")
+    fam.eq_ignore_ascii_case("Orchestrator")
+        || model_name.to_ascii_lowercase().contains("orchestrator")
 }
 
 pub fn orchestrator_variant_to_planner_family(variant: &str) -> &'static str {
@@ -1052,9 +1126,7 @@ pub fn load_orchestrator_config() -> OrchestratorConfig {
 
 pub fn save_orchestrator_config_to_path(path: &Path, cfg: &OrchestratorConfig) -> io::Result<()> {
     let mut root = if path.exists() {
-        let raw = fs::read_to_string(path)?;
-        serde_json::from_str::<serde_json::Value>(&raw)
-            .unwrap_or_else(|_| serde_json::json!({}))
+        load_json_opt::<serde_json::Value>(path).unwrap_or_else(|| serde_json::json!({}))
     } else {
         serde_json::json!({})
     };
@@ -1067,11 +1139,7 @@ pub fn save_orchestrator_config_to_path(path: &Path, cfg: &OrchestratorConfig) -
                 "executor": cfg.executor,
             }),
         );
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let formatted = serde_json::to_string_pretty(&root).map_err(io::Error::other)?;
-        fs::write(path, format!("{formatted}\n"))?;
+        save_json_atomic(path, &root)?;
     }
     Ok(())
 }
@@ -1089,9 +1157,7 @@ pub fn save_default_model(new_model: &str) -> io::Result<()> {
         return Ok(());
     };
     let mut root = if path.exists() {
-        let raw = fs::read_to_string(&path)?;
-        serde_json::from_str::<serde_json::Value>(&raw)
-            .unwrap_or_else(|_| serde_json::json!({}))
+        load_json_opt::<serde_json::Value>(&path).unwrap_or_else(|| serde_json::json!({}))
     } else {
         serde_json::json!({})
     };
@@ -1101,8 +1167,7 @@ pub fn save_default_model(new_model: &str) -> io::Result<()> {
             "model".to_string(),
             serde_json::Value::String(new_model.to_string()),
         );
-        let formatted = serde_json::to_string_pretty(&root).map_err(io::Error::other)?;
-        fs::write(path, format!("{formatted}\n"))?;
+        save_json_atomic(&path, &root)?;
     }
     Ok(())
 }
@@ -1139,29 +1204,20 @@ pub struct CreatedSessionRecord {
 }
 
 fn load_created_sessions_in_dir(base_dir: &Path) -> BTreeMap<String, CreatedSessionRecord> {
-    let path = base_dir.join("ratatui_created_sessions.json");
-    let Ok(raw) = fs::read_to_string(path) else {
-        return BTreeMap::new();
-    };
-    serde_json::from_str::<BTreeMap<String, CreatedSessionRecord>>(&raw).unwrap_or_default()
+    load_json_or_default(&base_dir.join("ratatui_created_sessions.json"))
 }
 
 fn save_created_sessions_in_dir(
     base_dir: &Path,
     records: &BTreeMap<String, CreatedSessionRecord>,
 ) -> io::Result<()> {
-    fs::create_dir_all(base_dir)?;
-    let path = base_dir.join("ratatui_created_sessions.json");
-    let json = serde_json::to_string_pretty(records).map_err(io::Error::other)?;
-    let tmp_path = base_dir.join(format!(
-        ".ratatui_created_sessions.json.tmp.{}",
-        std::process::id()
-    ));
-    fs::write(&tmp_path, format!("{json}\n"))?;
-    fs::rename(&tmp_path, path)
+    save_json_atomic(&base_dir.join("ratatui_created_sessions.json"), records)
 }
 
-fn inspect_transcript_fallback(base_dir: &Path, session_id: &str) -> Option<(usize, String, String)> {
+fn inspect_transcript_fallback(
+    base_dir: &Path,
+    session_id: &str,
+) -> Option<(usize, String, String)> {
     let path = transcript_path_in_dir(base_dir, session_id);
     let meta = fs::metadata(&path).ok()?;
     if meta.len() == 0 {
@@ -1303,10 +1359,7 @@ pub fn session_titles_path() -> Option<PathBuf> {
 
 pub fn load_custom_session_titles_in_dir(base_dir: &Path) -> BTreeMap<String, String> {
     let path = base_dir.join("ratatui_session_titles.json");
-    let Ok(raw) = fs::read_to_string(path) else {
-        return BTreeMap::new();
-    };
-    let Ok(parsed) = serde_json::from_str::<BTreeMap<String, String>>(&raw) else {
+    let Some(parsed) = load_json_opt::<BTreeMap<String, String>>(&path) else {
         return BTreeMap::new();
     };
     parsed
@@ -1327,12 +1380,7 @@ pub fn save_custom_session_titles_in_dir(
     base_dir: &Path,
     titles: &BTreeMap<String, String>,
 ) -> io::Result<()> {
-    fs::create_dir_all(base_dir)?;
-    let path = base_dir.join("ratatui_session_titles.json");
-    let json = serde_json::to_string_pretty(titles).map_err(io::Error::other)?;
-    let tmp_path = base_dir.join(format!(".ratatui_session_titles.json.tmp.{}", std::process::id()));
-    fs::write(&tmp_path, format!("{json}\n"))?;
-    fs::rename(&tmp_path, path)
+    save_json_atomic(&base_dir.join("ratatui_session_titles.json"), titles)
 }
 
 /// Returns `~/.gemini/antigravity-cli/ratatui_outline_labels.json` storing custom outline labels per session & turn.
@@ -1343,10 +1391,7 @@ pub fn custom_outline_labels_path() -> Option<PathBuf> {
 pub fn load_custom_outline_labels_from_path(
     path: &Path,
 ) -> HashMap<String, HashMap<usize, String>> {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return HashMap::new();
-    };
-    let Ok(parsed) = serde_json::from_str::<HashMap<String, HashMap<String, String>>>(&raw) else {
+    let Some(parsed) = load_json_opt::<HashMap<String, HashMap<String, String>>>(path) else {
         return HashMap::new();
     };
     parsed
@@ -1381,9 +1426,6 @@ pub fn save_custom_outline_labels_to_path(
     path: &Path,
     labels: &HashMap<String, HashMap<usize, String>>,
 ) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let ordered: BTreeMap<&str, BTreeMap<usize, &str>> = labels
         .iter()
         .filter(|(_, m)| !m.is_empty())
@@ -1393,10 +1435,7 @@ pub fn save_custom_outline_labels_to_path(
             (sid.as_str(), inner)
         })
         .collect();
-    let json = serde_json::to_string_pretty(&ordered).map_err(io::Error::other)?;
-    let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    fs::write(&tmp_path, format!("{json}\n"))?;
-    fs::rename(&tmp_path, path)
+    save_json_atomic(path, &ordered)
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -1605,11 +1644,7 @@ fn read_annotation_pbtxt_title(base_dir: &Path, session_id: &str) -> Option<(Str
 }
 
 /// Renames a conversation in `ratatui_session_titles.json`, `annotations/<id>.pbtxt`, and `conversation_summaries.db`.
-pub fn rename_session_in_dir(
-    base_dir: &Path,
-    session_id: &str,
-    new_title: &str,
-) -> io::Result<()> {
+pub fn rename_session_in_dir(base_dir: &Path, session_id: &str, new_title: &str) -> io::Result<()> {
     validate_session_id(session_id)?;
     let trimmed = new_title.trim();
     if trimmed.is_empty() {
@@ -1629,7 +1664,7 @@ pub fn rename_session_in_dir(
     let annotations_dir = base_dir.join("annotations");
     fs::create_dir_all(&annotations_dir)?;
     let pbtxt_path = annotations_dir.join(format!("{session_id}.pbtxt"));
-    fs::write(pbtxt_path, format_pbtxt_title(trimmed))?;
+    atomic_write_bytes(&pbtxt_path, format_pbtxt_title(trimmed).as_bytes())?;
 
     let db_path = base_dir.join("conversation_summaries.db");
     if db_path.exists()
@@ -1711,9 +1746,13 @@ pub fn delete_session_in_dir(base_dir: &Path, session_id: &str) -> io::Result<()
         let _ = fs::remove_dir_all(&brain_dir);
     }
     for rel_file in [
-        base_dir.join("conversations").join(format!("{session_id}.db")),
+        base_dir
+            .join("conversations")
+            .join(format!("{session_id}.db")),
         base_dir.join("presence").join(format!("{session_id}.lock")),
-        base_dir.join("annotations").join(format!("{session_id}.pbtxt")),
+        base_dir
+            .join("annotations")
+            .join(format!("{session_id}.pbtxt")),
     ] {
         if rel_file.is_file() {
             let _ = fs::remove_file(rel_file);
@@ -1739,7 +1778,7 @@ pub fn delete_session_in_dir(base_dir: &Path, session_id: &str) -> io::Result<()
         body.push_str(&id);
         body.push('\n');
     }
-    let _ = fs::write(deleted_file, body);
+    let _ = atomic_write_bytes(&deleted_file, body.as_bytes());
 
     let db_path = base_dir.join("conversation_summaries.db");
     if db_path.exists()
@@ -1772,7 +1811,11 @@ pub fn has_real_conversation_db(session_id: &str) -> bool {
         return false;
     }
     antigravity_cli_dir()
-        .map(|d| d.join("conversations").join(format!("{session_id}.db")).is_file())
+        .map(|d| {
+            d.join("conversations")
+                .join(format!("{session_id}.db"))
+                .is_file()
+        })
         .unwrap_or(false)
 }
 
@@ -1808,8 +1851,8 @@ pub fn is_session_locked_by_other_process(session_id: &str) -> bool {
     if has_alive_persistent_agy_worker(session_id) {
         return false;
     }
-    let Some(lock_path) = antigravity_cli_dir()
-        .map(|d| d.join("presence").join(format!("{session_id}.lock")))
+    let Some(lock_path) =
+        antigravity_cli_dir().map(|d| d.join("presence").join(format!("{session_id}.lock")))
     else {
         return false;
     };
@@ -1986,8 +2029,7 @@ pub fn build_session_cli_args(
     session_id: Option<&str>,
     has_real_conversation: bool,
 ) -> Vec<String> {
-    if has_real_conversation
-        && let Some(cid) = session_id.map(str::trim).filter(|s| !s.is_empty())
+    if has_real_conversation && let Some(cid) = session_id.map(str::trim).filter(|s| !s.is_empty())
     {
         return vec!["--conversation".to_string(), cid.to_string()];
     }
@@ -2241,7 +2283,11 @@ pub fn detect_logged_in_account_in_dir(cli_dir: &Path) -> Option<String> {
             if !name.starts_with("cli-") || !name.ends_with(".log") {
                 return None;
             }
-            let mtime = e.metadata().ok()?.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            let mtime = e
+                .metadata()
+                .ok()?
+                .modified()
+                .unwrap_or(SystemTime::UNIX_EPOCH);
             Some((mtime, p))
         })
         .collect();
@@ -2261,15 +2307,96 @@ pub fn detect_logged_in_account() -> Option<String> {
     antigravity_cli_dir().and_then(|dir| detect_logged_in_account_in_dir(&dir))
 }
 
+/// Executes `cmd` with null stdin and piped stdout/stderr, killing and reaping the child
+/// (and its Unix process group) if it fails to finish within `timeout`.
+pub(crate) fn run_command_output_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> io::Result<std::process::Output> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = spawn_with_etxtbsy_retry(cmd)?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_handle = thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stdout_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stderr_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    #[cfg(unix)]
+                    {
+                        unsafe extern "C" {
+                            fn kill(pid: i32, sig: i32) -> i32;
+                        }
+                        let pid = child.id() as i32;
+                        if pid > 0 {
+                            // SAFETY: `child` was placed in its own process group (`pgid == pid`)
+                            // via `CommandExt::process_group(0)`, so `-pid` targets only its group.
+                            unsafe {
+                                let _ = kill(-pid, 9);
+                            }
+                        }
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("外部命令执行超时（>{timeout:?}）"),
+                    ));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(err);
+            }
+        }
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// Probes `agy --version` using `agy_bin` and extracts the trimmed semantic version token.
 pub fn detect_agy_version_with_bin(agy_bin: &Path) -> Option<String> {
-    let output = Command::new(agy_bin)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .ok()?;
+    let mut cmd = Command::new(agy_bin);
+    cmd.arg("--version");
+    let output = run_command_output_with_timeout(&mut cmd, Duration::from_secs(5)).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -2278,7 +2405,9 @@ pub fn detect_agy_version_with_bin(agy_bin: &Path) -> Option<String> {
     let combined = if stdout.is_empty() { stderr } else { stdout };
     let first_line = combined.lines().next()?.trim();
     let mut rest = first_line;
-    if let Some(after_agy) = rest.strip_prefix("agy").or_else(|| rest.strip_prefix("AGY"))
+    if let Some(after_agy) = rest
+        .strip_prefix("agy")
+        .or_else(|| rest.strip_prefix("AGY"))
         && after_agy.starts_with(char::is_whitespace)
     {
         rest = after_agy.trim_start();
@@ -2301,12 +2430,9 @@ pub fn detect_agy_version() -> Option<String> {
 
 /// Queries `<agy_bin> --output-format json models` (note: global flag must precede `models`).
 pub fn fetch_agy_models_with_bin(agy_bin: &Path) -> Result<Vec<DiscoveredAgyModel>, String> {
-    let output = Command::new(agy_bin)
-        .args(["--output-format", "json", "models"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+    let mut cmd = Command::new(agy_bin);
+    cmd.args(["--output-format", "json", "models"]);
+    let output = run_command_output_with_timeout(&mut cmd, Duration::from_secs(15))
         .map_err(|err| format!("无法执行 agy models：{err}"))?;
 
     let stdout_raw = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -2326,7 +2452,10 @@ pub fn fetch_agy_models_with_bin(agy_bin: &Path) -> Result<Vec<DiscoveredAgyMode
     } else if !fallback.is_empty() {
         fallback
     } else {
-        format!("agy --output-format json models 未返回模型列表（退出码 {:?}）", output.status.code())
+        format!(
+            "agy --output-format json models 未返回模型列表（退出码 {:?}）",
+            output.status.code()
+        )
     })
 }
 
@@ -2351,13 +2480,9 @@ pub struct AgyUpdateOutcome {
 
 fn run_agy_update_internal(agy_bin: &Path) -> (AgyUpdateOutcome, Vec<DiscoveredAgyModel>) {
     let old_version = detect_agy_version_with_bin(agy_bin);
-    let output = match Command::new(agy_bin)
-        .arg("update")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-    {
+    let mut update_cmd = Command::new(agy_bin);
+    update_cmd.arg("update");
+    let output = match run_command_output_with_timeout(&mut update_cmd, Duration::from_secs(120)) {
         Ok(out) => out,
         Err(err) => {
             let outcome = AgyUpdateOutcome {
@@ -2415,7 +2540,9 @@ fn run_agy_update_internal(agy_bin: &Path) -> (AgyUpdateOutcome, Vec<DiscoveredA
     ) || (old_version.is_none() && new_version.is_some());
 
     let ver_summary = match (&old_version, &new_version) {
-        (Some(old_v), Some(new_v)) if old_v != new_v => format!("已从 `v{old_v}` 升级至 **`v{new_v}`**"),
+        (Some(old_v), Some(new_v)) if old_v != new_v => {
+            format!("已从 `v{old_v}` 升级至 **`v{new_v}`**")
+        }
         (_, Some(new_v)) => format!("已是最新版本 **`v{new_v}`**"),
         _ => "检查完成".to_string(),
     };
@@ -2501,7 +2628,10 @@ pub(crate) fn is_transient_agy_network_error(raw: &str) -> bool {
         "502 bad gateway",
         "504 gateway timeout",
     ];
-    if transient_markers.iter().any(|marker| lower.contains(marker)) {
+    if transient_markers
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
         return true;
     }
     if lower.trim().ends_with("eof") {
@@ -2904,6 +3034,77 @@ struct PersistentAgyWorker {
     last_used: Instant,
 }
 
+#[cfg(target_os = "linux")]
+fn attach_linux_parent_death_signal(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    unsafe extern "C" {
+        fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
+        fn getppid() -> i32;
+        fn raise(sig: i32) -> i32;
+    }
+
+    const PR_SET_PDEATHSIG: i32 = 1;
+    const SIGTERM: i32 = 15;
+    let expected_ppid = std::process::id() as i32;
+
+    // SAFETY: Post-fork `pre_exec` invokes only async-signal-safe libc syscalls (`prctl`,
+    // `getppid`, `raise`) with zero heap allocations or mutex operations.
+    unsafe {
+        cmd.pre_exec(move || {
+            if prctl(PR_SET_PDEATHSIG, SIGTERM as usize, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if getppid() != expected_ppid {
+                let _ = raise(SIGTERM);
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn attach_linux_parent_death_signal(_cmd: &mut Command) {}
+
+type SpawnJob = (Command, mpsc::SyncSender<io::Result<Child>>);
+static PDEATHSIG_SPAWNER: OnceLock<Mutex<mpsc::Sender<SpawnJob>>> = OnceLock::new();
+
+/// Spawns `cmd` from a single process-lifetime daemon thread with Linux `PR_SET_PDEATHSIG`.
+///
+/// Using an immortal spawner thread is critical on Linux because `PR_SET_PDEATHSIG` triggers when
+/// the *spawning OS thread* exits (`man 2 prctl`): spawning warm `agy` workers directly from
+/// short-lived per-turn worker threads would otherwise terminate them as soon as turn 1 finishes.
+fn spawn_child_with_parent_death_sig(cmd: Command) -> io::Result<Child> {
+    let spawner_mutex = PDEATHSIG_SPAWNER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<SpawnJob>();
+        let _ = thread::Builder::new()
+            .name("anticli-proc-spawner".into())
+            .spawn(move || {
+                while let Ok((mut job_cmd, reply_tx)) = rx.recv() {
+                    attach_linux_parent_death_signal(&mut job_cmd);
+                    let res = spawn_with_etxtbsy_retry(&mut job_cmd);
+                    let _ = reply_tx.send(res);
+                }
+            });
+        Mutex::new(tx)
+    });
+
+    let (reply_tx, reply_rx) = mpsc::sync_channel::<io::Result<Child>>(1);
+    let send_ok = {
+        let tx = spawner_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        tx.send((cmd, reply_tx))
+    };
+    match send_ok {
+        Ok(()) => reply_rx
+            .recv()
+            .unwrap_or_else(|_| Err(io::Error::other("spawner thread disconnected"))),
+        Err(mpsc::SendError((mut fallback_cmd, _))) => {
+            attach_linux_parent_death_signal(&mut fallback_cmd);
+            spawn_with_etxtbsy_retry(&mut fallback_cmd)
+        }
+    }
+}
+
 /// Spawns `cmd`, retrying briefly on Linux `ETXTBSY` (`os error 26`) caused by concurrent
 /// `fork()` inheriting a freshly written executable's file descriptor in parallel threads.
 fn spawn_with_etxtbsy_retry(cmd: &mut Command) -> io::Result<Child> {
@@ -2936,35 +3137,6 @@ impl PersistentAgyWorker {
         exec_mode: ExecutionMode,
         settings_override_json: Option<&str>,
     ) -> Result<Self, String> {
-        Self::spawn_with_options(
-            agy_bin,
-            conversation_id,
-            ui_session_id,
-            workspace_dir,
-            extra_dirs,
-            model_slug,
-            exec_mode,
-            None,
-            None,
-            settings_override_json,
-            false,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_with_options(
-        agy_bin: &Path,
-        conversation_id: Option<&str>,
-        ui_session_id: Option<&str>,
-        workspace_dir: &str,
-        extra_dirs: &[PathBuf],
-        model_slug: Option<&str>,
-        exec_mode: ExecutionMode,
-        agent_slug: Option<&str>,
-        effort_slug: Option<&str>,
-        settings_override_json: Option<&str>,
-        disable_slash_commands: bool,
-    ) -> Result<Self, String> {
         let mut cmd = Command::new(agy_bin);
         let mut allowed_dirs = HashSet::new();
         if Path::new(workspace_dir).is_dir() {
@@ -2979,20 +3151,11 @@ impl PersistentAgyWorker {
         if let Some(cid) = conversation_id {
             cmd.arg("--conversation").arg(cid);
         }
-        if let Some(agent) = agent_slug {
-            cmd.arg("--agent").arg(agent);
-        }
         if let Some(slug) = model_slug {
             cmd.arg("--model").arg(slug);
         }
-        if let Some(effort) = effort_slug {
-            cmd.arg("--effort").arg(effort);
-        }
         if let Some(settings_json) = settings_override_json {
             cmd.arg("--settings").arg(settings_json);
-        }
-        if disable_slash_commands {
-            cmd.arg("--disable-slash-commands");
         }
         if let Some(ask_sock) = active_ask_sock() {
             cmd.env("RATATUI_ANTICLI_ASK_SOCK", ask_sock);
@@ -3013,7 +3176,7 @@ impl PersistentAgyWorker {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = spawn_with_etxtbsy_retry(&mut cmd)
+        let mut child = spawn_child_with_parent_death_sig(cmd)
             .map_err(|err| format!("无法启动 `agy` 常驻命令行进程：{err}"))?;
 
         let stdin = child.stdin.take();
@@ -3697,8 +3860,9 @@ fn run_agy_turn_cancellable_in_dir(
     let max_attempts = max_transient_attempts_for_prompt(&prompt);
 
     for attempt in 1..=max_attempts {
-        let baseline_lines = transcript_base_dir
-            .map_or(0, |dir| transcript_line_count_in_dir(dir, &current_session_id));
+        let baseline_lines = transcript_base_dir.map_or(0, |dir| {
+            transcript_line_count_in_dir(dir, &current_session_id)
+        });
         let resume_existing = initial_resume
             || current_session_id != requested_session_id
             || (allow_db_lookup && has_real_conversation_db(&current_session_id));
@@ -3927,10 +4091,7 @@ fn validate_session_id(session_id: &str) -> io::Result<()> {
         || session_id.contains('\\')
         || session_id.contains("..")
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "非法的会话 ID",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "非法的会话 ID"));
     }
     Ok(())
 }
@@ -4090,11 +4251,7 @@ fn write_quota_cache_atomic(cache_path: &Path, quota: &QuotaInfo) -> io::Result<
         "updated_at_epoch": now_secs,
         "quota": serde_json::Value::Object(quota_map),
     });
-    let serialized = serde_json::to_string_pretty(&payload)
-        .map_err(|e| io::Error::other(format!("序列化配额缓存失败: {e}")))?;
-    let tmp_path = cache_path.with_extension("json.tmp");
-    fs::write(&tmp_path, serialized)?;
-    fs::rename(&tmp_path, cache_path)
+    save_json_atomic(cache_path, &payload)
 }
 
 fn read_quota_file(path: &Path) -> Option<(Option<SystemTime>, serde_json::Value, QuotaInfo)> {
@@ -4154,8 +4311,7 @@ pub(crate) fn load_statusline_snapshot_from_paths(
         (Some((tm, q_tmp)), None) => {
             if let Some(cp) = cache_path {
                 let cache_mtime = fs::metadata(cp).ok().and_then(|m| m.modified().ok());
-                if cache_mtime.is_none()
-                    || matches!((tm, cache_mtime), (Some(t), Some(c)) if t > c)
+                if cache_mtime.is_none() || matches!((tm, cache_mtime), (Some(t), Some(c)) if t > c)
                 {
                     let _ = write_quota_cache_atomic(cp, q_tmp);
                 }
@@ -4521,12 +4677,15 @@ pub fn load_sessions_from_db_with_repairs(
                 for (sid, title) in &pbtxt_repairs {
                     if validate_session_id(sid).is_ok() {
                         let pbtxt_path = annotations_dir.join(format!("{sid}.pbtxt"));
-                        let _ = fs::write(pbtxt_path, format_pbtxt_title(title));
+                        let _ =
+                            atomic_write_bytes(&pbtxt_path, format_pbtxt_title(title).as_bytes());
                     }
                 }
             }
         }
-        if (!db_repairs.is_empty() || !meta_repairs.is_empty() || !missing_created_inserts.is_empty())
+        if (!db_repairs.is_empty()
+            || !meta_repairs.is_empty()
+            || !missing_created_inserts.is_empty())
             && path.exists()
             && let Ok(rw_conn) = Connection::open_with_flags(
                 path,
@@ -4582,16 +4741,21 @@ pub fn pinned_sessions_path() -> Option<PathBuf> {
     antigravity_cli_dir().map(|d| d.join("ratatui_pinned_sessions.json"))
 }
 
+pub fn read_pinned_session_ids_from_path(path: &Path) -> HashSet<String> {
+    load_json_opt::<Vec<String>>(path)
+        .map(|v| v.into_iter().collect())
+        .unwrap_or_default()
+}
+
+pub fn write_pinned_session_ids_to_path(path: &Path, pinned: &HashSet<String>) -> io::Result<()> {
+    let ordered: BTreeSet<&String> = pinned.iter().collect();
+    save_json_atomic(path, &ordered)
+}
+
 /// Loads pinned session IDs from `~/.gemini/antigravity-cli/ratatui_pinned_sessions.json`.
 pub fn load_pinned_session_ids() -> HashSet<String> {
-    let Some(path) = pinned_sessions_path() else {
-        return HashSet::new();
-    };
-    let Ok(raw) = fs::read_to_string(path) else {
-        return HashSet::new();
-    };
-    serde_json::from_str::<Vec<String>>(&raw)
-        .map(|v| v.into_iter().collect())
+    pinned_sessions_path()
+        .map(|path| read_pinned_session_ids_from_path(&path))
         .unwrap_or_default()
 }
 
@@ -4599,12 +4763,7 @@ pub fn load_pinned_session_ids() -> HashSet<String> {
 pub fn save_pinned_session_ids(pinned: &HashSet<String>) -> io::Result<()> {
     let path = pinned_sessions_path()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "无法定位 HOME 目录"))?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let ordered: BTreeSet<&String> = pinned.iter().collect();
-    let json = serde_json::to_string_pretty(&ordered).map_err(io::Error::other)?;
-    fs::write(path, format!("{json}\n"))
+    write_pinned_session_ids_to_path(&path, pinned)
 }
 
 /// Returns `ratatui_collapsed_workspaces.json` path storing collapsed sidebar workspace paths.
@@ -4613,10 +4772,7 @@ pub fn collapsed_workspaces_path() -> Option<PathBuf> {
 }
 
 pub fn read_collapsed_workspaces_from_path(path: &Path) -> HashSet<String> {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return HashSet::new();
-    };
-    serde_json::from_str::<Vec<String>>(&raw)
+    load_json_opt::<Vec<String>>(path)
         .map(|v| v.into_iter().collect())
         .unwrap_or_default()
 }
@@ -4625,12 +4781,8 @@ pub fn write_collapsed_workspaces_to_path(
     path: &Path,
     collapsed: &HashSet<String>,
 ) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let ordered: BTreeSet<&String> = collapsed.iter().collect();
-    let json = serde_json::to_string_pretty(&ordered).map_err(io::Error::other)?;
-    fs::write(path, format!("{json}\n"))
+    save_json_atomic(path, &ordered)
 }
 
 /// Loads collapsed workspace paths from `~/.gemini/antigravity-cli/ratatui_collapsed_workspaces.json`.
@@ -4719,13 +4871,9 @@ pub fn read_archive_store_from_path(path: &Path) -> ArchiveStore {
 }
 
 pub fn write_archive_store_to_path(path: &Path, store: &ArchiveStore) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let mut normalized = store.clone();
     normalized.normalize();
-    let json = serde_json::to_string_pretty(&normalized).map_err(io::Error::other)?;
-    fs::write(path, format!("{json}\n"))
+    save_json_atomic(path, &normalized)
 }
 
 /// Loads `ArchiveStore` from `~/.gemini/antigravity-cli/ratatui_archived_sessions.json`.
@@ -4756,12 +4904,8 @@ pub fn write_archived_session_ids_to_path(
     path: &Path,
     archived: &HashSet<String>,
 ) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let ordered: BTreeSet<&String> = archived.iter().collect();
-    let json = serde_json::to_string_pretty(&ordered).map_err(io::Error::other)?;
-    fs::write(path, format!("{json}\n"))
+    save_json_atomic(path, &ordered)
 }
 
 /// Returns `ratatui_session_models.json` path storing per-session explicit model selections.
@@ -4770,22 +4914,15 @@ pub fn session_models_path() -> Option<PathBuf> {
 }
 
 pub fn read_session_models_from_path(path: &Path) -> HashMap<String, String> {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return HashMap::new();
-    };
-    serde_json::from_str::<HashMap<String, String>>(&raw).unwrap_or_default()
+    load_json_or_default(path)
 }
 
 pub fn write_session_models_to_path(
     path: &Path,
     models: &HashMap<String, String>,
 ) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let ordered: BTreeMap<&String, &String> = models.iter().collect();
-    let json = serde_json::to_string_pretty(&ordered).map_err(io::Error::other)?;
-    fs::write(path, format!("{json}\n"))
+    save_json_atomic(path, &ordered)
 }
 
 /// Loads persisted per-session model selections from `~/.gemini/antigravity-cli/ratatui_session_models.json`.
@@ -4937,7 +5074,7 @@ pub(crate) fn run_btw_side_question_with_options(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = match spawn_with_etxtbsy_retry(&mut cmd) {
+        let mut child = match spawn_child_with_parent_death_sig(cmd) {
             Ok(c) => c,
             Err(e) => {
                 return BtwOutcome {
@@ -5227,12 +5364,12 @@ impl AskQuestionBridgeServer {
                             {
                                 return;
                             }
-                            let resp = reply_rx
-                                .recv_timeout(Duration::from_secs(295))
-                                .unwrap_or(AskBridgeResponse {
+                            let resp = reply_rx.recv_timeout(Duration::from_secs(295)).unwrap_or(
+                                AskBridgeResponse {
                                     cancelled: true,
                                     answers: Vec::new(),
-                                });
+                                },
+                            );
                             if let Ok(json) = serde_json::to_string(&resp) {
                                 let mut w = &stream;
                                 let _ = w.write_all(format!("{json}\n").as_bytes());
@@ -5282,13 +5419,72 @@ pub fn global_hooks_json_path() -> Option<PathBuf> {
     antigravity_config_dir().map(|d| d.join("hooks.json"))
 }
 
+/// Quotes a filesystem path for POSIX shells using single quotes when it contains spaces
+/// or shell metacharacters, while keeping plain safe paths unquoted.
+pub fn shell_quote_posix_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if !s.is_empty()
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ':' | '@')
+        })
+    {
+        return s.into_owned();
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+pub(crate) fn resolve_hook_target_exe(
+    current_exe: &Path,
+    prod_exe: Option<&Path>,
+) -> Option<PathBuf> {
+    let normalized = current_exe.to_string_lossy().replace('\\', "/");
+    if normalized.contains("/target/debug/deps/") || normalized.contains("/target/release/deps/") {
+        return None;
+    }
+    if (normalized.contains("/target/debug/") || normalized.contains("/target/release/"))
+        && let Some(prod) = prod_exe
+        && prod.is_file()
+    {
+        return Some(prod.to_path_buf());
+    }
+    Some(current_exe.to_path_buf())
+}
+
 pub fn ensure_ask_question_hook_in_path(hooks_path: &Path, exe_path: &Path) -> io::Result<()> {
-    let mut root_map = match fs::read_to_string(hooks_path) {
-        Ok(raw) => serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw)
-            .unwrap_or_default(),
-        Err(_) => serde_json::Map::new(),
+    let (mut root_map, had_bom) = match fs::read_to_string(hooks_path) {
+        Ok(raw) => {
+            let has_bom = raw.starts_with('\u{FEFF}');
+            let trimmed = raw.trim_start_matches('\u{FEFF}').trim();
+            if trimmed.is_empty() {
+                (serde_json::Map::new(), has_bom)
+            } else {
+                match serde_json::from_str::<serde_json::Value>(trimmed) {
+                    Ok(serde_json::Value::Object(map)) => (map, has_bom),
+                    Ok(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "{} 根节点不是 JSON Object，拒绝覆盖以保护用户配置",
+                                hooks_path.display()
+                            ),
+                        ));
+                    }
+                    Err(err) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "解析 {} 失败（{err}），拒绝覆盖以保护用户配置",
+                                hooks_path.display()
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (serde_json::Map::new(), false),
+        Err(err) => return Err(err),
     };
-    let command_str = format!("{} --ask-hook-bridge", exe_path.display());
+    let command_str = format!("{} --ask-hook-bridge", shell_quote_posix_path(exe_path));
     let desired_entry = serde_json::json!({
         "PreToolUse": [
             {
@@ -5304,26 +5500,27 @@ pub fn ensure_ask_question_hook_in_path(hooks_path: &Path, exe_path: &Path) -> i
         ]
     });
     const HOOK_KEY: &str = "ratatui-anticli-ask-question";
-    if root_map.get(HOOK_KEY) == Some(&desired_entry) {
+    if !had_bom && root_map.get(HOOK_KEY) == Some(&desired_entry) {
         return Ok(());
     }
     root_map.insert(HOOK_KEY.to_string(), desired_entry);
-    if let Some(parent) = hooks_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::to_string_pretty(&serde_json::Value::Object(root_map))
-        .map_err(io::Error::other)?;
-    let tmp = hooks_path.with_extension("json.tmp");
-    fs::write(&tmp, format!("{json}\n"))?;
-    fs::rename(&tmp, hooks_path)
+    save_json_atomic(hooks_path, &serde_json::Value::Object(root_map))
 }
 
 pub fn ensure_ask_question_hook_registered() -> io::Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
     let Some(hooks_path) = global_hooks_json_path() else {
         return Ok(());
     };
     let exe_path = std::env::current_exe()?;
-    ensure_ask_question_hook_in_path(&hooks_path, &exe_path)
+    let prod_exe = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".local/share/ratatui-anticli/ratatui-anticli"));
+    let Some(target_exe) = resolve_hook_target_exe(&exe_path, prod_exe.as_deref()) else {
+        return Ok(());
+    };
+    ensure_ask_question_hook_in_path(&hooks_path, &target_exe)
 }
 
 pub fn parse_ask_question_hook_stdin(
@@ -5436,11 +5633,7 @@ pub fn run_ask_hook_bridge_with_sock(
         return allow_json;
     };
     let mut writer = &stream;
-    if writer
-        .write_all(format!("{payload}\n").as_bytes())
-        .is_err()
-        || writer.flush().is_err()
-    {
+    if writer.write_all(format!("{payload}\n").as_bytes()).is_err() || writer.flush().is_err() {
         return allow_json;
     }
     let mut reader = BufReader::new(&stream);
@@ -5461,11 +5654,8 @@ pub fn run_ask_hook_bridge_stdio() -> io::Result<()> {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let env_session_id = std::env::var("RATATUI_ANTICLI_SESSION_ID").ok();
-    let out = run_ask_hook_bridge_with_sock(
-        &stdin_raw,
-        sock_path.as_deref(),
-        env_session_id.as_deref(),
-    );
+    let out =
+        run_ask_hook_bridge_with_sock(&stdin_raw, sock_path.as_deref(), env_session_id.as_deref());
     let mut stdout = io::stdout();
     writeln!(stdout, "{out}")?;
     stdout.flush()
@@ -5477,11 +5667,9 @@ pub fn collect_workspace_git_diff_summary(workspace: &str) -> String {
     if !ws.is_dir() {
         return format!("工作区目录不存在：`{workspace}`");
     }
-    let status_out = Command::new("git")
-        .arg("-C")
-        .arg(ws)
-        .args(["status", "--short"])
-        .output();
+    let mut status_cmd = Command::new("git");
+    status_cmd.arg("-C").arg(ws).args(["status", "--short"]);
+    let status_out = run_command_output_with_timeout(&mut status_cmd, Duration::from_secs(3));
     let Ok(status_out) = status_out else {
         return "无法执行 `git` 命令查看当前工作区改动。".to_string();
     };
@@ -5491,11 +5679,9 @@ pub fn collect_workspace_git_diff_summary(workspace: &str) -> String {
     let status_txt = String::from_utf8_lossy(&status_out.stdout)
         .trim()
         .to_string();
-    let stat_txt = Command::new("git")
-        .arg("-C")
-        .arg(ws)
-        .args(["diff", "--stat"])
-        .output()
+    let mut diff_cmd = Command::new("git");
+    diff_cmd.arg("-C").arg(ws).args(["diff", "--stat"]);
+    let stat_txt = run_command_output_with_timeout(&mut diff_cmd, Duration::from_secs(3))
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -5538,10 +5724,7 @@ pub fn private_mode_path() -> Option<PathBuf> {
 }
 
 pub fn read_private_mode_from_path(path: &Path) -> (HashSet<String>, HashSet<String>) {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return (HashSet::new(), HashSet::new());
-    };
-    let Ok(cfg) = serde_json::from_str::<PrivateModeConfig>(&raw) else {
+    let Some(cfg) = load_json_opt::<PrivateModeConfig>(path) else {
         return (HashSet::new(), HashSet::new());
     };
     (
@@ -5555,15 +5738,11 @@ pub fn write_private_mode_to_path(
     session_ids: &HashSet<String>,
     workspaces: &HashSet<String>,
 ) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let cfg = PrivateModeConfig {
         session_ids: session_ids.iter().cloned().collect(),
         workspaces: workspaces.iter().cloned().collect(),
     };
-    let json = serde_json::to_string_pretty(&cfg).map_err(io::Error::other)?;
-    fs::write(path, format!("{json}\n"))
+    save_json_atomic(path, &cfg)
 }
 
 /// Loads Private Mode session IDs and workspace paths from `~/.gemini/antigravity-cli/ratatui_private_mode.json`.
@@ -5630,27 +5809,13 @@ pub fn window_size_path() -> Option<PathBuf> {
 }
 
 pub fn read_window_dimensions_from_path(path: &Path) -> Option<WindowDimensions> {
-    let raw = fs::read_to_string(path).ok()?;
-    let parsed = serde_json::from_str::<WindowDimensions>(&raw).ok()?;
+    let parsed = load_json_opt::<WindowDimensions>(path)?;
     Some(WindowDimensions::clamped(parsed.columns, parsed.lines))
 }
 
 pub fn write_window_dimensions_to_path(path: &Path, dims: WindowDimensions) -> io::Result<()> {
     let clamped = WindowDimensions::clamped(dims.columns, dims.lines);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::to_string_pretty(&clamped).map_err(io::Error::other)?;
-    let tmp_name = format!(
-        ".{}.tmp.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("window_size"),
-        std::process::id()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    fs::write(&tmp_path, format!("{json}\n"))?;
-    fs::rename(&tmp_path, path)
+    save_json_atomic(path, &clamped)
 }
 
 pub fn load_window_dimensions() -> Option<WindowDimensions> {
@@ -5674,8 +5839,7 @@ pub fn last_session_path() -> Option<PathBuf> {
 }
 
 pub fn read_last_session_from_path(path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
-    let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    let val = load_json_opt::<serde_json::Value>(path)?;
     val.get("session_id")
         .and_then(|v| v.as_str())
         .map(str::trim)
@@ -5688,23 +5852,10 @@ pub fn write_last_session_to_path(path: &Path, session_id: &str) -> io::Result<(
     if trimmed.is_empty() {
         return Ok(());
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let payload = serde_json::json!({
         "session_id": trimmed,
     });
-    let json = serde_json::to_string_pretty(&payload).map_err(io::Error::other)?;
-    let tmp_name = format!(
-        ".{}.tmp.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("last_session"),
-        std::process::id()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    fs::write(&tmp_path, format!("{json}\n"))?;
-    fs::rename(&tmp_path, path)
+    save_json_atomic(path, &payload)
 }
 
 pub fn load_last_session_id() -> Option<String> {
@@ -5736,10 +5887,7 @@ where
     {
         return pos;
     }
-    sessions
-        .iter()
-        .position(|s| !is_locked(&s.id))
-        .unwrap_or(0)
+    sessions.iter().position(|s| !is_locked(&s.id)).unwrap_or(0)
 }
 
 /// Persisted UI customization (theme preset, font family/size, and Help tip toggle).
@@ -5781,10 +5929,7 @@ pub fn ui_settings_path() -> Option<PathBuf> {
 
 pub fn read_ui_settings_from_path(path: &Path) -> UiSettings {
     let mut cfg = UiSettings::default();
-    let Ok(raw) = fs::read_to_string(path) else {
-        return cfg;
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+    let Some(val) = load_json_opt::<serde_json::Value>(path) else {
         return cfg;
     };
     if let Some(theme_id) = val.get("theme_id").and_then(|v| v.as_str()) {
@@ -5810,9 +5955,6 @@ pub fn read_ui_settings_from_path(path: &Path) -> UiSettings {
 pub fn write_ui_settings_to_path(path: &Path, settings: &UiSettings) -> io::Result<()> {
     let norm = settings.clone().normalized();
     let theme = norm.theme_preset.theme();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let payload = serde_json::json!({
         "theme_id": norm.theme_preset.id(),
         "bg_hex": theme.bg_hex(),
@@ -5822,33 +5964,7 @@ pub fn write_ui_settings_to_path(path: &Path, settings: &UiSettings) -> io::Resu
         "font_size": norm.font_size,
         "show_help_tips": norm.show_help_tips,
     });
-    let json = serde_json::to_string_pretty(&payload).map_err(io::Error::other)?;
-    let tmp_name = format!(
-        ".{}.tmp.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("ui_settings"),
-        std::process::id()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    fs::write(&tmp_path, format!("{json}\n"))?;
-    fs::rename(&tmp_path, path)
-}
-
-fn atomic_write_string(path: &Path, default_name: &str, content: &str) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp_name = format!(
-        ".{}.tmp.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(default_name),
-        std::process::id()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    fs::write(&tmp_path, content)?;
-    fs::rename(&tmp_path, path)
+    save_json_atomic(path, &payload)
 }
 
 pub fn load_ui_settings() -> UiSettings {
@@ -5886,10 +6002,7 @@ pub fn prune_expired_todos(items: &mut Vec<TodoItem>, today: &str) -> bool {
 
 /// Reads TODO items from `path` and filters out any entries not matching `today`.
 pub fn read_todos_from_path(path: &Path, today: &str) -> (Vec<TodoItem>, bool) {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return (Vec::new(), false);
-    };
-    let Ok(mut items) = serde_json::from_str::<Vec<TodoItem>>(&raw) else {
+    let Some(mut items) = load_json_opt::<Vec<TodoItem>>(path) else {
         return (Vec::new(), false);
     };
     let changed = prune_expired_todos(&mut items, today);
@@ -5898,8 +6011,7 @@ pub fn read_todos_from_path(path: &Path, today: &str) -> (Vec<TodoItem>, bool) {
 
 /// Atomically writes TODO items to `path`.
 pub fn write_todos_to_path(path: &Path, items: &[TodoItem]) -> io::Result<()> {
-    let json = serde_json::to_string_pretty(items).map_err(io::Error::other)?;
-    atomic_write_string(path, "ratatui_todos", &format!("{json}\n"))
+    save_json_atomic(path, items)
 }
 
 /// Loads today's active TODO list, cleaning up yesterday's expired items on disk if needed.
@@ -6037,7 +6149,7 @@ fn run_kwin_temp_script(tag: &str, js_code: &str) -> bool {
 
     let plugin_name = format!("ratatui_anticli_{tag}_{}", std::process::id());
     let script_path = std::env::temp_dir().join(format!("{plugin_name}.js"));
-    if fs::write(&script_path, js_code).is_err() {
+    if atomic_write_bytes(&script_path, js_code.as_bytes()).is_err() {
         return false;
     }
 
@@ -6320,8 +6432,7 @@ pub fn rename_artifact_on_disk(old_path: &Path, new_name: &str) -> Result<PathBu
 pub fn sanitize_title_for_fs(title: &str) -> String {
     let mut out = String::new();
     for ch in title.trim().chars() {
-        if matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || ch.is_control()
-        {
+        if matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || ch.is_control() {
             out.push('_');
         } else {
             out.push(ch);
@@ -6470,11 +6581,7 @@ fn format_right_file_label(path: &Path, workspace: &str) -> String {
         .iter()
         .filter_map(|c| {
             let s = c.to_string_lossy();
-            if s == "/" {
-                None
-            } else {
-                Some(s.into_owned())
-            }
+            if s == "/" { None } else { Some(s.into_owned()) }
         })
         .collect();
     if comps.is_empty() {
@@ -6744,20 +6851,17 @@ pub fn collect_right_panel_files_with_cli_dir(
     }
 
     let git_output = if Path::new(workspace).is_dir() {
-        Command::new("git")
-            .args([
-                "-C",
-                workspace,
-                "-c",
-                "core.quotepath=false",
-                "status",
-                "--porcelain",
-                "-uall",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
+        let mut git_cmd = Command::new("git");
+        git_cmd.args([
+            "-C",
+            workspace,
+            "-c",
+            "core.quotepath=false",
+            "status",
+            "--porcelain",
+            "-uall",
+        ]);
+        run_command_output_with_timeout(&mut git_cmd, Duration::from_secs(3))
             .ok()
             .filter(|o| o.status.success())
     } else {
@@ -6829,13 +6933,7 @@ pub fn collect_workspace_files_for_picker(workspace: &str, limit: usize) -> Vec<
             if name.starts_with('.')
                 || matches!(
                     name.as_ref(),
-                    "target"
-                        | "node_modules"
-                        | "dist"
-                        | "build"
-                        | "__pycache__"
-                        | "out"
-                        | "Assets"
+                    "target" | "node_modules" | "dist" | "build" | "__pycache__" | "out" | "Assets"
                 )
             {
                 continue;
@@ -6870,8 +6968,8 @@ fn parse_workspace_uris(raw: &str) -> String {
 fn encode_workspace_uris_json(workspace: &str) -> String {
     let mut uri = String::from("file://");
     for &b in workspace.as_bytes() {
-        let is_unreserved = b.is_ascii_alphanumeric()
-            || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':');
+        let is_unreserved =
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':');
         if is_unreserved {
             uri.push(b as char);
         } else {
@@ -7725,9 +7823,7 @@ fn load_cached_transcript_tokens(path: &Path) -> Option<CachedTranscriptTokens> 
             .add_assign(&step_tot);
 
         let local_dt = format_iso_local_datetime(&step.created_at);
-        if local_dt.len() >= 10
-            && local_dt.as_bytes()[4] == b'-'
-            && local_dt.as_bytes()[7] == b'-'
+        if local_dt.len() >= 10 && local_dt.as_bytes()[4] == b'-' && local_dt.as_bytes()[7] == b'-'
         {
             let ymd = local_dt[..10].to_string();
             cached
@@ -7789,9 +7885,9 @@ pub fn collect_token_usage_summary_in_dir(
             "SELECT conversation_id, COALESCE(parent_conversation_id, '')
              FROM conversation_summaries
              WHERE parent_conversation_id IS NOT NULL AND parent_conversation_id != ''",
-        ) && let Ok(rows) =
-            stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
-        {
+        ) && let Ok(rows) = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) {
             for (cid, parent) in rows.flatten() {
                 if !cid.is_empty() && !parent.is_empty() {
                     parent_map.insert(cid, parent);
@@ -7805,11 +7901,9 @@ pub fn collect_token_usage_summary_in_dir(
              WHERE agent_name = ?1
                 OR agent_name = ?2
                 OR workspace_uris LIKE '%ratatui-anticli-companion%'",
-        ) && let Ok(rows) =
-            stmt.query_map(params![COMPANION_AGENT_NAME, dynamic_agent], |row| {
-                row.get::<_, String>(0)
-            })
-        {
+        ) && let Ok(rows) = stmt.query_map(params![COMPANION_AGENT_NAME, dynamic_agent], |row| {
+            row.get::<_, String>(0)
+        }) {
             for cid in rows.flatten() {
                 if !cid.is_empty() {
                     hidden_companion_ids.insert(cid);
@@ -7932,11 +8026,13 @@ pub fn collect_token_usage_summary_in_dir(
 
     summary.per_session = per_session_map
         .into_iter()
-        .map(|(session_id, (totals, last_active_ymd))| SessionTokenSummary {
-            session_id,
-            totals,
-            last_active_ymd,
-        })
+        .map(
+            |(session_id, (totals, last_active_ymd))| SessionTokenSummary {
+                session_id,
+                totals,
+                last_active_ymd,
+            },
+        )
         .collect();
 
     summary.per_session.sort_by(|a, b| {
@@ -8041,8 +8137,7 @@ pub(crate) fn parse_cny_fx_json(raw: &str, now_epoch: i64) -> Option<FxRatesSnap
 }
 
 pub(crate) fn load_fx_rates_cache_from_path(path: &Path) -> Option<FxRatesSnapshot> {
-    let raw = fs::read_to_string(path).ok()?;
-    let snap = serde_json::from_str::<FxRatesSnapshot>(&raw).ok()?;
+    let snap = load_json_opt::<FxRatesSnapshot>(path)?;
     let all_valid = [snap.usd, snap.jpy, snap.aud, snap.try_rate, snap.ars]
         .into_iter()
         .all(|v| v.is_finite() && v > 0.0);
@@ -8050,12 +8145,7 @@ pub(crate) fn load_fx_rates_cache_from_path(path: &Path) -> Option<FxRatesSnapsh
 }
 
 pub(crate) fn save_fx_rates_cache_to_path(path: &Path, snap: &FxRatesSnapshot) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::to_string_pretty(snap)
-        .map_err(|e| io::Error::other(format!("serialize fx cache failed: {e}")))?;
-    fs::write(path, json)
+    save_json_atomic(path, snap)
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -8205,7 +8295,7 @@ fn truncate_chars_with_ellipsis(s: &str, max_chars: usize) -> String {
     format!("{keep}…")
 }
 
-fn clean_companion_field(raw: &str) -> String {
+fn clean_step_text_field(raw: &str) -> String {
     raw.replace("**", "")
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -8274,7 +8364,7 @@ fn parse_update_steps_arg(args: Option<&serde_json::Value>) -> Option<Vec<LiveCh
         let title = item
             .get("title")
             .and_then(|v| v.as_str())
-            .map(clean_companion_field)
+            .map(clean_step_text_field)
             .unwrap_or_default();
         if title.is_empty() {
             continue;
@@ -8303,9 +8393,8 @@ fn describe_tool_call_cli(tc: &serde_json::Value) -> Option<(String, String)> {
         return None;
     }
     let args = tc.get("args");
-    let path_str = unquote_tool_arg(
-        args.and_then(|a| a.get("Path").or_else(|| a.get("AbsolutePath"))),
-    );
+    let path_str =
+        unquote_tool_arg(args.and_then(|a| a.get("Path").or_else(|| a.get("AbsolutePath"))));
     let target_file = unquote_tool_arg(args.and_then(|a| a.get("TargetFile")));
 
     let pair = match name {
@@ -8418,7 +8507,10 @@ fn describe_tool_call_cli(tc: &serde_json::Value) -> Option<(String, String)> {
                 (true, false) => kind,
                 (true, true) => "子智能体".to_string(),
             };
-            ("Agent".to_string(), truncate_chars_with_ellipsis(&detail, 34))
+            (
+                "Agent".to_string(),
+                truncate_chars_with_ellipsis(&detail, 34),
+            )
         }
         "manage_task" => {
             let act = unquote_tool_arg(args.and_then(|a| a.get("Action")));
@@ -8446,9 +8538,11 @@ fn describe_tool_call_cli(tc: &serde_json::Value) -> Option<(String, String)> {
                 .and_then(|a| a.get("questions"))
                 .and_then(|q| match q {
                     serde_json::Value::Array(arr) => arr.first().cloned(),
-                    serde_json::Value::String(s) => serde_json::from_str::<Vec<serde_json::Value>>(s)
-                        .ok()
-                        .and_then(|v| v.into_iter().next()),
+                    serde_json::Value::String(s) => {
+                        serde_json::from_str::<Vec<serde_json::Value>>(s)
+                            .ok()
+                            .and_then(|v| v.into_iter().next())
+                    }
                     _ => None,
                 })
                 .and_then(|item| {
@@ -8457,7 +8551,10 @@ fn describe_tool_call_cli(tc: &serde_json::Value) -> Option<(String, String)> {
                         .map(ToOwned::to_owned)
                 })
                 .unwrap_or_else(|| "等待用户选择".to_string());
-            ("Ask".to_string(), truncate_chars_with_ellipsis(&first_q, 34))
+            (
+                "Ask".to_string(),
+                truncate_chars_with_ellipsis(&first_q, 34),
+            )
         }
         "call_mcp_tool" => {
             let srv = unquote_tool_arg(args.and_then(|a| a.get("ServerName")));
@@ -8574,7 +8671,7 @@ pub(crate) fn extract_live_turn_activity_in_dir(
         } else if step.source == "MODEL" && step.step_type == "PLANNER_RESPONSE" {
             let tk = step.thinking.trim();
             if !tk.is_empty() {
-                latest_thinking = clean_companion_field(&truncate_chars_with_ellipsis(tk, 160));
+                latest_thinking = clean_step_text_field(&truncate_chars_with_ellipsis(tk, 160));
             }
             let body = step.content.trim();
             if !body.is_empty() && !step.tool_calls.is_empty() {
@@ -8585,7 +8682,7 @@ pub(crate) fn extract_live_turn_activity_in_dir(
                     .unwrap_or("");
                 if !first_line.is_empty() {
                     latest_commentary =
-                        clean_companion_field(&truncate_chars_with_ellipsis(first_line, 140));
+                        clean_step_text_field(&truncate_chars_with_ellipsis(first_line, 140));
                 }
             }
             for tc in &step.tool_calls {
@@ -8713,7 +8810,7 @@ fn extract_html_comment_tag(content: &str, key: &str) -> Option<String> {
             .and_then(|s| s.trim_start().strip_prefix(':'))
             .map(|after_colon| comment.len() - after_colon.len())
         {
-            let val = clean_companion_field(&comment[prefix_len..]);
+            let val = clean_step_text_field(&comment[prefix_len..]);
             if !val.is_empty() {
                 return Some(val);
             }
@@ -8723,10 +8820,7 @@ fn extract_html_comment_tag(content: &str, key: &str) -> Option<String> {
     None
 }
 
-fn parse_companion_identity_from_markdown(
-    content: &str,
-    fallback_stem: &str,
-) -> (String, String) {
+fn parse_companion_identity_from_markdown(content: &str, fallback_stem: &str) -> (String, String) {
     let mut agent_slug: Option<String> = None;
     let normalized = content.replace("\r\n", "\n");
     if let Some(after_open) = normalized.strip_prefix("---\n")
@@ -8990,7 +9084,10 @@ const LOCAL_CUSTOM_SKILL_GROUP: &str = "本地自定义 / 独立技能";
 /// Extracts `owner/repo` from GitHub HTTPS/SSH URLs or bare `github.com/owner/repo` refs.
 pub fn extract_github_owner_repo(raw_url: &str) -> Option<String> {
     let cleaned = raw_url.trim().trim_matches(|c: char| {
-        matches!(c, '"' | '\'' | '<' | '>' | '[' | ']' | '(' | ')' | ',' | ';' | '.')
+        matches!(
+            c,
+            '"' | '\'' | '<' | '>' | '[' | ']' | '(' | ')' | ',' | ';' | '.'
+        )
     });
     let after_host = if let Some(idx) = cleaned.find("github.com/") {
         &cleaned[idx + "github.com/".len()..]
@@ -9099,9 +9196,11 @@ fn find_package_json_repo_in_ancestors(skill_dir: &Path) -> Option<String> {
             && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
         {
             let repo_opt = val.get("repository").and_then(|r| {
-                r.as_str()
-                    .and_then(extract_github_owner_repo)
-                    .or_else(|| r.get("url").and_then(|u| u.as_str()).and_then(extract_github_owner_repo))
+                r.as_str().and_then(extract_github_owner_repo).or_else(|| {
+                    r.get("url")
+                        .and_then(|u| u.as_str())
+                        .and_then(extract_github_owner_repo)
+                })
             });
             if let Some(repo) = repo_opt {
                 return Some(repo);
@@ -9155,7 +9254,9 @@ fn detect_third_party_repo_group(
         let mut search = text.as_str();
         while let Some(pos) = search.find("github.com/") {
             let candidate = search[pos..]
-                .split(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | '>' | ',' | ';'))
+                .split(|c: char| {
+                    c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | '>' | ',' | ';')
+                })
                 .next()
                 .unwrap_or("");
             if let Some(owner_repo) = extract_github_owner_repo(candidate) {
@@ -9337,10 +9438,7 @@ pub fn discover_categorized_skills_from_roots_with_locks(
     let lock_sources = load_skill_lock_sources(lock_paths);
     let mut all = Vec::new();
     let specs: [(SkillCategory, Vec<&Path>); 3] = [
-        (
-            SkillCategory::Builtin,
-            builtin_dir.into_iter().collect(),
-        ),
+        (SkillCategory::Builtin, builtin_dir.into_iter().collect()),
         (
             SkillCategory::ThirdParty,
             third_party_dir.into_iter().collect(),
@@ -9626,7 +9724,9 @@ fn lunar_day_cn(day: u32) -> String {
 pub fn format_gregorian_and_lunar(year: i64, month: u32, day: u32) -> String {
     const WEEKDAYS: [&str; 7] = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
     const GAN: [&str; 10] = ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸"];
-    const ZHI: [&str; 12] = ["子", "丑", "寅", "卯", "辰", "巳", "午", "未", "申", "酉", "戌", "亥"];
+    const ZHI: [&str; 12] = [
+        "子", "丑", "寅", "卯", "辰", "巳", "午", "未", "申", "酉", "戌", "亥",
+    ];
     const MONTHS: [&str; 12] = [
         "正", "二", "三", "四", "五", "六", "七", "八", "九", "十", "冬", "腊",
     ];
@@ -9639,7 +9739,10 @@ pub fn format_gregorian_and_lunar(year: i64, month: u32, day: u32) -> String {
         let g = GAN[(ly - 4).rem_euclid(10) as usize];
         let z = ZHI[(ly - 4).rem_euclid(12) as usize];
         let leap_prefix = if is_leap { "闰" } else { "" };
-        let m_cn = MONTHS.get((lm.saturating_sub(1)) as usize).copied().unwrap_or("正");
+        let m_cn = MONTHS
+            .get((lm.saturating_sub(1)) as usize)
+            .copied()
+            .unwrap_or("正");
         let d_cn = lunar_day_cn(ld);
         format!("{base} · 农历{g}{z}年{leap_prefix}{m_cn}月{d_cn}")
     } else {
@@ -9666,7 +9769,12 @@ fn parse_iso8601_to_epoch(s: &str) -> Option<i64> {
         return None;
     }
     let b = s.as_bytes();
-    if b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || (b[10] != b'T' && b[10] != b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
         return None;
     }
 
@@ -9689,7 +9797,11 @@ fn parse_iso8601_to_epoch(s: &str) -> Option<i64> {
     let src_offset_secs: i64 = if rest.is_empty() || rest == "Z" || rest == "z" {
         0
     } else if (rest.starts_with('+') || rest.starts_with('-')) && rest.len() >= 5 {
-        let sign = if rest.as_bytes()[0] == b'-' { -1i64 } else { 1i64 };
+        let sign = if rest.as_bytes()[0] == b'-' {
+            -1i64
+        } else {
+            1i64
+        };
         let oh: i64 = rest.get(1..3)?.parse().ok()?;
         let om: i64 = if rest.as_bytes().get(3) == Some(&b':') {
             rest.get(4..6)?.parse().ok()?
@@ -9780,29 +9892,21 @@ mod tests {
         );
 
         // Raw source code mentioning the marker outside <USER_SETTINGS_CHANGE> must NOT match
-        let code_snippet = r#"let marker = "Model Selection` from "; let rest = s.split(" to ", 1)[1];"#;
+        let code_snippet =
+            r#"let marker = "Model Selection` from "; let rest = s.split(" to ", 1)[1];"#;
         assert_eq!(extract_model_selection(code_snippet), None);
     }
 
     #[test]
     fn decodes_percent_encoded_workspace_uris() {
         let raw1 = r#"["file:///workspace/%E7%A4%BA%E4%BE%8B%E9%A1%B9%E7%9B%AE"]"#;
-        assert_eq!(
-            parse_workspace_uris(raw1),
-            "/workspace/示例项目"
-        );
+        assert_eq!(parse_workspace_uris(raw1), "/workspace/示例项目");
 
         let raw2 = r#"["file:///workspace/%E5%9B%BE%E5%BD%A2%E5%BC%95%E6%93%8E"]"#;
-        assert_eq!(
-            parse_workspace_uris(raw2),
-            "/workspace/图形引擎"
-        );
+        assert_eq!(parse_workspace_uris(raw2), "/workspace/图形引擎");
         // Round-trip encode -> decode
         let encoded = encode_workspace_uris_json("/workspace/图形引擎");
-        assert_eq!(
-            parse_workspace_uris(&encoded),
-            "/workspace/图形引擎"
-        );
+        assert_eq!(parse_workspace_uris(&encoded), "/workspace/图形引擎");
     }
 
     #[test]
@@ -9850,7 +9954,11 @@ mod tests {
             "2026-11-13 20:06:29"
         );
         let now_s = now_local_datetime_str();
-        assert_eq!(now_s.len(), 19, "YYYY-MM-DD HH:MM:SS should be 19 chars: {now_s}");
+        assert_eq!(
+            now_s.len(),
+            19,
+            "YYYY-MM-DD HH:MM:SS should be 19 chars: {now_s}"
+        );
     }
 
     #[test]
@@ -9926,7 +10034,8 @@ mod tests {
         assert!(rename_artifact_on_disk(&old_file, "sub/file.md").is_err());
         assert!(rename_artifact_on_disk(&old_file, "existing.md").is_err());
 
-        let renamed = rename_artifact_on_disk(&old_file, "final_report.md").expect("rename succeeds");
+        let renamed =
+            rename_artifact_on_disk(&old_file, "final_report.md").expect("rename succeeds");
         assert_eq!(renamed, base.join("final_report.md"));
         assert!(!old_file.exists());
         assert!(renamed.is_file());
@@ -10187,14 +10296,29 @@ mod tests {
             resolve_initial_session_index(&sample_sessions, None, |_| true),
             0
         );
-        assert_eq!(resolve_initial_session_index(&[], Some("s-1"), |_| false), 0);
+        assert_eq!(
+            resolve_initial_session_index(&[], Some("s-1"), |_| false),
+            0
+        );
 
         let stat_1 = "cpu  100 20 80 800 0 0 0 0 50 0\ncpu0 50 10 40 400 0 0 0 0\n";
         let stat_2 = "cpu  125 20 105 950 0 0 0 0 60 0\n";
         let s1 = parse_proc_stat_cpu(stat_1).expect("parse stat 1");
         let s2 = parse_proc_stat_cpu(stat_2).expect("parse stat 2");
-        assert_eq!(s1, CpuTickSample { total: 1000, idle: 800 });
-        assert_eq!(s2, CpuTickSample { total: 1200, idle: 950 });
+        assert_eq!(
+            s1,
+            CpuTickSample {
+                total: 1000,
+                idle: 800
+            }
+        );
+        assert_eq!(
+            s2,
+            CpuTickSample {
+                total: 1200,
+                idle: 950
+            }
+        );
         let pct = compute_cpu_usage_pct(s1, s2).expect("cpu delta pct");
         assert!((pct - 25.0).abs() < 0.01, "pct={pct}");
         assert_eq!(compute_cpu_usage_pct(s2, s2), None);
@@ -10363,9 +10487,13 @@ Cached:          3145728 kB
         assert!(is_transient_agy_network_error(
             "request failed: stream idle timeout (5m0s): context deadline exceeded"
         ));
-        assert!(is_transient_agy_network_error("UNAVAILABLE (code 503): busy"));
+        assert!(is_transient_agy_network_error(
+            "UNAVAILABLE (code 503): busy"
+        ));
         assert!(!is_transient_agy_network_error("quota exceeded 429"));
-        assert!(!is_transient_agy_network_error("You are not logged into Antigravity."));
+        assert!(!is_transient_agy_network_error(
+            "You are not logged into Antigravity."
+        ));
 
         let uniq = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -10445,7 +10573,11 @@ for raw in sys.stdin:
             Arc::clone(&cancel_flag),
             Arc::clone(&child_slot),
         );
-        assert!(out1.error_message.is_none(), "turn1 err: {:?}", out1.error_message);
+        assert!(
+            out1.error_message.is_none(),
+            "turn1 err: {:?}",
+            out1.error_message
+        );
         let resp1 = out1.response_text.expect("turn1 response");
         let pid1 = resp1
             .strip_prefix("reply:hello-1:pid=")
@@ -10472,8 +10604,15 @@ for raw in sys.stdin:
             Arc::clone(&cancel_flag),
             Arc::clone(&child_slot),
         );
-        assert!(out2.error_message.is_none(), "turn2 err: {:?}", out2.error_message);
-        assert_eq!(out2.response_text.as_deref(), Some(format!("reply:hello-2:pid={pid1}").as_str()));
+        assert!(
+            out2.error_message.is_none(),
+            "turn2 err: {:?}",
+            out2.error_message
+        );
+        assert_eq!(
+            out2.response_text.as_deref(),
+            Some(format!("reply:hello-2:pid={pid1}").as_str())
+        );
 
         // Turn 3: transient EOF triggers automatic retry and succeeds cleanly
         let out3 = run_agy_turn_cancellable_with_options(
@@ -10492,7 +10631,11 @@ for raw in sys.stdin:
             cancel_flag,
             child_slot,
         );
-        assert!(out3.error_message.is_none(), "turn3 err: {:?}", out3.error_message);
+        assert!(
+            out3.error_message.is_none(),
+            "turn3 err: {:?}",
+            out3.error_message
+        );
         let resp3 = out3.response_text.expect("turn3 response");
         assert!(resp3.starts_with("reply:trigger-eof-once:pid="));
 
@@ -10678,7 +10821,8 @@ for raw in sys.stdin:
 
         // Legacy user rename in annotations/<id>.pbtxt has trailing '\n'; `agy` auto title does NOT
         fs::write(
-            base.join("annotations").join(format!("{renamed_sid}.pbtxt")),
+            base.join("annotations")
+                .join(format!("{renamed_sid}.pbtxt")),
             "title:\"X长文处理\"\n".as_bytes(),
         )
         .unwrap();
@@ -10925,11 +11069,19 @@ else:
             Arc::clone(&cancel_flag),
             Arc::clone(&child_slot),
         );
-        assert!(out_done.error_message.is_none(), "unexpected error: {:?}", out_done.error_message);
+        assert!(
+            out_done.error_message.is_none(),
+            "unexpected error: {:?}",
+            out_done.error_message
+        );
         assert!(!out_done.cancelled);
         assert_eq!(out_done.response_text.as_deref(), Some("已经完整回答完毕"));
         let done_attempts = fs::read_to_string(&invoke_done_log).unwrap();
-        assert_eq!(done_attempts.lines().count(), 1, "must NOT retry once final DONE reply exists");
+        assert_eq!(
+            done_attempts.lines().count(),
+            1,
+            "must NOT retry once final DONE reply exists"
+        );
 
         // Case B: only tool-call step on disk before EOF -> MUST still retry and recover on attempt 2!
         let out_incomplete = run_agy_turn_cancellable_in_dir(
@@ -10999,10 +11151,50 @@ else:
         }"#;
         let parsed = parse_quota_from_json_str(usage_payload);
         assert!(parsed.has_any_bucket());
-        assert!((parsed.gemini_5h.as_ref().unwrap().remaining_fraction.unwrap() - 0.736).abs() < 1e-6);
-        assert!((parsed.gemini_weekly.as_ref().unwrap().remaining_fraction.unwrap() - 0.768).abs() < 1e-6);
-        assert!((parsed.third_party_5h.as_ref().unwrap().remaining_fraction.unwrap() - 0.92).abs() < 1e-6);
-        assert!((parsed.third_party_weekly.as_ref().unwrap().remaining_fraction.unwrap() - 1.0).abs() < 1e-6);
+        assert!(
+            (parsed
+                .gemini_5h
+                .as_ref()
+                .unwrap()
+                .remaining_fraction
+                .unwrap()
+                - 0.736)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (parsed
+                .gemini_weekly
+                .as_ref()
+                .unwrap()
+                .remaining_fraction
+                .unwrap()
+                - 0.768)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (parsed
+                .third_party_5h
+                .as_ref()
+                .unwrap()
+                .remaining_fraction
+                .unwrap()
+                - 0.92)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (parsed
+                .third_party_weekly
+                .as_ref()
+                .unwrap()
+                .remaining_fraction
+                .unwrap()
+                - 1.0)
+                .abs()
+                < 1e-6
+        );
         assert_eq!(
             parsed.gemini_5h.as_ref().unwrap().reset_epoch_secs,
             parse_iso8601_to_epoch("2026-11-15T02:22:50Z")
@@ -11067,14 +11259,34 @@ print(json.dumps({
         perms.set_mode(0o755);
         fs::set_permissions(&mock_agy, perms).unwrap();
 
-        let refreshed = refresh_quota_via_agy_with_paths(&mock_agy, &cache_path, Duration::from_secs(5))
-            .expect("headless /usage refresh must succeed");
-        assert!((refreshed.gemini_5h.as_ref().unwrap().remaining_fraction.unwrap() - 0.72).abs() < 1e-6);
+        let refreshed =
+            refresh_quota_via_agy_with_paths(&mock_agy, &cache_path, Duration::from_secs(5))
+                .expect("headless /usage refresh must succeed");
+        assert!(
+            (refreshed
+                .gemini_5h
+                .as_ref()
+                .unwrap()
+                .remaining_fraction
+                .unwrap()
+                - 0.72)
+                .abs()
+                < 1e-6
+        );
 
         // Newest-wins: newer `cache_path` (0.72) must beat stale `statusline.json` (0.90)
         let snap1 = load_statusline_snapshot_from_paths(&statusline_path, Some(&cache_path));
         assert!(
-            (snap1.quota.gemini_5h.as_ref().unwrap().remaining_fraction.unwrap() - 0.72).abs() < 1e-6,
+            (snap1
+                .quota
+                .gemini_5h
+                .as_ref()
+                .unwrap()
+                .remaining_fraction
+                .unwrap()
+                - 0.72)
+                .abs()
+                < 1e-6,
             "newer cache quota must win over stale /tmp statusline.json, got {:?}",
             snap1.quota.gemini_5h
         );
@@ -11101,11 +11313,28 @@ print(json.dumps({
 
         let snap2 = load_statusline_snapshot_from_paths(&statusline_path, Some(&cache_path));
         assert!(
-            (snap2.quota.gemini_5h.as_ref().unwrap().remaining_fraction.unwrap() - 0.65).abs() < 1e-6
+            (snap2
+                .quota
+                .gemini_5h
+                .as_ref()
+                .unwrap()
+                .remaining_fraction
+                .unwrap()
+                - 0.65)
+                .abs()
+                < 1e-6
         );
         let (_, _, synced_cache) = read_quota_file(&cache_path).unwrap();
         assert!(
-            (synced_cache.gemini_5h.as_ref().unwrap().remaining_fraction.unwrap() - 0.65).abs() < 1e-6
+            (synced_cache
+                .gemini_5h
+                .as_ref()
+                .unwrap()
+                .remaining_fraction
+                .unwrap()
+                - 0.65)
+                .abs()
+                < 1e-6
         );
 
         let _ = fs::remove_dir_all(&base);
@@ -11333,11 +11562,22 @@ print(json.dumps({
         assert!((summary.all_time.estimated_cost_usd() - 0.181).abs() < 1e-6);
 
         // Model-aware per-step pricing verification: explicit `step.model` and `<USER_SETTINGS_CHANGE>`
-        let neon_nd = estimate_step_cost_nanodollars("gemini-4-neon-high", 1_000_000, 1_000_000, 1_000_000);
+        let neon_nd =
+            estimate_step_cost_nanodollars("gemini-4-neon-high", 1_000_000, 1_000_000, 1_000_000);
         assert_eq!(neon_nd, 18_150_000_000); // $3.00 + $0.15 + $15.00 = $18.15
-        let flash_nd = estimate_step_cost_nanodollars("gemini-3.8-flash-high", 1_000_000, 1_000_000, 1_000_000);
+        let flash_nd = estimate_step_cost_nanodollars(
+            "gemini-3.8-flash-high",
+            1_000_000,
+            1_000_000,
+            1_000_000,
+        );
         assert_eq!(flash_nd, 4_575_000_000); // $0.75 + $0.075 + $3.75 = $4.575
-        let opus_nd = estimate_step_cost_nanodollars("Claude Opus 5.5 (High)", 1_000_000, 1_000_000, 1_000_000);
+        let opus_nd = estimate_step_cost_nanodollars(
+            "Claude Opus 5.5 (High)",
+            1_000_000,
+            1_000_000,
+            1_000_000,
+        );
         assert_eq!(opus_nd, 24_200_000_000); // $4.00 + $0.20 + $20.00 = $24.20
 
         let s3_logs = base
@@ -11388,15 +11628,24 @@ print(json.dumps({
         assert_eq!(s3_summary.current_session_by_model.len(), 2);
         assert_eq!(s3_summary.today_by_model[0].model, "Claude Opus 5.5");
         assert_eq!(s3_summary.today_per_session.len(), 2);
-        assert_eq!(s3_summary.daily_totals.get("2026-11-17").copied(), Some(2_102_000));
+        assert_eq!(
+            s3_summary.daily_totals.get("2026-11-17").copied(),
+            Some(2_102_000)
+        );
 
         assert_eq!(format_token_cn(945), "945");
         assert_eq!(format_token_cn(1_500), "1.5千");
         assert_eq!(format_token_cn(102_000), "10.2万");
         assert_eq!(format_token_cn(12_340_000), "1234万");
         assert_eq!(format_token_cn(550_200_000), "5.50亿");
-        assert_eq!(normalize_model_stat_name("gemini-4-hydrogen-tiered-high"), "Gemini 4 Hydrogen");
-        assert_eq!(normalize_model_stat_name("gemini-pro-orchestrator"), "Orchestrator");
+        assert_eq!(
+            normalize_model_stat_name("gemini-4-hydrogen-tiered-high"),
+            "Gemini 4 Hydrogen"
+        );
+        assert_eq!(
+            normalize_model_stat_name("gemini-pro-orchestrator"),
+            "Orchestrator"
+        );
         let hm = recent_heatmap_weeks("2026-11-26", 4);
         assert_eq!(hm.len(), 7);
         assert_eq!(hm[0].len(), 4);
@@ -11488,7 +11737,10 @@ print(json.dumps({
         let skills = discover_installed_skills_from_dirs(&[ws_skills, global_skills]);
         assert_eq!(skills.len(), 2);
         assert_eq!(skills[0].name, "ffmpeg-skill");
-        assert_eq!(skills[0].description, "Workspace override for video processing.");
+        assert_eq!(
+            skills[0].description,
+            "Workspace override for video processing."
+        );
         assert_eq!(skills[1].name, "story-studio");
         assert_eq!(skills[1].description, "历史与真实人物故事中文内容制作");
 
@@ -11593,7 +11845,8 @@ print(json.dumps({
         .unwrap();
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(&external_pkg, third_party_dir.join("blender-core")).unwrap();
+            std::os::unix::fs::symlink(&external_pkg, third_party_dir.join("blender-core"))
+                .unwrap();
             std::os::unix::fs::symlink(&hyper_skill, third_party_dir.join("hyperframes")).unwrap();
         }
         fs::write(
@@ -11639,7 +11892,10 @@ print(json.dumps({
         save_custom_outline_labels_to_path(&labels_path, &labels).unwrap();
         let reloaded = load_custom_outline_labels_from_path(&labels_path);
         assert_eq!(
-            reloaded.get("sess-1").and_then(|m| m.get(&0)).map(String::as_str),
+            reloaded
+                .get("sess-1")
+                .and_then(|m| m.get(&0))
+                .map(String::as_str),
             Some("自定义大纲一")
         );
 
@@ -11868,7 +12124,11 @@ else:
             Arc::clone(&cancel_flag),
             Arc::clone(&child_slot),
         );
-        assert!(out_a.error_message.is_none(), "err_a: {:?}", out_a.error_message);
+        assert!(
+            out_a.error_message.is_none(),
+            "err_a: {:?}",
+            out_a.error_message
+        );
         assert_eq!(
             out_a.response_text.as_deref(),
             Some(COMPACT_CHECKPOINT_DONE_REPLY)
@@ -11902,7 +12162,9 @@ else:
             1,
             "/compact EOF before CHECKPOINT must NOT retry"
         );
-        let err_b = out_b.error_message.expect("scenario B should surface friendly error");
+        let err_b = out_b
+            .error_message
+            .expect("scenario B should surface friendly error");
         assert!(err_b.contains("执行 1 次"), "err_b={err_b}");
 
         // Scenario C: normal prompt hits mid-turn auto-compaction CHECKPOINT then EOF -> STILL retries and succeeds
@@ -11923,7 +12185,11 @@ else:
             cancel_flag,
             child_slot,
         );
-        assert!(out_c.error_message.is_none(), "err_c: {:?}", out_c.error_message);
+        assert!(
+            out_c.error_message.is_none(),
+            "err_c: {:?}",
+            out_c.error_message
+        );
         assert_eq!(out_c.response_text.as_deref(), Some("排查结论已完成"));
         assert_eq!(
             fs::read_to_string(&inv_c).unwrap().lines().count(),
@@ -11940,9 +12206,15 @@ else:
             updated_at: "2026-11-17 17:08".into(),
         };
         let tr = load_session_transcript_in_dir(Some(&base), &sess, "Gemini 4 Hydrogen (High)");
-        assert!(!tr.is_turn_pending, "/compact after CHECKPOINT DONE must not stay pending");
+        assert!(
+            !tr.is_turn_pending,
+            "/compact after CHECKPOINT DONE must not stay pending"
+        );
         assert_eq!(tr.context_tokens, 4076);
-        let last_msg = tr.messages.last().expect("compact turn assistant confirmation");
+        let last_msg = tr
+            .messages
+            .last()
+            .expect("compact turn assistant confirmation");
         assert_eq!(last_msg.role, MessageRole::Assistant);
         assert_eq!(last_msg.content, COMPACT_CHECKPOINT_DONE_REPLY);
         assert_eq!(
@@ -12017,13 +12289,7 @@ else:
         let db_path = base.join("conversation_summaries.db");
         {
             let conn = create_test_summaries_db(&db_path);
-            insert_test_summary_row(
-                &conn,
-                "parent-main",
-                "主会话",
-                "file:///tmp/ws",
-                "",
-            );
+            insert_test_summary_row(&conn, "parent-main", "主会话", "file:///tmp/ws", "");
             conn.execute(
                 "INSERT INTO conversation_summaries (
                     conversation_id, title, preview, step_count,
@@ -12039,10 +12305,8 @@ else:
             .unwrap();
         }
 
-        let p_logs = base
-            .join("brain/parent-main/.system_generated/logs");
-        let c_logs = base
-            .join("brain/subagent-img/.system_generated/logs");
+        let p_logs = base.join("brain/parent-main/.system_generated/logs");
+        let c_logs = base.join("brain/subagent-img/.system_generated/logs");
         fs::create_dir_all(&p_logs).unwrap();
         fs::create_dir_all(&c_logs).unwrap();
         fs::write(
@@ -12212,7 +12476,10 @@ else:
             .find(|c| c.family == "Gemini 4 Neon")
             .expect("Gemini 4 Neon family");
         assert_eq!(neon.tiers, vec!["Low", "Medium", "High", "XHigh"]);
-        assert_eq!(neon.compose_name(neon.default_tier_idx), "Gemini 4 Neon (High)");
+        assert_eq!(
+            neon.compose_name(neon.default_tier_idx),
+            "Gemini 4 Neon (High)"
+        );
 
         let ultra = catalog
             .iter()
@@ -12226,10 +12493,8 @@ else:
     fn mock_agy_version_and_update_pipeline_refreshes_version_and_models() {
         use std::os::unix::fs::PermissionsExt;
 
-        let base = std::env::temp_dir().join(format!(
-            "antigravity_mock_update_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("antigravity_mock_update_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
 
@@ -12279,8 +12544,16 @@ else:
         assert_eq!(outcome.old_version.as_deref(), Some("1.5.12"));
         assert_eq!(outcome.new_version.as_deref(), Some("1.5.13"));
         assert_eq!(outcome.models_synced, 2);
-        assert!(outcome.toast_text.contains("v1.5.13"), "toast={}", outcome.toast_text);
-        assert!(outcome.detail_message.contains("Updated agy 1.5.12 -> 1.5.13"));
+        assert!(
+            outcome.toast_text.contains("v1.5.13"),
+            "toast={}",
+            outcome.toast_text
+        );
+        assert!(
+            outcome
+                .detail_message
+                .contains("Updated agy 1.5.12 -> 1.5.13")
+        );
         assert!(!outcome.detail_message.contains('\x1b'));
 
         let _ = fs::remove_dir_all(&base);
@@ -12342,7 +12615,10 @@ else:
         drop(conn);
 
         // Put non-empty transcript on disk + custom title `"示例"` for the zeroed row
-        let tx_dir = base.join("brain").join(sid_vanished).join(".system_generated/logs");
+        let tx_dir = base
+            .join("brain")
+            .join(sid_vanished)
+            .join(".system_generated/logs");
         fs::create_dir_all(&tx_dir).unwrap();
         fs::write(
             tx_dir.join("transcript.jsonl"),
@@ -12354,12 +12630,7 @@ else:
         save_custom_session_titles_in_dir(&base, &custom).unwrap();
 
         // Also test creating a new session, then externally deleting its SQLite row before first message
-        let created = create_session_in_dir(
-            &base,
-            "/workspace/示例项目",
-            "新会话 2",
-        )
-        .unwrap();
+        let created = create_session_in_dir(&base, "/workspace/示例项目", "新会话 2").unwrap();
         {
             let rw = Connection::open(&db_path).unwrap();
             rw.execute(
@@ -12370,14 +12641,22 @@ else:
         }
 
         let loaded = load_sessions_from_db_with_repairs(&db_path, true).unwrap();
-        assert_eq!(loaded.len(), 2, "expected vanished + recreated session: {loaded:?}");
+        assert_eq!(
+            loaded.len(),
+            2,
+            "expected vanished + recreated session: {loaded:?}"
+        );
         let s_zx = loaded
             .iter()
             .find(|s| s.id == sid_vanished)
             .expect("vanished 示例 session must be recovered");
         assert_eq!(s_zx.title, "示例");
         assert!(!s_zx.updated_at.starts_with("0001-01-01"));
-        assert!(loaded.iter().any(|s| s.id == created.id && s.title == "新会话 2"));
+        assert!(
+            loaded
+                .iter()
+                .any(|s| s.id == created.id && s.title == "新会话 2")
+        );
         assert!(!loaded.iter().any(|s| s.id == sid_empty_sys));
 
         // SQLite row was repaired with real step_count (> 0) and restored created row
@@ -12422,7 +12701,10 @@ font=LXGW WenKai,10,-1,5,50,0,0,0,0,0
             parse_kde_default_terminal(kde_cfg).as_deref(),
             Some("alacritty")
         );
-        assert_eq!(parse_kde_default_terminal("[Other]\nTerminalApplication=xterm"), None);
+        assert_eq!(
+            parse_kde_default_terminal("[Other]\nTerminalApplication=xterm"),
+            None
+        );
 
         let agy_bin = Path::new("/usr/local/bin/agy");
         let resume_args = vec!["--conversation".to_string(), "cid-9".to_string()];
@@ -12432,7 +12714,14 @@ font=LXGW WenKai,10,-1,5,50,0,0,0,0,0
         assert_eq!(k_bin, "konsole");
         assert_eq!(
             k_args,
-            vec!["--workdir", "/tmp/ws", "-e", "/usr/local/bin/agy", "--conversation", "cid-9"]
+            vec![
+                "--workdir",
+                "/tmp/ws",
+                "-e",
+                "/usr/local/bin/agy",
+                "--conversation",
+                "cid-9"
+            ]
         );
 
         let (_, a_args) =
@@ -12490,7 +12779,11 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
 
         // Orchestrator settings.json round-trip preserving existing keys
         let settings_path = base.join("settings.json");
-        fs::write(&settings_path, r#"{"model":"Orchestrator (Neon)","uiTheme":"light"}"#).unwrap();
+        fs::write(
+            &settings_path,
+            r#"{"model":"Orchestrator (Neon)","uiTheme":"light"}"#,
+        )
+        .unwrap();
         let initial_orch = load_orchestrator_config_from_path(&settings_path);
         assert_eq!(initial_orch.planner, "Gemini 4 Neon (High)");
         let custom_orch = OrchestratorConfig {
@@ -12610,13 +12903,17 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
             resolve_model_slug_to_display("gemini-4-neon-high").as_deref(),
             Some("Gemini 4 Neon (High)")
         );
-        assert_eq!(resolve_model_slug_to_display("gemini-flash-worker-agy"), None);
+        assert_eq!(
+            resolve_model_slug_to_display("gemini-flash-worker-agy"),
+            None
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn btw_side_question_uses_skip_permissions_plan_mode_retries_transient_eof_and_ignores_stderr_warnings() {
+    fn btw_side_question_uses_skip_permissions_plan_mode_retries_transient_eof_and_ignores_stderr_warnings()
+     {
         use std::os::unix::fs::PermissionsExt;
 
         let uniq = SystemTime::now()
@@ -12669,21 +12966,27 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
 
         let argv: Vec<String> =
             serde_json::from_str(&fs::read_to_string(&argv_log).unwrap()).unwrap();
-        assert!(argv.contains(&"--dangerously-skip-permissions".to_string()), "argv={argv:?}");
+        assert!(
+            argv.contains(&"--dangerously-skip-permissions".to_string()),
+            "argv={argv:?}"
+        );
         assert!(
             argv.windows(2).any(|w| w == ["--mode", "plan"]),
             "expected --mode plan in argv={argv:?}"
         );
         assert!(
-            argv.windows(2).any(|w| w == ["--output-format", "stream-json"]),
+            argv.windows(2)
+                .any(|w| w == ["--output-format", "stream-json"]),
             "expected --output-format stream-json in argv={argv:?}"
         );
         assert!(
-            argv.windows(2).any(|w| w == ["--add-dir", add_dir_ws.to_string_lossy().as_ref()]),
+            argv.windows(2)
+                .any(|w| w == ["--add-dir", add_dir_ws.to_string_lossy().as_ref()]),
             "expected --add-dir in argv={argv:?}"
         );
         assert!(
-            argv.windows(2).any(|w| w == ["--model", "gemini-4-neon-high"]),
+            argv.windows(2)
+                .any(|w| w == ["--model", "gemini-4-neon-high"]),
             "expected --model in argv={argv:?}"
         );
         assert!(
@@ -12712,7 +13015,11 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
             Arc::new(Mutex::new(None)),
         );
         assert_eq!(out_retry.response_text.as_deref(), Some("重试后回答成功"));
-        assert!(out_retry.error_message.is_none(), "{:?}", out_retry.error_message);
+        assert!(
+            out_retry.error_message.is_none(),
+            "{:?}",
+            out_retry.error_message
+        );
         assert_eq!(fs::read_to_string(&count_file).unwrap().trim(), "2");
 
         // 4. Non-JSON failure with only `warning:` on stderr falls back to exit-code error rather than warning noise.
@@ -12728,8 +13035,13 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
             Arc::new(Mutex::new(None)),
         );
         assert!(out_warn.response_text.is_none());
-        let err_msg = out_warn.error_message.expect("expected fallback error message");
-        assert!(err_msg.contains("`/btw` 未返回回答（退出码 Some(2)）"), "err={err_msg}");
+        let err_msg = out_warn
+            .error_message
+            .expect("expected fallback error message");
+        assert!(
+            err_msg.contains("`/btw` 未返回回答（退出码 Some(2)）"),
+            "err={err_msg}"
+        );
         assert!(!err_msg.contains("warning:"), "err={err_msg}");
 
         let _ = fs::remove_dir_all(&base);
@@ -12749,21 +13061,17 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
 
         // 1. ensure_ask_question_hook_in_path preserves existing hook keys & is idempotent
         let hooks_p = base.join("hooks.json");
-        fs::write(
-            &hooks_p,
-            "{\n  \"existing-user-hook\": {\"Stop\": []}\n}\n",
-        )
-        .unwrap();
+        fs::write(&hooks_p, "{\n  \"existing-user-hook\": {\"Stop\": []}\n}\n").unwrap();
         let fake_exe = base.join("ratatui-anticli");
         ensure_ask_question_hook_in_path(&hooks_p, &fake_exe).unwrap();
         ensure_ask_question_hook_in_path(&hooks_p, &fake_exe).unwrap();
         let hooks_val: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&hooks_p).unwrap()).unwrap();
         assert!(hooks_val.get("existing-user-hook").is_some());
-        let cmd_val = hooks_val["ratatui-anticli-ask-question"]["PreToolUse"][0]["hooks"][0]
-            ["command"]
-            .as_str()
-            .unwrap();
+        let cmd_val =
+            hooks_val["ratatui-anticli-ask-question"]["PreToolUse"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap();
         assert_eq!(cmd_val, format!("{} --ask-hook-bridge", fake_exe.display()));
 
         // 2. Without RATATUI_ANTICLI_ASK_SOCK, bridge passes through with `allow` immediately
@@ -12791,8 +13099,9 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
         let sock_copy = server.sock_path().to_path_buf();
         let sock_verify = sock_copy.clone();
         let stdin_copy = hook_stdin.clone();
-        let bridge_handle =
-            thread::spawn(move || run_ask_hook_bridge_with_sock(&stdin_copy, Some(&sock_copy), Some("sess-ui-1")));
+        let bridge_handle = thread::spawn(move || {
+            run_ask_hook_bridge_with_sock(&stdin_copy, Some(&sock_copy), Some("sess-ui-1"))
+        });
 
         let incoming = rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(incoming.request.session_id, "sess-ui-1");
@@ -12843,11 +13152,8 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
             .duration_since(UNIX_EPOCH)
             .map(|d| (d.as_nanos() & 0xffff_ffff) as u32)
             .unwrap_or(0);
-        let base = std::env::temp_dir().join(format!(
-            "rt_reap_pool_{:x}_{:x}",
-            std::process::id(),
-            nonce
-        ));
+        let base =
+            std::env::temp_dir().join(format!("rt_reap_pool_{:x}_{:x}", std::process::id(), nonce));
         let ws = base.join("ws");
         fs::create_dir_all(&ws).unwrap();
 
@@ -12903,7 +13209,12 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
         let iso_reaped = reap_expired_workers_in_pool(&iso_pool, Duration::from_millis(500));
         assert_eq!(iso_reaped, vec![stale_id.clone()]);
         assert!(
-            iso_stale_child.lock().unwrap().try_wait().unwrap().is_some(),
+            iso_stale_child
+                .lock()
+                .unwrap()
+                .try_wait()
+                .unwrap()
+                .is_some(),
             "reaped stale worker process must be terminated outside lock"
         );
         let alive_after = alive_worker_ids_in_pool(&iso_pool);
@@ -12970,5 +13281,144 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hooks_json_corrupt_or_non_object_never_clobbers_and_bom_and_spaces_work() {
+        let base = std::env::temp_dir().join(format!(
+            "ratatui_hooks_safety_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+
+        let exe = base.join("my dir/it's ratatui-anticli");
+        assert_eq!(
+            shell_quote_posix_path(&exe),
+            format!("'{}'", exe.to_string_lossy().replace('\'', "'\\''"))
+        );
+        assert_eq!(
+            shell_quote_posix_path(Path::new("/usr/local/bin/ratatui-anticli")),
+            "/usr/local/bin/ratatui-anticli"
+        );
+
+        // resolve_hook_target_exe rejects test binaries under target/*/deps and prefers prod install
+        assert!(
+            resolve_hook_target_exe(
+                Path::new("/repo/target/debug/deps/ratatui_anticli-1234"),
+                None
+            )
+            .is_none()
+        );
+        let prod_fake = base.join("prod_bin");
+        atomic_write_bytes(&prod_fake, b"bin").unwrap();
+        assert_eq!(
+            resolve_hook_target_exe(
+                Path::new("/repo/target/debug/ratatui-anticli"),
+                Some(&prod_fake)
+            ),
+            Some(prod_fake.clone())
+        );
+
+        // 1. Corrupt JSON (comments / truncated) returns InvalidData and preserves bytes verbatim
+        let corrupt_path = base.join("corrupt_hooks.json");
+        let corrupt_bytes = b"{ /* comment */ \"custom\": [1, 2, ";
+        atomic_write_bytes(&corrupt_path, corrupt_bytes).unwrap();
+        let err = ensure_ask_question_hook_in_path(&corrupt_path, &exe).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&corrupt_path).unwrap(), corrupt_bytes);
+
+        // 2. Non-object JSON root (`[]`) returns InvalidData and preserves bytes verbatim
+        let arr_path = base.join("array_hooks.json");
+        let arr_bytes = b"[{\"existing\": true}]\n";
+        atomic_write_bytes(&arr_path, arr_bytes).unwrap();
+        let err = ensure_ask_question_hook_in_path(&arr_path, &exe).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&arr_path).unwrap(), arr_bytes);
+
+        // 3. Valid UTF-8 BOM JSON preserves existing user hook and inserts quoted bridge command
+        let bom_path = base.join("bom_hooks.json");
+        let bom_content =
+            "\u{FEFF}{\"user-custom-hook\":{\"PreToolUse\":[{\"matcher\":\"bash\"}]}}\n";
+        atomic_write_bytes(&bom_path, bom_content.as_bytes()).unwrap();
+        ensure_ask_question_hook_in_path(&bom_path, &exe).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&bom_path).unwrap()).unwrap();
+        assert!(parsed.get("user-custom-hook").is_some());
+        let cmd_str =
+            parsed["ratatui-anticli-ask-question"]["PreToolUse"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap();
+        assert_eq!(
+            cmd_str,
+            format!("{} --ask-hook-bridge", shell_quote_posix_path(&exe))
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn atomic_write_bytes_concurrent_threads_leave_no_tmp_and_valid_json() {
+        let base = std::env::temp_dir().join(format!(
+            "ratatui_atomic_conc_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let target = base.join("shared.json");
+
+        let mut handles = Vec::new();
+        for tid in 0..8usize {
+            let p = target.clone();
+            handles.push(thread::spawn(move || {
+                for iter in 0..25usize {
+                    let payload = serde_json::json!({
+                        "thread": tid,
+                        "iter": iter,
+                        "data": "并发原子写验证"
+                    });
+                    save_json_atomic(&p, &payload).expect("concurrent save_json_atomic");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let raw = fs::read_to_string(&target).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid final JSON");
+        assert_eq!(parsed["data"], "并发原子写验证");
+
+        let leftovers: Vec<_> = fs::read_dir(&base)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_output_with_timeout_kills_hung_process_group() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 5"]);
+        let started = Instant::now();
+        let err = run_command_output_with_timeout(&mut cmd, Duration::from_millis(120))
+            .expect_err("hung process must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
     }
 }

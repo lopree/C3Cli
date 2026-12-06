@@ -33,30 +33,17 @@
 - `ratatui_session_titles.json`、`ratatui_outline_labels.json`、`ratatui_created_sessions.json`、`ratatui_todos.json`、`ratatui_quota_cache.json`、`ratatui_fx_cache.json`、`ratatui_models_cache.json`
 - `settings.json`（由 `agy` 与客户端共享，Orchestrator 配置写入 `"orchestrator": {"planner", "executor"}`）
 
-## 4. 关键技术约束与避坑铁律
-1. **底层协议**：严禁使用 `agy acp`；主对话走常驻 `agy --input-format stream-json --output-format stream-json` 进程池，`/btw` 走隔离只读 `--dangerously-skip-permissions --mode plan -p=<prompt>`（`-p=` 必须紧贴参数值；必须传 `--dangerously-skip-permissions` 避免无头模式工具审批触发 `soft-denying` 中止，且不得与 `--disable-slash-commands` 混用以免 `--mode plan` 失效）并在结束后清理临时会话。
-2. **字体与宽字符防重叠**：全局字体固定 `LXGW WenKai Mono`（`/usr/local/share/fonts/l/LXGWWenKaiMono_Regular.ttf`）。凡是字形宽度为 `1000/1000 em` 的东亚歧义宽度符号（如 `□`、`⧉`、`⇄`、`↗`、`▼`、`▶`），放入中括号时**必须在符号后补一个空格**（如 `[□ ]`、`[⧉ ]`、`[⇄ ]`），否则会与右侧 `]` 重叠；新增图标前务必先用 `fontTools` 核查字形覆盖与 `adv`/`xMax`。
-3. **单测必须 100% Hermetic**：测试中始终使用 `persist = false`、`live_backend = false` 与 `std::env::temp_dir()`，严禁读写用户真实的 `~/.gemini/antigravity-cli/` 配置或拉起真实 `agy`/外部进程。
-4. **内部临时工作区与零额外风控**：已彻底移除 `progress-companion` 后台模型调用，执行步骤完全基于本地只读解析 `transcript.jsonl`；侧边栏仍保留对 `ratatui-anticli-companion` 与 `ratatui-anticli-btw` 工作区的过滤，避免污染左侧会话树。
+## 4. 关键技术约束与避坑铁律（4 项核心红线已由自动化 Lint 单测与 CI 强制门禁）
+1. **底层协议**（`lint_agy_protocol_invariants` 强制校验）：严禁使用 `agy acp`；主对话走常驻 `agy --input-format stream-json --output-format stream-json` 进程池，`/btw` 走隔离只读 `--dangerously-skip-permissions --mode plan -p=<prompt>`（`-p=` 必须紧贴参数值；必须传 `--dangerously-skip-permissions` 避免无头模式工具审批触发 `soft-denying` 中止，且不得与 `--disable-slash-commands` 混用以免 `--mode plan` 失效）并在结束后清理临时会话。
+2. **字体与宽字符防重叠**（`lint_no_unpadded_ambiguous_glyphs_in_brackets` 强制校验）：全局字体固定 `LXGW WenKai Mono`（`/usr/local/share/fonts/l/LXGWWenKaiMono_Regular.ttf`）。凡是字形宽度为 `1000/1000 em` 的东亚歧义宽度符号（如 `□`、`⧉`、`⇄`、`↗`、`▼`、`▶`），放入中括号时**必须在符号后补一个空格**（如 `[□ ]`、`[⧉ ]`、`[⇄ ]`），否则会与右侧 `]` 重叠；新增图标前务必先用 `fontTools` 核查字形覆盖与 `adv`/`xMax`。
+3. **原子写入与文案不变量**（`lint_no_raw_non_atomic_fs_write_in_prod` / `lint_ui_copy_invariants_across_views` 强制校验）：所有生产落盘统一使用 `atomic_write_bytes` / `save_json_atomic`；`汇率` 页严禁中文字符，状态栏严禁大写 `"Token"`。
+4. **单测必须 100% Hermetic**：测试中始终使用 `persist = false`、`live_backend = false` 与 `std::env::temp_dir()`，严禁读写用户真实的 `~/.gemini/antigravity-cli/` 配置或拉起真实 `agy`/外部进程。
+5. **内部临时工作区过滤**：已彻底移除 `progress-companion` 后台模型调用，执行步骤完全基于本地只读解析 `transcript.jsonl`；侧边栏仍保留对 `ratatui-anticli-companion` 与 `ratatui-anticli-btw` 工作区的过滤，避免污染左侧会话树。
 
 ## 5. 每次改动后的标准验证与发布命令
 改动完成后一次性执行全套检查并发布正式版：
 ```bash
-cargo test && cargo clippy --all-targets -- -D warnings && python3 src/macos_shell.py --self-test && ./publish.sh && ~/.local/bin/antigravity --smoke-test
+cargo fmt --all -- --check && cargo test && cargo clippy --all-targets -- -D warnings && python3 src/macos_shell.py --self-test && ./publish.sh && ~/.local/bin/antigravity --smoke-test
 ```
 
-## 6. 近期已完成功能记录（102 项单测已全部通过并发布）
-- **常驻内存会话图标、筛选「内存常驻」、右键释放进程与 10 分钟空闲主动回收**：`sessions.rs` 新增无锁阻塞关闭的 `alive_persistent_agy_worker_ids` 与 `reap_expired_persistent_agy_workers`，`App` 缓存 `resident_pool_session_ids` 并在 `on_tick` 每 30 秒主动回收超 10 分钟的空闲 worker（同步覆盖回合起止/取消/删除/归档/CLI 打开等生命周期）；侧栏树形与扁平视图对池中空闲会话在状态槽位展示 `󰍛 `（`U+F035B`，`accent_soft`，不与 `⠋ ` / `[?] ` 叠加）；左侧筛选菜单升级为 4 项（新增「内存常驻」，按 `[?]` > 运行中 > 池中空闲 > `updated_at` 倒序扁平展示并含空态 `[显示全部]`）；会话右键菜单对池中空闲会话新增「释放内存进程」一键销毁常驻子进程并保留会话历史。
-- **右下角无括号设置按钮、左侧会话筛选与中栏状态标签**：底部状态栏设置按钮精简为无中括号的 3 列 `  `（打开设置弹窗时 3 列反白高亮）；左侧「会话(N)」顶栏升级为 `[🔍]` `[+]` `[󰈲]`（筛选） `[󰈶]`（全部折叠/展开），点击 `[󰈲]` 弹出磨砂下拉菜单支持 `全部` / `正在工作`（仅本端运行中及 `[?]` 待答，空态含 `[显示全部]`） / `最近活跃`（未归档按 `updated_at` 倒序扁平展示并右对齐短工作区名、支持搜索叠加、滚轮、上下键与右键菜单、顶部 `筛选: ... [×]` 清除条、扁平态禁用 `[󰈶]`）；中栏顶边会话名称后展示英文状态标签（`● Waiting` > `⠋ Working` > `· Idle`），超长标题与复制 Toast 共存时仅截断标题保全标签与 Toast。
-- **模型 `ask_question` 交互选择弹窗**：通过内置 `--ask-hook-bridge` 子模式注册全局 `~/.gemini/config/hooks.json` 的 `PreToolUse` (`matcher: "ask_question"`) 钩子，经本进程专属 `$XDG_RUNTIME_DIR` Unix Socket 将 `agy` 调用 `ask_question` 桥接至 Ratatui 磨砂弹窗（支持单选/多选/多题分页/「其他」自定义输入/`Esc` 跳过），支持后台并行会话 `[?]` 提醒与切换自动弹出；无 `RATATUI_ANTICLI_ASK_SOCK` 环境变量时原生 `agy` 秒级直通 `allow`。
-- **顶部窗口控制与全局配置调整**：将 `[ MCP ]` 从顶部栏迁入左栏「全局配置」（6 行高度：`规则` / `技能` / `MCP` / `About Me`）；将「设置」按钮迁至底部状态栏用户名右侧为 `[  ]` 齿轮按钮；右上角保留 `[ CLI ]` 并改最小化/最大化(还原)/关闭为统一高度与配色的图标按钮 `[ 󰖰 ] [ 󰖯 ]/[ 󰖲 ] [ 󰖭 ]`（联动 `macos_shell.py` 窗口 IPC 与状态回写，避免最大化覆盖用户正常窗口尺寸）。
-- **归档虚拟文件夹与「移动到...」**：`ratatui_archived_sessions.json` 升级为向后兼容的 `ArchiveStore`；底部「归档」支持 `[+]` 与右键新建/重命名/删除虚拟文件夹，已归档会话右键菜单新增「移动到...」（可选归档根目录、已有虚拟文件夹或直接新建虚拟文件夹并移入）。
-- **修复主对话运行期间 `/btw` 侧问失败**：补全 `--dangerously-skip-permissions`、移除冲突的 `--disable-slash-commands`，补充瞬态 EOF 重试与 warning 级别 stderr 过滤。
-- **会话归档功能**：左栏「会话(N)」底部固定停靠可折叠虚拟文件夹「归档 (M)」（默认折叠），所有会话右键菜单支持归档/取消归档（持久化至 `ratatui_archived_sessions.json`）。
-- **执行步骤实时面板**：移除 `progress-companion` 吐槽/Tip，在等待响应框内纯本地实时解析并展示 CLI `update_steps`、工具调用、结果与子智能体进度。
-- **输入框多选编辑与热力图对齐**：输入框支持鼠标拖拽选区、右键菜单（复制/剪切/粘贴/全选）及快捷编辑键；修复热力图星期表头与 `■` 方块逐列对齐。
-- **左上角「全局配置」双栏弹窗升级**：`规则` (`GEMINI.md`) 与 `About Me` (`HUMAN.md`) 采用左大纲右正文双栏 Markdown 渲染并支持 `[ 编辑 ]` 打开源文件；`技能` 弹窗支持按 GitHub 安装来源仓库分组（`.git/config` / `.skill-lock.json` / `package.json` / `SKILL.md` / 套件指纹）与 `[ 打开文件夹 ]`。
-- **右栏「对话大纲」点击跳转与编辑**：修复点击跳转后的精确高亮锁定（含底部轮次），新增行内 `[编辑]` 按钮、双击及右键菜单自定义大纲标题与恢复默认摘要（持久化至 `ratatui_outline_labels.json`）。
-
-## 7. 后续待办方向
-- `/swarm` 蜂群显示模式：读取 `~/.gemini/antigravity-cli/brain/<coordinator_id>/.system_generated/swarm/` 下的 `members.json`、`board.jsonl`、`plan.json`、`view.json` 及各成员 `transcript.jsonl`，在中间区提供蜂群视图与像素蜜蜂状态展示。
+> 后续功能路线图见 [docs/ROADMAP.md](./docs/ROADMAP.md)，五阶段重构蓝图见 [docs/refactoring/2026-12-06_master_refactoring_blueprint.md](./docs/refactoring/2026-12-06_master_refactoring_blueprint.md)。

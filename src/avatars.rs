@@ -391,7 +391,13 @@ fn grid_to_spans(grid: &AvatarGrid, canvas_bg: Color) -> [Vec<Span<'static>>; AV
     };
 
     std::array::from_fn(|band| {
-        render_half_block_row(&grid[band * 2], &grid[band * 2 + 1], bg_rgb, canvas_bg, false)
+        render_half_block_row(
+            &grid[band * 2],
+            &grid[band * 2 + 1],
+            bg_rgb,
+            canvas_bg,
+            false,
+        )
     })
 }
 
