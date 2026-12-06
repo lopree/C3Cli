@@ -1,67 +1,180 @@
-# C3Cli (`ratatui-anticli`)
+# C3Cli — AntiGravity (`agy`) 桌面三栏工作台
 
-桌面端 **AntiGravity (`agy`)** 的三栏式 Ratatui TUI 客户端，原生内置 Linux Wayland / X11 无边框圆角宿主窗口壳（GTK3 + VTE）。
+<p align="center">
+  <a href="https://github.com/lopree/C3Cli/actions/workflows/ci.yml"><img src="https://github.com/lopree/C3Cli/actions/workflows/ci.yml/badge.svg" alt="CI Status"></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License"></a>
+  <img src="https://img.shields.io/badge/Rust-2024_Edition-orange.svg" alt="Rust 2024">
+  <img src="https://img.shields.io/badge/Platform-Linux_(Wayland_%2F_X11)_%7C_Terminal-blue.svg" alt="Platform">
+</p>
 
-## 核心特性
+<p align="center">
+  <strong>🌐 语言 / Language：简体中文 | <a href="./README_EN.md">English</a></strong>
+  &nbsp;·&nbsp;
+  <strong>🤖 <a href="./AGENT_HANDOFF.md">给 AI Agent 的全自动安装与交接手册 (Agent Handoff Guide)</a></strong>
+</p>
 
-- **无边框圆角宿主窗口**：内置 `src/macos_shell.py`（GTK3 + VTE 2.91），在图形桌面下默认呈现圆角无边框终端窗口、磨砂圆角弹窗底板以及右上角统一高度与配色的最小化/最大化(还原)/关闭窗口控制图标按钮；同样支持 `--inline` 在任意终端内直接运行。
-- **三栏高效工作台（160×42 基准）**：
-  - **左栏**：全局配置快捷入口（`GEMINI.md` / `HUMAN.md` 左大纲右正文双栏 Markdown 直达预览窗、按来源与安装 GitHub 仓库分组的双栏 Skills 弹窗、`MCP` 服务管理弹窗）、按工作区分组的会话树（支持搜索、4 模式会话筛选 `全部 / 正在工作 / 内存常驻 / 最近活跃`、一键折叠/展开全部工作区、常驻内存芯片标记 `󰍛 ` 与右键「释放内存进程」、新建工作区、置顶、私密模式，以及底部支持虚拟文件夹与右键「移动到...」分类整理的归档区）、底部 `TODO │ 汇率 │ 定时任务` 面板。
-  - **中栏**：顶栏实时显示英文会话状态标签（`● Waiting` / `⠋ Working` / `· Idle`），内含 CommonMark / GFM + CJK 友好排版的流式对话区（等待态实时解析展示本地 `update_steps` 检查清单与工具调用进度）、代码块语法高亮与一键复制、半块像素头像、支持鼠标拖选/右键菜单、`@` 引用工作区文件与斜杠命令自动补全的多行输入框。
-  - **右栏**：`Token统计` 四标签页（单月日历热力图、当前会话、今日、总计）、`对话大纲 │ 改动与产物`（大纲支持点击直达轮次、右键菜单/双击/行内 `[编辑]` 自定义标题并持久化），右下角非阻塞 `/btw`「顺便问一下」独立侧问卡片，以及状态栏右侧无括号 `  ` 设置齿轮按钮。
-- **常驻 `agy stream-json` 进程池与交互式 `ask_question` 弹窗**：支持多会话后台并行流式生成、空闲超过 10 分钟常驻子进程自动巡检回收、会话独立模型与推理挡位记忆、Orchestrator 双模型（Planner / Executor）配置与实时配额刷新；内置 `--ask-hook-bridge` 本地 Unix Socket 桥接，将模型的 `ask_question` 工具调用无缝呈现为居中磨砂选择弹窗（支持单选、多选、多题分页、「其他」自定义输入及后台并行会话 `[?]` 待答提醒，独立运行原生 `agy` 时零干扰自动放行）。
-- **精心调校的传统色与 Claude 主题**：内置 8 套明暗主题（经典暗曜、德化白瓷、暖棕深咖、杏粉莓红、汝窑天青、纯黑极夜、护眼宣纸、古籍做旧宣纸），默认搭配 `霞鹜文楷等宽`（`LXGW WenKai Mono`）。
+---
 
-## 环境依赖
+## 一句话看懂：这是什么？
 
-1. **AntiGravity CLI (`agy`)**：需已安装并完成登录（客户端复用 `~/.gemini/antigravity-cli/` 下的会话与登录态，不在本仓库存储任何密钥）。
-2. **Rust 工具链**：Rust 1.85+（Edition 2024）与系统 SQLite 开发库（如 Debian/Ubuntu 下的 `libsqlite3-dev`、Arch 下的 `sqlite`）。
-3. **图形圆角宿主壳依赖（可选，仅独立圆角窗口模式需要）**：
-   - `python3`、`python3-gi`、`python3-cairo`
-   - GTK 3 与 VTE 2.91 GI 绑定（如 Ubuntu `gir1.2-gtk-3.0 gir1.2-vte-2.91`，Arch `gtk3 vte3 python-gobject`）
-4. **推荐字体**：[`LXGW WenKai Mono`（霞鹜文楷等宽）](https://github.com/lxgw/LxgwWenKai)。
+如果你已经安装了 **AntiGravity CLI (`agy`)**，但觉得在普通黑框终端里来回切目录、翻历史记录、看剩余额度、管生成文件太麻烦——
 
-## 构建与安装
+**C3Cli 就是给 `agy` 套上的一层「高颜值三栏桌面客户端」。**
 
-一键编译 Release 并安装至 `~/.local/bin/ratatui-anticli`（同时创建 `~/.local/bin/antigravity` 软链接）：
+- **不用填任何 API Key、不用重新登录**：直接复用你电脑上已经登录好的 `agy` 账号与全部历史对话。
+- **开箱就是三栏清晰工作台**：左边管项目与历史会话，中间流畅聊天并实时看 AI 执行到哪一步，右边看 Token 消耗日历、对话目录大纲和改动过的文件。
+- **既有独立圆角桌面窗口，也能在任意终端里跑**：在 Linux 桌面上默认打开精致的无边框圆角窗口；在远程服务器、WSL 或其他终端里加个 `--inline` 就能直接运行。
+
+---
+
+## 🚀 最省心的安装方式：直接交给你的 AI Agent（强烈推荐）
+
+**你不需要自己折腾复杂的编译环境和依赖命令。**
+直接打开你电脑上的 AI 编程助手（如 `agy`、Claude Code、Cursor、Codex 等），复制下面这段话发给它，它的 Agent 就会自动阅读本仓库的交接手册 [`AGENT_HANDOFF.md`](./AGENT_HANDOFF.md)，帮你一步步装好并测试通过：
+
+### 🇨🇳 复制发给你的 AI Agent（中文版）
+
+```text
+请帮我安装并配置 https://github.com/lopree/C3Cli 这个项目：
+1. 先把它 git clone 到 ~/C3Cli（或我常用的代码目录），第一时间完整阅读仓库里的 AGENT_HANDOFF.md；
+2. 严格按照 AGENT_HANDOFF.md 里的步骤，先检查我的系统环境、agy 登录状态、Rust 版本、图形窗口依赖和推荐字体；
+3. 自动帮我补齐缺少的依赖和「霞鹜文楷等宽 (LXGW WenKai Mono)」字体，然后执行编译安装和自检测试；
+4. 全部完成后，用简单好懂的话告诉我怎么启动、怎么开始第一次使用。
+```
+
+### 🌐 Copy & Paste to Your AI Agent (English)
+
+```text
+Please install and set up https://github.com/lopree/C3Cli for me:
+1. Clone the repository locally and read AGENT_HANDOFF.md first.
+2. Follow AGENT_HANDOFF.md step by step: check my OS environment, agy CLI login, Rust toolchain, GUI shell dependencies, and recommended font.
+3. Install any missing dependencies and the "LXGW WenKai Mono" font, build and install C3Cli, and run all verification smoke tests.
+4. When finished, explain in plain language how I can launch and use it.
+```
+
+---
+
+## 界面长什么样？（三栏工作台速览）
+
+```text
+┌─ AntiGravity ─────────────────────────────────────────── [ CLI ]  [ 󰖰 ] [ 󰖯 ] [ 󰖭 ] ─┐
+│ ┌─ 全局配置 ───────────┐ ┌─ 当前会话 · ● Waiting / ⠋ Working / · Idle ──────────────┐ │
+│ │ 规则 · 技能 · MCP    │ │                                                          │ │
+│ │ About Me             │ │  👤 你   2026-12-06 12:00                                │ │
+│ ├─ 会话(12) [🔍][+][󰈲] ┤ │  帮我整理这个项目的文档并检查测试...                      │ │
+│ │ ▼ 我的项目           │ │                                                          │ │
+│ │   ⠋ 正在工作的会话   │ │  🤖 AntiGravity                                          │ │
+│ │   󰍛 内存常驻秒回会话 │ │  ┌─ 执行步骤 ──────────────────────────────────────────┐ │ │
+│ │   [?] 等你选择题会话 │ │  │ ✓ 检查工作区状态  │  ▶ 编写双语说明文档...          │ │ │
+│ │ ▸ 归档 (3)      [+]  │ │  └─────────────────────────────────────────────────────┘ │ │
+│ ├─ TODO │ 汇率 │ 定时 ─┤ ├─ 输入框（支持鼠标拖选、右键复制粘贴、@引用文件、/命令）──┤ │
+│ │ □ 今日待办事项       │ │  在这里输入消息，按 Enter 发送...                        │ │
+│ └──────────────────────┘ └──────────────────────────────────────────────────────────┘ │
+│                          ┌─ Token统计 [热力│当前│今日│总计] ────────────────────────┐ │
+│                          │  单月日历热力图 / Token 消耗统计                         │ │
+│                          ├─ 对话大纲 │ 改动与产物(4) ───────────────────────────────┤ │
+│                          │  点击任意一轮提问秒跳回对应位置，点击文件直接打开        │ │
+│                          ├─ 顺便问一下 (/btw) ──────────────────────────────────────┤ │
+│                          │  主对话正在干活时，随时在右下角开小窗插嘴提问不打断主线  │ │
+│                          └──────────────────────────────────────────────────────────┘ │
+└─ 2026-12-06 农历冬月 · CPU / 内存 ─────────────────────────── your@email.com   ──────┘
+```
+
+### 普通用户最常用的 6 个贴心功能
+
+1. **多会话后台同时干活 + 一键筛选**：你可以同时让三四个会话在后台写东西、查资料；点左上角筛选图标 `[󰈲]`，可一键切换查看 **「正在工作」**、**「内存常驻」** 或 **「最近活跃」** 的会话。
+2. **AI 问你选择题时直接弹窗勾选**：当 AI 需要你做决定时，屏幕中央会自动弹出清爽的单选/多选卡片，点鼠标或按回车就能选，后台会话有提问还会贴心标上 `[?]`。
+3. **「顺便问一下」(`/btw`) 不打断主任务**：主对话正在长篇分析或改文件时，输入 `/btw 你的问题`，右下角会拉出独立小卡片快速解答，完全不打断主线进度。
+4. **对话大纲秒跳转 + 产物一键打开**：几十轮长对话也不用一直滚鼠标——点右边「对话大纲」直接跳回那一段（还能自己改标题做书签）；AI 生成或改过的文件都在「改动与产物」里，一点即开。
+5. **会话归档与文件夹整理**：做完的旧对话右键即可「归档」，还能在归档区新建虚拟文件夹分类收纳，侧边栏永远干净清爽。
+6. **8 套护眼与传统色主题**：点击右下角齿轮 ``，随时切换暗色（经典暗曜、暖棕深咖、纯黑极夜）与亮色护眼主题（德化白瓷、护眼宣纸、古籍做旧宣纸、汝窑天青、杏粉莓红）及字号大小。
+
+---
+
+## 🛠️ 如果你想自己手动安装（3 步搞定）
+
+> **前提条件**：你的电脑上已经装好并登录了 `agy`（在终端输入 `agy --version` 能看到版本号即可）。
+
+### 第 1 步：安装系统基础依赖
+
+根据你的 Linux 系统选择对应的一行命令执行：
+
+- **Ubuntu / Debian / Mint**：
+  ```bash
+  sudo apt-get update && sudo apt-get install -y git curl build-essential pkg-config libsqlite3-dev python3 python3-gi python3-cairo gir1.2-gtk-3.0 gir1.2-vte-2.91 wl-clipboard xclip
+  ```
+- **Arch Linux / Manjaro**：
+  ```bash
+  sudo pacman -S --needed git curl base-devel sqlite python python-gobject python-cairo gtk3 vte3 wl-clipboard xclip
+  ```
+- **Fedora**：
+  ```bash
+  sudo dnf install -y git curl gcc pkgconf-pkg-config sqlite-devel python3 python3-gobject python3-cairo gtk3 vte291 wl-clipboard xclip
+  ```
+
+*(如果还没装 Rust 编译工具，执行这一行安装：`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && source "$HOME/.cargo/env"`)*
+
+### 第 2 步：安装推荐字体「霞鹜文楷等宽」（强烈推荐，排版最对齐）
 
 ```bash
+mkdir -p ~/.local/share/fonts && \
+curl -fL "https://github.com/lxgw/LxgwWenKai/releases/latest/download/LXGWWenKaiMono-Regular.ttf" \
+  -o ~/.local/share/fonts/LXGWWenKaiMono_Regular.ttf && \
+fc-cache -fv
+```
+*(若 GitHub 下载较慢，也可以跳过此步先编译运行，界面会自动使用系统等宽字体)*
+
+### 第 3 步：下载并一键编译安装
+
+```bash
+git clone https://github.com/lopree/C3Cli.git
+cd C3Cli
 ./publish.sh
 ```
 
-也可以直接通过 Cargo 编译运行：
+看到 `✓ AntiGravity 正式版已更新完成` 就装好了！
 
-```bash
-cargo run --release -- --inline
-```
+---
 
-## 命令行参数
+## 📖 新手 1 分钟上手指南
 
-```text
-用法: ratatui-anticli [选项]
+1. **怎么启动？**
+   - 在终端输入 `~/.local/bin/antigravity`（如果 `~/.local/bin` 已在环境变量里，直接输入 `antigravity` 即可）。
+   - 如果你在没有图形界面的远程服务器 / SSH / 终端内使用，加上 `--inline` 参数：
+     ```bash
+     ~/.local/bin/antigravity --inline
+     ```
+2. **第一次进去怎么添加自己的项目文件夹？**
+   - 点击左侧「会话」标题栏上的 **`[+]`** 按钮，输入或粘贴你的文件夹路径回车，就会为你创建一个绑定该目录的新对话。
+3. **常用快捷操作**：
+   - 输入 `@`：自动列出当前文件夹里的文件供你引用
+   - 输入 `/`：自动弹出斜杠命令菜单（如 `/btw` 顺便问一下、`/compact` 压缩长对话、`/update` 检查更新）
+   - 右下角 `` 齿轮（或按 `F1`）：打开设置（换主题、改字号、切换默认模型、查看全部快捷键）
+4. **以后版本更新了怎么升级？**
+   进入 `C3Cli` 目录执行一行命令即可：
+   ```bash
+   git pull && ./publish.sh
+   ```
 
-选项:
-  --inline            直接在当前终端运行，不弹出独立圆角窗口
-  --alacritty         强制使用 Alacritty 宿主窗口运行
-  --window-borderless (Alacritty) 完全禁用窗口装饰
-  --window-bordered   (Alacritty) 启用系统四边/四角拖拽拉伸
-  --smoke-test        使用 TestBackend 渲染一帧并退出（适合无 TTY 自检）
-  --no-respawn        禁止无 TTY 时自动拉起新窗口
-  -h, --help          显示帮助信息
-```
+---
 
-## 开发与验证
+## ❓ 常见问题（FAQ）
 
-所有单元测试均为 100% Hermetic（基于内存或临时目录，不会读写本地真实 `~/.gemini/antigravity-cli/` 配置，也不会拉起外部 `agy` 进程）：
+- **Q：使用这个软件需要填 API Key 吗？安全吗？**
+  **A：完全不需要。** C3Cli 不收集任何数据，也不要求任何密钥，它只是调用你本机已安装的官方 `agy` 命令行工具，所有对话和登录状态都保存在你自己的 `~/.gemini/antigravity-cli/` 目录中。
+- **Q：我在远程 Linux 服务器（SSH）、WSL 或 macOS 终端里能用吗？**
+  **A：能用！** 默认的无边框圆角独立窗口面向 Linux 图形桌面（Wayland / X11）；在其他环境只需运行 `antigravity --inline`，就会直接在你当前的终端窗口里流畅展示完整的三栏界面。
+- **Q：不想用了怎么干净卸载？会删掉我的聊天记录吗？**
+  **A：绝不会动你的任何聊天记录。** 执行 `rm -rf ~/.local/share/ratatui-anticli ~/.local/bin/ratatui-anticli ~/.local/bin/antigravity` 即可彻底移除客户端程序。
 
-```bash
-cargo test
-cargo clippy --all-targets -- -D warnings
-python3 src/macos_shell.py --self-test
-```
+---
 
-架构说明与界面约束详见 [GEMINI.md](./GEMINI.md)。
+## 🧭 文档导航
 
-## License
+- 🤖 **[给其他用户 AI Agent 的交接与部署手册 (`AGENT_HANDOFF.md`)](./AGENT_HANDOFF.md)**：一步步指导 AI Agent 如何帮用户完成环境检测、安装、排障与二次开发。
+- 🌐 **[English Documentation (`README_EN.md`)](./README_EN.md)**：Full English user guide and quickstart.
+- 🛠️ **[架构与开发规范 (`GEMINI.md`)](./GEMINI.md)**：模块职责、160×42 布局约定、底层协议与单元测试要求（面向开发者与维护 Agent）。
 
-[MIT](./LICENSE)
+## 开源协议 (License)
+
+本项目基于 [MIT License](./LICENSE) 开源。
