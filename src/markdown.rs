@@ -15,25 +15,22 @@ fn syntect_resources() -> &'static (SyntaxSet, SyntectTheme, SyntectTheme) {
     SYNTECT.get_or_init(|| {
         let ss = SyntaxSet::load_defaults_newlines();
         let ts = ThemeSet::load_defaults();
-        let dark_theme = ts
-            .themes
-            .get("base16-eighties.dark")
-            .or_else(|| ts.themes.get("base16-ocean.dark"))
-            .or_else(|| ts.themes.values().next())
-            .cloned()
-            .expect("syntect default dark theme");
-        let light_theme = ts
-            .themes
-            .get("InspiredGitHub")
-            .or_else(|| ts.themes.get("base16-ocean.light"))
-            .or_else(|| ts.themes.values().next())
-            .cloned()
-            .expect("syntect default light theme");
-        (ss, dark_theme, light_theme)
+        let pick = |names: &[&str]| {
+            names
+                .iter()
+                .find_map(|n| ts.themes.get(*n))
+                .or_else(|| ts.themes.values().next())
+                .cloned()
+                .expect("syntect default theme")
+        };
+        (
+            ss,
+            pick(&["base16-eighties.dark", "base16-ocean.dark"]),
+            pick(&["InspiredGitHub", "base16-ocean.light"]),
+        )
     })
 }
 
-/// Metadata for an interactive `[复制代码]` button rendered on a fenced code block header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodeBlockMeta {
     pub line_offset: usize,
@@ -44,37 +41,35 @@ pub struct CodeBlockMeta {
 
 const CODE_COPY_BTN: &str = "[复制代码]";
 
-fn code_copy_btn_style(theme: Theme) -> Style {
-    Style::default()
-        .fg(theme.accent_soft)
-        .add_modifier(Modifier::BOLD)
+fn fg(c: Color) -> Style {
+    Style::default().fg(c)
 }
 
-/// Render Markdown (CommonMark + GFM + CJK-friendly emphasis) into owned Ratatui `Line`s.
+fn fgb(c: Color) -> Style {
+    Style::default().fg(c).add_modifier(Modifier::BOLD)
+}
+
 #[cfg(test)]
 pub fn render_markdown(content: &str, width: u16, theme: Theme) -> Vec<Line<'static>> {
     render_markdown_with_meta(content, width, theme).0
 }
 
 fn markdown_options() -> Options<'static> {
-    let mut options = Options::default();
-    options.extension.cjk_friendly_emphasis = true;
-    options.extension.table = true;
-    options.extension.strikethrough = true;
-    options.extension.tasklist = true;
-    options.extension.autolink = true;
-    options
+    let mut o = Options::default();
+    o.extension.cjk_friendly_emphasis = true;
+    o.extension.table = true;
+    o.extension.strikethrough = true;
+    o.extension.tasklist = true;
+    o.extension.autolink = true;
+    o
 }
 
-/// Convert Markdown into clean plain text without formatting syntax (`#`, `**`, `` ` ``, fences, pipes, etc.).
 pub fn markdown_to_plain_text(content: &str) -> String {
     let arena = Arena::new();
-    let options = markdown_options();
-    let root = parse_document(&arena, content, &options);
-    let mut lines: Vec<String> = Vec::new();
+    let root = parse_document(&arena, content, &markdown_options());
+    let mut lines = Vec::new();
     render_plain_blocks(root, "", None, &mut lines);
-
-    while lines.last().is_some_and(|l| l.is_empty()) {
+    while lines.last().is_some_and(String::is_empty) {
         lines.pop();
     }
     let start = lines
@@ -84,12 +79,10 @@ pub fn markdown_to_plain_text(content: &str) -> String {
     lines[start..].join("\n")
 }
 
-/// Truncates text to `max_w` terminal display columns with `…` if needed (single-line safe).
 pub fn truncate_display_width(s: &str, max_w: usize) -> String {
     crate::text::truncate_to_display_width(s, max_w)
 }
 
-/// One major Markdown heading section parsed for two-pane Global Config doc modals.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocOutlineSection {
     pub title: String,
@@ -98,123 +91,84 @@ pub struct DocOutlineSection {
 }
 
 fn parse_atx_heading_line(line: &str) -> Option<(u8, String)> {
-    let trimmed = line.trim_start();
-    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    let t = line.trim_start();
+    let hashes = t.bytes().take_while(|&b| b == b'#').count();
     if !(1..=3).contains(&hashes) {
         return None;
     }
-    let rest = &trimmed[hashes..];
+    let rest = &t[hashes..];
     if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
         return None;
     }
-    let clean = rest.trim().trim_end_matches('#').trim().to_string();
-    if clean.is_empty() {
-        return None;
-    }
-    Some((hashes as u8, clean))
+    let clean = rest.trim().trim_end_matches('#').trim();
+    (!clean.is_empty()).then(|| (hashes as u8, clean.to_string()))
 }
 
-/// Splits a Markdown document by major headings (`##`, falling back to `#` or `###`)
-/// while ignoring `#` comments inside fenced code blocks.
 pub fn parse_markdown_doc_sections(content: &str) -> Vec<DocOutlineSection> {
     if content.trim().is_empty() {
         return Vec::new();
     }
     let lines: Vec<&str> = content.lines().collect();
-    let mut headings: Vec<(usize, u8, String)> = Vec::new();
+    let mut headings = Vec::new();
     let mut in_fence: Option<char> = None;
-
     for (idx, line) in lines.iter().enumerate() {
-        let trimmed = line.trim_start();
-        if let Some(fence_ch) = in_fence {
-            let prefix_len = trimmed
-                .bytes()
-                .take_while(|&b| b as char == fence_ch)
-                .count();
-            if prefix_len >= 3 {
+        let t = line.trim_start();
+        if let Some(fc) = in_fence {
+            if t.bytes().take_while(|&b| b as char == fc).count() >= 3 {
                 in_fence = None;
             }
             continue;
         }
-        if trimmed.starts_with("```") {
+        if t.starts_with("```") {
             in_fence = Some('`');
-            continue;
-        }
-        if trimmed.starts_with("~~~") {
+        } else if t.starts_with("~~~") {
             in_fence = Some('~');
-            continue;
-        }
-        if let Some((lvl, title)) = parse_atx_heading_line(line) {
+        } else if let Some((lvl, title)) = parse_atx_heading_line(line) {
             headings.push((idx, lvl, title));
         }
     }
 
-    let has_h2 = headings.iter().any(|(_, l, _)| *l == 2);
-    let has_h1 = headings.iter().any(|(_, l, _)| *l == 1);
-    let has_h3 = headings.iter().any(|(_, l, _)| *l == 3);
-
-    let split_lvl = if has_h2 {
-        Some(2u8)
-    } else if has_h1 {
-        Some(1u8)
-    } else if has_h3 {
-        Some(3u8)
-    } else {
-        None
-    };
-
-    let Some(target_lvl) = split_lvl else {
+    let Some(target_lvl) = [2u8, 1, 3]
+        .into_iter()
+        .find(|l| headings.iter().any(|(_, hl, _)| hl == l))
+    else {
         return vec![DocOutlineSection {
             title: "全文".into(),
             level: 1,
             markdown: content.trim().to_string(),
         }];
     };
-
-    let split_points: Vec<(usize, u8, String)> = headings
+    let splits: Vec<_> = headings
         .iter()
         .filter(|(_, l, _)| *l == target_lvl)
         .cloned()
         .collect();
-
-    let mut sections: Vec<DocOutlineSection> = Vec::new();
-    let first_idx = split_points[0].0;
+    let mut sections = Vec::new();
+    let first_idx = splits[0].0;
     if target_lvl == 2 && first_idx > 0 {
-        // Check if leading slice before first `## ` has meaningful body content beyond a single `# ` title.
-        let h1_before = headings
+        let h1 = headings.iter().find(|(i, l, _)| *i < first_idx && *l == 1);
+        let has_body = lines[..first_idx]
             .iter()
-            .find(|(idx, l, _)| *idx < first_idx && *l == 1);
-        let has_intro_body = lines[..first_idx].iter().enumerate().any(|(i, l)| {
-            let t = l.trim();
-            !t.is_empty() && h1_before.is_none_or(|(hi, _, _)| *hi != i)
-        });
-        if has_intro_body {
-            let intro_md = lines[..first_idx].join("\n").trim().to_string();
-            let intro_title = h1_before
-                .map(|(_, _, t)| t.clone())
-                .unwrap_or_else(|| "简介".into());
+            .enumerate()
+            .any(|(i, l)| !l.trim().is_empty() && h1.is_none_or(|(hi, _, _)| *hi != i));
+        if has_body {
             sections.push(DocOutlineSection {
-                title: intro_title,
+                title: h1
+                    .map(|(_, _, t)| t.clone())
+                    .unwrap_or_else(|| "简介".into()),
                 level: 1,
-                markdown: intro_md,
+                markdown: lines[..first_idx].join("\n").trim().to_string(),
             });
         }
     }
-
-    for i in 0..split_points.len() {
-        let (start, lvl, ref title) = split_points[i];
-        let end = split_points
-            .get(i + 1)
-            .map(|(next_i, _, _)| *next_i)
-            .unwrap_or(lines.len());
-        let md = lines[start..end].join("\n").trim().to_string();
+    for (i, (start, lvl, title)) in splits.iter().enumerate() {
+        let end = splits.get(i + 1).map_or(lines.len(), |(ni, _, _)| *ni);
         sections.push(DocOutlineSection {
             title: title.clone(),
-            level: lvl,
-            markdown: md,
+            level: *lvl,
+            markdown: lines[*start..end].join("\n").trim().to_string(),
         });
     }
-
     sections
 }
 
@@ -222,91 +176,71 @@ fn strip_trailing_parens_if_long_prefix(s: &str) -> &str {
     for (open, close) in [('（', '）'), ('(', ')')] {
         if s.ends_with(close)
             && let Some(idx) = s.rfind(open)
+            && s[..idx].trim_end().width() >= 6
         {
-            let prefix = s[..idx].trim_end();
-            if prefix.width() >= 6 {
-                return prefix;
-            }
+            return s[..idx].trim_end();
         }
     }
     s
 }
 
-fn clean_outline_topic(raw: &str) -> String {
-    const FILLER_PREFIXES: &[&str] = &[
-        "我现在需不需要",
-        "帮我评估一下",
-        "我想问一下",
-        "可以不可以",
-        "就是这个亮度",
-        "新第 5 主题：",
-        "新第 4 主题：",
-        "一句话原因：",
-        "顺便帮你回忆：",
-        "顺便帮你回忆",
-        "好很多了",
-        "也就是说",
-        "但是也太",
-        "麻烦帮我",
-        "帮我看看",
-        "评估一下",
-        "请帮我",
-        "新主题：",
-        "核心结论：",
-        "结论：",
-        "为什么",
-        "所以说",
-        "能不能",
-        "我现在",
-        "如果把",
-        "请问",
-        "帮我",
-        "麻烦",
-        "我想",
-        "所以",
-        "怎么",
-        "如何",
-        "但是",
-        "不过",
-        "然后",
-        "另外",
-        "顺便",
-        "如果",
-        "关于",
-        "你给我",
-        "你帮我",
-        "我可以",
-    ];
-    const TRAILING_PARTICLES: &[&str] = &["辛苦了", "谢谢", "吗", "呢", "吧", "啊", "呀"];
+#[rustfmt::skip]
+const FILLER_PREFIXES: &[&str] = &[
+    "我现在需不需要", "帮我评估一下", "我想问一下", "可以不可以", "就是这个亮度",
+    "新第 5 主题：", "新第 4 主题：", "一句话原因：", "顺便帮你回忆：", "顺便帮你回忆",
+    "好很多了", "也就是说", "但是也太", "麻烦帮我", "帮我看看", "评估一下", "请帮我",
+    "新主题：", "核心结论：", "结论：", "为什么", "所以说", "能不能", "我现在", "如果把",
+    "请问", "帮我", "麻烦", "我想", "所以", "怎么", "如何", "但是", "不过", "然后",
+    "另外", "顺便", "如果", "关于", "你给我", "你帮我", "我可以",
+];
 
+#[rustfmt::skip]
+const GENERIC_OUTLINE_TOPICS: &[&str] = &[
+    "结论", "核心结论", "一句话原因", "直接原因", "原因分析", "修改内容", "本次改动说明",
+    "修复内容", "调整说明", "配套调整", "具体核查结果", "核查结果", "验证结果", "总结",
+    "总结建议", "我的客观建议", "顺便帮你回忆", "可以，而且", "重开 AntiGravity 窗口即可生效",
+    "重开窗口即可生效", "发布并冒烟通过", "0 警告通过", "SELF_TEST_OK",
+];
+
+#[rustfmt::skip]
+const ACTION_KEYWORDS: &[&str] = &[
+    "修改", "改成", "改为", "替代", "替换", "重设", "新增", "增加", "添加", "集成",
+    "变成", "修复", "解决", "排查", "分析", "评估", "压缩", "切换", "配色", "主题",
+    "大纲", "标签页", "删除", "复制", "光标", "邮箱", "产物", "todo", "token",
+];
+
+#[rustfmt::skip]
+const META_FEEDBACK: &[&str] = &[
+    "好很多", "这个亮度", "太刺眼", "太粉色", "太偏白", "我是男的",
+    "不要动手", "先分析", "不要修改", "保留这个", "参考这个", "辛苦",
+];
+
+fn clean_outline_topic(raw: &str) -> String {
+    const END_PUNCT: &[char] = &['？', '?', '。', '！', '!', '，', ',', '；', ';', '：', ':'];
     let mut s = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     loop {
         let before = s.clone();
-        s = s.trim().to_string();
-        s = strip_trailing_parens_if_long_prefix(&s).trim().to_string();
-        s = s
+        s = strip_trailing_parens_if_long_prefix(s.trim())
+            .trim()
             .trim_start_matches([
                 '#', '*', '-', '•', '▸', '▍', '·', ':', '：', '，', ',', '。',
             ])
             .trim()
             .to_string();
 
-        // Strip leading list numbering like "1. " or "2、" when followed by actual topic text.
-        let bytes = s.as_bytes();
-        let digit_len = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
-        if digit_len > 0 && digit_len <= 3 {
-            let after_digits = &s[digit_len..];
-            if let Some(rest) = after_digits
+        let dlen = s
+            .as_bytes()
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if (1..=3).contains(&dlen)
+            && let Some(rest) = s[dlen..]
                 .strip_prefix('.')
-                .or_else(|| after_digits.strip_prefix('、'))
-            {
-                let rest_trim = rest.trim_start();
-                if !rest_trim.is_empty() {
-                    s = rest_trim.to_string();
-                }
-            }
+                .or_else(|| s[dlen..].strip_prefix('、'))
+            && !rest.trim_start().is_empty()
+        {
+            s = rest.trim_start().to_string();
         }
-
         for (l, r) in [
             ('「', '」'),
             ('『', '』'),
@@ -315,48 +249,36 @@ fn clean_outline_topic(raw: &str) -> String {
             ('“', '”'),
             ('`', '`'),
         ] {
-            if let Some(inner) = s.strip_prefix(l).and_then(|t| t.strip_suffix(r)) {
-                let inner_trim = inner.trim();
-                if !inner_trim.is_empty() {
-                    s = inner_trim.to_string();
-                }
+            if let Some(inner) = s.strip_prefix(l).and_then(|t| t.strip_suffix(r))
+                && !inner.trim().is_empty()
+            {
+                s = inner.trim().to_string();
             }
         }
-
         for pfx in FILLER_PREFIXES {
             if let Some(rest) = s.strip_prefix(pfx) {
-                let rest_trim = rest.trim_start_matches([' ', '，', ',', '：', ':']);
-                if rest_trim.width() >= 4 {
-                    s = rest_trim.to_string();
+                let rt = rest.trim_start_matches([' ', '，', ',', '：', ':']);
+                if rt.width() >= 4 {
+                    s = rt.to_string();
                 }
             }
         }
-
         for pron in ["我", "你"] {
-            if let Some(rest) = s.strip_prefix(pron) {
-                let rest_trim = rest.trim_start();
-                if rest_trim.width() >= 6 {
-                    s = rest_trim.to_string();
-                }
+            if let Some(rest) = s.strip_prefix(pron)
+                && rest.trim_start().width() >= 6
+            {
+                s = rest.trim_start().to_string();
             }
         }
-
-        s = s
-            .trim_end_matches(['？', '?', '。', '！', '!', '，', ',', '；', ';', '：', ':'])
-            .trim()
-            .to_string();
-        for p in TRAILING_PARTICLES {
+        s = s.trim_end_matches(END_PUNCT).trim().to_string();
+        for p in ["辛苦了", "谢谢", "吗", "呢", "吧", "啊", "呀"] {
             if let Some(rest) = s.strip_suffix(p)
                 && rest.trim().width() >= 4
             {
                 s = rest.trim().to_string();
             }
         }
-        s = s
-            .trim_end_matches(['？', '?', '。', '！', '!', '，', ',', '；', ';', '：', ':'])
-            .trim()
-            .to_string();
-
+        s = s.trim_end_matches(END_PUNCT).trim().to_string();
         if s == before {
             break;
         }
@@ -364,155 +286,86 @@ fn clean_outline_topic(raw: &str) -> String {
     s
 }
 
-fn is_generic_outline_topic(candidate: &str) -> bool {
-    let lower = candidate.trim().to_ascii_lowercase();
-    if matches!(
-        candidate.trim(),
-        "结论"
-            | "核心结论"
-            | "一句话原因"
-            | "直接原因"
-            | "原因分析"
-            | "修改内容"
-            | "本次改动说明"
-            | "修复内容"
-            | "调整说明"
-            | "配套调整"
-            | "具体核查结果"
-            | "核查结果"
-            | "验证结果"
-            | "总结"
-            | "总结建议"
-            | "我的客观建议"
-            | "顺便帮你回忆"
-            | "可以，而且"
-            | "重开 AntiGravity 窗口即可生效"
-            | "重开窗口即可生效"
-            | "发布并冒烟通过"
-            | "0 警告通过"
-            | "SELF_TEST_OK"
-    ) {
-        return true;
-    }
-    lower.contains("passed")
-        || lower.contains("failed")
-        || lower.starts_with("针对你的第")
-        || lower.starts_with("目前是否需要")
-        || lower.starts_with("新第 ")
-        || lower.ends_with("即可生效")
-        || lower == "claude / gpt"
-        || lower == "gemini"
+fn is_generic_outline_topic(cand: &str) -> bool {
+    let t = cand.trim();
+    let lc = t.to_ascii_lowercase();
+    GENERIC_OUTLINE_TOPICS.contains(&t)
+        || lc.contains("passed")
+        || lc.contains("failed")
+        || lc.starts_with("针对你的第")
+        || lc.starts_with("目前是否需要")
+        || lc.starts_with("新第 ")
+        || lc.ends_with("即可生效")
+        || matches!(lc.as_str(), "claude / gpt" | "gemini")
 }
 
 fn extract_bold_phrases(line: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = line;
-    while let Some(start) = rest.find("**") {
-        let after = &rest[start + 2..];
-        let Some(end) = after.find("**") else {
+    let (mut out, mut rest) = (Vec::new(), line);
+    while let Some(s) = rest.find("**") {
+        let after = &rest[s + 2..];
+        let Some(e) = after.find("**") else {
             break;
         };
-        let seg = after[..end].trim();
-        if !seg.is_empty() {
-            out.push(seg.to_string());
+        if !after[..e].trim().is_empty() {
+            out.push(after[..e].trim().to_string());
         }
-        rest = &after[end + 2..];
+        rest = &after[e + 2..];
     }
     out
 }
 
 fn is_noise_prompt_line(line: &str) -> bool {
     let t = line.trim();
-    if t.is_empty() {
-        return true;
-    }
-    if t.starts_with("--")
-        || t.starts_with('{')
-        || t.starts_with('}')
-        || t.starts_with('|')
-        || t.starts_with("http://")
-        || t.starts_with("https://")
-        || t.starts_with("file://")
-        || t.starts_with("/*")
-        || t.starts_with('*')
-        || t.starts_with(":root")
-        || t.starts_with(".dark")
+    if t.is_empty()
+        || [
+            "--", "{", "}", "|", "http://", "https://", "file://", "/*", "*", ":root", ".dark",
+        ]
+        .iter()
+        .any(|p| t.starts_with(p))
+        || t.matches('｜').count() >= 2
+        || t.matches('|').count() >= 2
     {
         return true;
     }
-    if t.matches('｜').count() >= 2 || t.matches('|').count() >= 2 {
-        return true;
-    }
-    let total_chars = t.chars().count();
-    if total_chars >= 6 {
-        let code_chars = t
-            .chars()
-            .filter(|c| {
-                c.is_ascii_digit()
-                    || matches!(
-                        c,
-                        '#' | ':'
-                            | ';'
-                            | '('
-                            | ')'
-                            | '{'
-                            | '}'
-                            | '['
-                            | ']'
-                            | '='
-                            | '/'
-                            | '\\'
-                            | '<'
-                            | '>'
-                    )
-            })
-            .count();
-        if code_chars * 100 / total_chars >= 45 {
-            return true;
-        }
-    }
-    false
+    let total = t.chars().count();
+    total >= 6
+        && t.chars()
+            .filter(|c| c.is_ascii_digit() || "#:;(){}[]=/\\<>".contains(*c))
+            .count()
+            * 100
+            / total
+            >= 45
 }
 
-/// Generates a concise, topic-focused summary for one conversation turn inside `对话大纲`,
-/// pairing the user prompt with its assistant reply at zero LLM token cost.
 pub fn summarize_turn_for_outline(
     user_prompt: &str,
     assistant_reply: Option<&str>,
     max_cols: usize,
 ) -> String {
     let cap = max_cols.max(8);
-
-    // Stage 1: Prefer specific topic headings or bold outcome phrases from the assistant reply.
-    if let Some(reply) = assistant_reply
-        && !reply.trim().is_empty()
-    {
-        let mut in_fence = false;
-        let mut non_code_lines: Vec<&str> = Vec::new();
-        for raw_line in reply.lines() {
-            let trimmed = raw_line.trim_start();
-            if trimmed.starts_with("```") {
+    if let Some(reply) = assistant_reply.filter(|r| !r.trim().is_empty()) {
+        let (mut in_fence, mut non_code) = (false, Vec::new());
+        for raw in reply.lines() {
+            let t = raw.trim_start();
+            if t.starts_with("```") {
                 in_fence = !in_fence;
                 continue;
             }
             if in_fence {
                 continue;
             }
-            non_code_lines.push(raw_line);
-            if trimmed.starts_with('#') {
-                let heading_raw = trimmed.trim_start_matches('#').trim();
-                let plain = markdown_to_plain_text(heading_raw);
-                let cand = clean_outline_topic(&plain);
+            non_code.push(raw);
+            if t.starts_with('#') {
+                let cand =
+                    clean_outline_topic(&markdown_to_plain_text(t.trim_start_matches('#').trim()));
                 if cand.width() >= 4 && !is_generic_outline_topic(&cand) {
                     return truncate_display_width(&cand, cap);
                 }
             }
         }
-
-        for raw_line in non_code_lines.into_iter().take(15) {
-            for bold in extract_bold_phrases(raw_line) {
-                let plain = markdown_to_plain_text(&bold);
-                let cand = clean_outline_topic(&plain);
+        for raw in non_code.into_iter().take(15) {
+            for bold in extract_bold_phrases(raw) {
+                let cand = clean_outline_topic(&markdown_to_plain_text(&bold));
                 if cand.width() >= 6 && !is_generic_outline_topic(&cand) {
                     return truncate_display_width(&cand, cap);
                 }
@@ -520,114 +373,62 @@ pub fn summarize_turn_for_outline(
         }
     }
 
-    // Stage 2: Extract highest-signal intent clause from user prompt (filtering pasted code/tables/filler).
-    let mut in_fence = false;
-    let mut in_block_comment = false;
-    let mut prose_lines = Vec::new();
-    for raw_line in user_prompt.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.starts_with("```") {
+    let (mut in_fence, mut in_cmt, mut prose) = (false, false, Vec::new());
+    for raw in user_prompt.lines() {
+        let t = raw.trim();
+        if t.starts_with("```") {
             in_fence = !in_fence;
             continue;
         }
-        if trimmed.contains("/*") && !trimmed.contains("*/") {
-            in_block_comment = true;
+        if t.contains("/*") && !t.contains("*/") {
+            in_cmt = true;
             continue;
         }
-        if in_block_comment {
-            if trimmed.contains("*/") {
-                in_block_comment = false;
+        if in_cmt {
+            if t.contains("*/") {
+                in_cmt = false;
             }
             continue;
         }
-        if in_fence || is_noise_prompt_line(trimmed) {
-            continue;
+        if !in_fence && !is_noise_prompt_line(t) {
+            prose.push(t);
         }
-        prose_lines.push(trimmed);
     }
 
-    const ACTION_KEYWORDS: &[&str] = &[
-        "修改",
-        "改成",
-        "改为",
-        "替代",
-        "替换",
-        "重设",
-        "新增",
-        "增加",
-        "添加",
-        "集成",
-        "变成",
-        "修复",
-        "解决",
-        "排查",
-        "分析",
-        "评估",
-        "压缩",
-        "切换",
-        "配色",
-        "主题",
-        "大纲",
-        "标签页",
-        "删除",
-        "复制",
-        "光标",
-        "邮箱",
-        "产物",
-        "todo",
-        "token",
-    ];
-    const META_FEEDBACK: &[&str] = &[
-        "好很多",
-        "这个亮度",
-        "太刺眼",
-        "太粉色",
-        "太偏白",
-        "我是男的",
-        "不要动手",
-        "先分析",
-        "不要修改",
-        "保留这个",
-        "参考这个",
-        "辛苦",
-    ];
-
-    let joined_prose = prose_lines.join("\n");
-    let mut best_score = i32::MIN;
-    let mut best_clause: Option<String> = None;
-
-    for (idx, raw_clause) in joined_prose
+    let mut best = (i32::MIN, None::<String>);
+    for (idx, raw) in prose
+        .join("\n")
         .split(['\n', '。', '；', '！', '!', '？', '?', '，', ','])
         .enumerate()
     {
-        let cleaned = clean_outline_topic(raw_clause);
+        let cleaned = clean_outline_topic(raw);
         let w = cleaned.width();
         if w < 3 {
             continue;
         }
-        let lower = cleaned.to_ascii_lowercase();
-        let mut score: i32 = (idx.min(10)) as i32;
-        if ACTION_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
-            score += 30;
-        }
-        if (6..=28).contains(&w) {
-            score += 10;
-        }
-        if META_FEEDBACK.iter().any(|fb| cleaned.contains(fb)) {
-            score -= 25;
-        }
-        if score > best_score {
-            best_score = score;
-            best_clause = Some(cleaned);
+        let lc = cleaned.to_ascii_lowercase();
+        let score = idx.min(10) as i32
+            + if ACTION_KEYWORDS.iter().any(|k| lc.contains(k)) {
+                30
+            } else {
+                0
+            }
+            + if (6..=28).contains(&w) { 10 } else { 0 }
+            - if META_FEEDBACK.iter().any(|f| cleaned.contains(f)) {
+                25
+            } else {
+                0
+            };
+        if score > best.0 {
+            best = (score, Some(cleaned));
         }
     }
-
-    let topic = best_clause.filter(|s| !s.is_empty()).unwrap_or_else(|| {
-        let fallback = clean_outline_topic(user_prompt);
-        if fallback.is_empty() {
+    let topic = best.1.filter(|s| !s.is_empty()).unwrap_or_else(|| {
+        let fb = clean_outline_topic(user_prompt);
+        if fb.is_empty() {
             "对话轮次".to_string()
         } else {
-            fallback
+            fb
         }
     });
     truncate_display_width(&topic, cap)
@@ -640,28 +441,26 @@ fn push_plain_blank_if_needed(lines: &mut Vec<String>) {
 }
 
 fn strip_simple_html_tags(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut in_tag = false;
-    let mut tag_buf = String::new();
+    let (mut out, mut in_tag, mut buf) = (String::with_capacity(raw.len()), false, String::new());
     for ch in raw.chars() {
         if ch == '<' {
             in_tag = true;
-            tag_buf.clear();
+            buf.clear();
         } else if ch == '>' && in_tag {
             in_tag = false;
-            let tag = tag_buf.trim().trim_start_matches('/').to_ascii_lowercase();
+            let tag = buf.trim().trim_start_matches('/').to_ascii_lowercase();
             if tag == "br" || tag.starts_with("br ") || tag == "br/" {
                 out.push('\n');
             }
         } else if in_tag {
-            tag_buf.push(ch);
+            buf.push(ch);
         } else {
             out.push(ch);
         }
     }
     if in_tag {
         out.push('<');
-        out.push_str(&tag_buf);
+        out.push_str(&buf);
     }
     out
 }
@@ -669,24 +468,19 @@ fn strip_simple_html_tags(raw: &str) -> String {
 fn collect_plain_inlines<'a>(node: &'a AstNode<'a>, out: &mut String) {
     for child in node.children() {
         match &child.data.borrow().value {
-            NodeValue::Text(text) => out.push_str(text),
-            NodeValue::Code(code) => out.push_str(&code.literal),
-            NodeValue::Strong | NodeValue::Emph | NodeValue::Strikethrough => {
-                collect_plain_inlines(child, out);
-            }
+            NodeValue::Text(t) => out.push_str(t),
+            NodeValue::Code(c) => out.push_str(&c.literal),
             NodeValue::Link(link) => {
                 let mut label = String::new();
                 collect_plain_inlines(child, &mut label);
-                let trimmed = label.trim();
-                if trimmed.is_empty() {
-                    if link.url.starts_with("http://") || link.url.starts_with("https://") {
+                let is_http = link.url.starts_with("http://") || link.url.starts_with("https://");
+                if label.trim().is_empty() {
+                    if is_http {
                         out.push_str(&link.url);
                     }
                 } else {
                     out.push_str(&label);
-                    if (link.url.starts_with("http://") || link.url.starts_with("https://"))
-                        && trimmed != link.url
-                    {
+                    if is_http && label.trim() != link.url {
                         out.push_str(&format!(" ({})", link.url));
                     }
                 }
@@ -694,19 +488,35 @@ fn collect_plain_inlines<'a>(node: &'a AstNode<'a>, out: &mut String) {
             NodeValue::Image(img) => {
                 let mut alt = String::new();
                 collect_plain_inlines(child, &mut alt);
-                let label = if alt.trim().is_empty() {
+                let lbl = if alt.trim().is_empty() {
                     img.title.trim()
                 } else {
                     alt.trim()
                 };
-                if !label.is_empty() {
-                    out.push_str(label);
+                if !lbl.is_empty() {
+                    out.push_str(lbl);
                 }
             }
             NodeValue::SoftBreak | NodeValue::LineBreak => out.push('\n'),
             NodeValue::HtmlInline(raw) => out.push_str(&strip_simple_html_tags(raw)),
             _ => collect_plain_inlines(child, out),
         }
+    }
+}
+
+fn push_prefixed_plain(
+    text: &str,
+    indent: &str,
+    first_prefix: &mut Option<String>,
+    lines: &mut Vec<String>,
+) {
+    for (i, seg) in text.split('\n').enumerate() {
+        let pfx = if i == 0 {
+            first_prefix.take().unwrap_or_else(|| indent.to_string())
+        } else {
+            indent.to_string()
+        };
+        lines.push(format!("{pfx}{seg}"));
     }
 }
 
@@ -718,69 +528,43 @@ fn render_plain_blocks<'a>(
 ) {
     for child in parent.children() {
         match &child.data.borrow().value {
-            NodeValue::Paragraph => {
+            NodeValue::Paragraph | NodeValue::Heading(_) => {
+                if matches!(child.data.borrow().value, NodeValue::Heading(_)) {
+                    push_plain_blank_if_needed(lines);
+                }
                 let mut text = String::new();
                 collect_plain_inlines(child, &mut text);
-                for (i, seg) in text.split('\n').enumerate() {
-                    let pfx = if i == 0 {
-                        first_prefix.take().unwrap_or_else(|| indent.to_string())
-                    } else {
-                        indent.to_string()
-                    };
-                    lines.push(format!("{pfx}{seg}"));
-                }
-                push_plain_blank_if_needed(lines);
-            }
-            NodeValue::Heading(_) => {
-                push_plain_blank_if_needed(lines);
-                let mut text = String::new();
-                collect_plain_inlines(child, &mut text);
-                for (i, seg) in text.split('\n').enumerate() {
-                    let pfx = if i == 0 {
-                        first_prefix.take().unwrap_or_else(|| indent.to_string())
-                    } else {
-                        indent.to_string()
-                    };
-                    lines.push(format!("{pfx}{seg}"));
-                }
+                push_prefixed_plain(&text, indent, &mut first_prefix, lines);
                 push_plain_blank_if_needed(lines);
             }
             NodeValue::List(list) => {
                 if matches!(
                     parent.data.borrow().value,
                     NodeValue::Item(_) | NodeValue::TaskItem(_)
-                ) && lines.last().is_some_and(|l| l.is_empty())
+                ) && lines.last().is_some_and(String::is_empty)
                 {
                     lines.pop();
                 }
-                let mut index = list.start;
+                let mut idx = list.start;
                 for item in child.children() {
-                    let (bullet, sub_indent) = match &item.data.borrow().value {
-                        NodeValue::TaskItem(task) => {
-                            if task.symbol.is_some() {
-                                ("[✓] ".to_string(), format!("{indent}    "))
-                            } else {
-                                ("[ ] ".to_string(), format!("{indent}    "))
-                            }
-                        }
+                    let (bullet, sub) = match &item.data.borrow().value {
+                        NodeValue::TaskItem(t) => (
+                            if t.symbol.is_some() { "[✓] " } else { "[ ] " }.to_string(),
+                            format!("{indent}    "),
+                        ),
                         _ => match list.list_type {
                             ListType::Bullet => ("• ".to_string(), format!("{indent}  ")),
                             ListType::Ordered => {
-                                let b = format!("{index}. ");
+                                let b = format!("{idx}. ");
+                                idx += 1;
                                 let pad = format!("{indent}{}", " ".repeat(b.len()));
-                                index += 1;
                                 (b, pad)
                             }
                         },
                     };
-                    let before_len = lines.len();
-                    render_plain_blocks(
-                        item,
-                        &sub_indent,
-                        Some(format!("{indent}{bullet}")),
-                        lines,
-                    );
-                    if lines.len() > before_len + 1 && lines.last().is_some_and(|l| l.is_empty()) {
+                    let before = lines.len();
+                    render_plain_blocks(item, &sub, Some(format!("{indent}{bullet}")), lines);
+                    if lines.len() > before + 1 && lines.last().is_some_and(String::is_empty) {
                         lines.pop();
                     }
                 }
@@ -792,38 +576,35 @@ fn render_plain_blocks<'a>(
             }
             NodeValue::CodeBlock(cb) => {
                 push_plain_blank_if_needed(lines);
-                let trimmed = cb.literal.trim_end_matches('\n');
-                for (i, code_line) in trimmed.split('\n').enumerate() {
-                    let pfx = if i == 0 {
-                        first_prefix.take().unwrap_or_else(|| indent.to_string())
-                    } else {
-                        indent.to_string()
-                    };
-                    lines.push(format!("{pfx}{code_line}"));
-                }
+                push_prefixed_plain(
+                    cb.literal.trim_end_matches('\n'),
+                    indent,
+                    &mut first_prefix,
+                    lines,
+                );
                 push_plain_blank_if_needed(lines);
             }
             NodeValue::Table(_) => {
                 push_plain_blank_if_needed(lines);
-                for row_node in child.children() {
-                    if matches!(row_node.data.borrow().value, NodeValue::TableRow(_)) {
-                        let mut cells = Vec::new();
-                        for cell_node in row_node.children() {
-                            let mut cell = String::new();
-                            collect_plain_inlines(cell_node, &mut cell);
-                            cells.push(cell.replace('\n', " ").trim().to_string());
-                        }
+                for row in child.children() {
+                    if matches!(row.data.borrow().value, NodeValue::TableRow(_)) {
+                        let cells: Vec<_> = row
+                            .children()
+                            .map(|c| {
+                                let mut s = String::new();
+                                collect_plain_inlines(c, &mut s);
+                                s.replace('\n', " ").trim().to_string()
+                            })
+                            .collect();
                         lines.push(format!("{indent}{}", cells.join("\t")));
                     }
                 }
                 push_plain_blank_if_needed(lines);
             }
-            NodeValue::ThematicBreak => {
-                push_plain_blank_if_needed(lines);
-            }
+            NodeValue::ThematicBreak => push_plain_blank_if_needed(lines),
             NodeValue::HtmlBlock(html) => {
-                for raw_line in html.literal.lines() {
-                    let cleaned = strip_simple_html_tags(raw_line);
+                for raw in html.literal.lines() {
+                    let cleaned = strip_simple_html_tags(raw);
                     if !cleaned.trim().is_empty() {
                         lines.push(format!("{indent}{cleaned}"));
                     }
@@ -838,67 +619,54 @@ fn render_plain_blocks<'a>(
     }
 }
 
-/// Render Markdown and also return `[复制代码]` hit coordinates + raw fenced code strings.
+fn is_blank_line(l: &Line<'_>) -> bool {
+    l.spans.iter().all(|s| s.content.trim().is_empty())
+}
+
 pub fn render_markdown_with_meta(
     content: &str,
     width: u16,
     theme: Theme,
 ) -> (Vec<Line<'static>>, Vec<CodeBlockMeta>) {
     let arena = Arena::new();
-    let options = markdown_options();
-
     let max_width = width.max(24) as usize;
-    let root = parse_document(&arena, content, &options);
+    let root = parse_document(&arena, content, &markdown_options());
     let mut ctx = MdRenderer {
         theme,
         width: max_width,
         lines: Vec::new(),
         raw_code_blocks: Vec::new(),
     };
-
     ctx.render_blocks(root, "  ", None);
-
-    // Trim trailing blank lines so the caller controls inter-message spacing cleanly.
-    while ctx
-        .lines
-        .last()
-        .is_some_and(|l| l.spans.iter().all(|s| s.content.trim().is_empty()))
-    {
+    while ctx.lines.last().is_some_and(is_blank_line) {
         ctx.lines.pop();
     }
 
     let wrapped = wrap_styled_lines(ctx.lines, max_width);
-    let header_style = Style::default().fg(theme.border_dim);
-    let btn_style = code_copy_btn_style(theme);
+    let header_style = fg(theme.border_dim);
+    let btn_style = fgb(theme.accent_soft);
     let mut raw_iter = ctx.raw_code_blocks.into_iter();
     let mut code_blocks = Vec::new();
-
     for (line_offset, line) in wrapped.iter().enumerate() {
-        let is_code_header = line
+        if line
             .spans
             .iter()
-            .any(|s| s.style == header_style && s.content.starts_with("╭─"));
-        if is_code_header
-            && let Some(btn_idx) = line
+            .any(|s| s.style == header_style && s.content.starts_with("╭─"))
+            && let Some(idx) = line
                 .spans
                 .iter()
                 .position(|s| s.content.as_ref() == CODE_COPY_BTN && s.style == btn_style)
             && let Some(raw_code) = raw_iter.next()
         {
-            let col_start: usize = line.spans[..btn_idx]
-                .iter()
-                .map(|s| s.content.width())
-                .sum();
-            let col_end = col_start + CODE_COPY_BTN.width();
+            let col_start: usize = line.spans[..idx].iter().map(|s| s.content.width()).sum();
             code_blocks.push(CodeBlockMeta {
                 line_offset,
                 col_start: col_start.min(u16::MAX as usize) as u16,
-                col_end: col_end.min(u16::MAX as usize) as u16,
+                col_end: (col_start + CODE_COPY_BTN.width()).min(u16::MAX as usize) as u16,
                 raw_code,
             });
         }
     }
-
     (wrapped, code_blocks)
 }
 
@@ -911,11 +679,7 @@ struct MdRenderer {
 
 impl MdRenderer {
     fn push_blank_if_needed(&mut self) {
-        let is_empty_last = self
-            .lines
-            .last()
-            .is_none_or(|l| l.spans.iter().all(|s| s.content.trim().is_empty()));
-        if !is_empty_last {
+        if self.lines.last().is_some_and(|l| !is_blank_line(l)) {
             self.lines.push(Line::default());
         }
     }
@@ -926,96 +690,52 @@ impl MdRenderer {
         indent: &str,
         mut first_prefix: Option<(String, Style)>,
     ) {
+        let th = self.theme;
         for child in parent.children() {
-            let val = &child.data.borrow().value;
-            match val {
+            match &child.data.borrow().value {
                 NodeValue::Paragraph => {
-                    let base_style = Style::default().fg(self.theme.fg_primary);
                     let pfx = first_prefix.take();
-                    self.render_inline_container(child, indent, pfx, base_style);
+                    self.render_inline_container(child, indent, pfx, fg(th.fg_primary));
                     self.push_blank_if_needed();
                 }
                 NodeValue::Heading(h) => {
                     self.push_blank_if_needed();
+                    #[rustfmt::skip]
                     let (marker, style) = match h.level {
-                        1 => (
-                            "▍ ",
-                            Style::default()
-                                .fg(self.theme.accent_brand)
-                                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-                        ),
-                        2 => (
-                            "▸ ",
-                            Style::default()
-                                .fg(self.theme.accent_soft)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        3 => (
-                            "• ",
-                            Style::default()
-                                .fg(self.theme.accent_amber)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        _ => (
-                            "  ",
-                            Style::default()
-                                .fg(self.theme.fg_primary)
-                                .add_modifier(Modifier::BOLD),
-                        ),
+                        1 => ("▍ ", fgb(th.accent_brand).add_modifier(Modifier::UNDERLINED)),
+                        2 => ("▸ ", fgb(th.accent_soft)),
+                        3 => ("• ", fgb(th.accent_amber)),
+                        _ => ("  ", fgb(th.fg_primary)),
                     };
-                    let pfx = Some((format!("{indent}{marker}"), style));
-                    self.render_inline_container(child, indent, pfx, style);
+                    self.render_inline_container(
+                        child,
+                        indent,
+                        Some((format!("{indent}{marker}"), style)),
+                        style,
+                    );
                     self.push_blank_if_needed();
                 }
                 NodeValue::List(list) => {
-                    let mut index = list.start;
+                    let mut idx = list.start;
                     for item in child.children() {
-                        let (bullet, bullet_style, sub_indent) = match &item.data.borrow().value {
-                            NodeValue::TaskItem(task) => {
-                                if task.symbol.is_some() {
-                                    (
-                                        format!("{indent}[✓] "),
-                                        Style::default()
-                                            .fg(self.theme.accent_green)
-                                            .add_modifier(Modifier::BOLD),
-                                        format!("{indent}    "),
-                                    )
-                                } else {
-                                    (
-                                        format!("{indent}[ ] "),
-                                        Style::default().fg(self.theme.fg_muted),
-                                        format!("{indent}    "),
-                                    )
-                                }
-                            }
+                        #[rustfmt::skip]
+                        let (bullet, bstyle, sub) = match &item.data.borrow().value {
+                            NodeValue::TaskItem(t) if t.symbol.is_some() => (format!("{indent}[✓] "), fgb(th.accent_green), format!("{indent}    ")),
+                            NodeValue::TaskItem(_) => (format!("{indent}[ ] "), fg(th.fg_muted), format!("{indent}    ")),
                             _ => match list.list_type {
-                                ListType::Bullet => (
-                                    format!("{indent}• "),
-                                    Style::default().fg(self.theme.accent_brand),
-                                    format!("{indent}  "),
-                                ),
+                                ListType::Bullet => (format!("{indent}• "), fg(th.accent_brand), format!("{indent}  ")),
                                 ListType::Ordered => {
-                                    let b = format!("{indent}{index}. ");
+                                    let b = format!("{indent}{idx}. ");
+                                    idx += 1;
                                     let pad = " ".repeat(b.width());
-                                    index += 1;
-                                    (
-                                        b,
-                                        Style::default()
-                                            .fg(self.theme.accent_amber)
-                                            .add_modifier(Modifier::BOLD),
-                                        pad,
-                                    )
+                                    (b, fgb(th.accent_amber), pad)
                                 }
                             },
                         };
-
-                        let before_len = self.lines.len();
-                        self.render_blocks(item, &sub_indent, Some((bullet, bullet_style)));
-                        // Compact tight lists: remove trailing blank line added by single-paragraph item
-                        if self.lines.len() > before_len + 1
-                            && self.lines.last().is_some_and(|l| {
-                                l.spans.iter().all(|s| s.content.trim().is_empty())
-                            })
+                        let before = self.lines.len();
+                        self.render_blocks(item, &sub, Some((bullet, bstyle)));
+                        if self.lines.len() > before + 1
+                            && self.lines.last().is_some_and(is_blank_line)
                         {
                             self.lines.pop();
                         }
@@ -1023,17 +743,16 @@ impl MdRenderer {
                     self.push_blank_if_needed();
                 }
                 NodeValue::BlockQuote => {
-                    let quote_indent = format!("{indent}▎ ");
-                    let start_idx = self.lines.len();
-                    self.render_blocks(child, &quote_indent, None);
-                    for line in &mut self.lines[start_idx..] {
+                    let start = self.lines.len();
+                    self.render_blocks(child, &format!("{indent}▎ "), None);
+                    for line in &mut self.lines[start..] {
                         for span in &mut line.spans {
                             if span.content.contains('▎') {
-                                span.style = Style::default().fg(self.theme.accent_soft);
-                            } else if span.style.fg == Some(self.theme.fg_primary) {
+                                span.style = fg(th.accent_soft);
+                            } else if span.style.fg == Some(th.fg_primary) {
                                 span.style = span
                                     .style
-                                    .fg(self.theme.fg_secondary)
+                                    .fg(th.fg_secondary)
                                     .add_modifier(Modifier::ITALIC);
                             }
                         }
@@ -1041,33 +760,30 @@ impl MdRenderer {
                     self.push_blank_if_needed();
                 }
                 NodeValue::CodeBlock(cb) => {
-                    let lang = cb.info.split_whitespace().next().unwrap_or("");
-                    self.render_code_block(indent, lang, &cb.literal);
+                    self.render_code_block(
+                        indent,
+                        cb.info.split_whitespace().next().unwrap_or(""),
+                        &cb.literal,
+                    );
                     self.push_blank_if_needed();
                 }
-                NodeValue::Table(table) => {
-                    self.render_table(indent, child, &table.alignments);
+                NodeValue::Table(t) => {
+                    self.render_table(indent, child, &t.alignments);
                     self.push_blank_if_needed();
                 }
                 NodeValue::ThematicBreak => {
-                    let rule_w = self.width.saturating_sub(indent.width()).max(8);
+                    let w = self.width.saturating_sub(indent.width()).max(8);
                     self.lines.push(Line::from(vec![
                         Span::raw(indent.to_string()),
-                        Span::styled(
-                            "─".repeat(rule_w),
-                            Style::default().fg(self.theme.border_dim),
-                        ),
+                        Span::styled("─".repeat(w), fg(th.border_dim)),
                     ]));
                     self.push_blank_if_needed();
                 }
                 NodeValue::HtmlBlock(html) => {
-                    for raw_line in html.literal.lines() {
+                    for raw in html.literal.lines() {
                         self.lines.push(Line::from(vec![
                             Span::raw(indent.to_string()),
-                            Span::styled(
-                                raw_line.to_string(),
-                                Style::default().fg(self.theme.fg_muted),
-                            ),
+                            Span::styled(raw.to_string(), fg(th.fg_muted)),
                         ]));
                     }
                 }
@@ -1086,144 +802,168 @@ impl MdRenderer {
         first_prefix: Option<(String, Style)>,
         base_style: Style,
     ) {
-        let mut current_spans: Vec<Span<'static>> = Vec::new();
-        if let Some((pfx, pfx_style)) = first_prefix {
-            current_spans.push(Span::styled(pfx, pfx_style));
-        } else {
-            current_spans.push(Span::raw(indent.to_string()));
-        }
-
-        self.collect_inlines(container, base_style, indent, &mut current_spans);
-        if !current_spans.is_empty() {
-            self.lines.push(Line::from(current_spans));
+        let mut cur = vec![match first_prefix {
+            Some((p, s)) => Span::styled(p, s),
+            None => Span::raw(indent.to_string()),
+        }];
+        self.collect_styled_inlines(container, base_style, Some(indent), None, &mut cur);
+        if !cur.is_empty() {
+            self.lines.push(Line::from(cur));
         }
     }
 
-    fn collect_inlines<'a>(
+    fn collect_styled_inlines<'a>(
         &mut self,
         node: &'a AstNode<'a>,
         style: Style,
-        indent: &str,
-        current_spans: &mut Vec<Span<'static>>,
+        indent: Option<&str>,
+        mut table_lines: Option<&mut Vec<Vec<Span<'static>>>>,
+        cur: &mut Vec<Span<'static>>,
     ) {
+        let th = self.theme;
+        let is_table = table_lines.is_some();
         for child in node.children() {
             match &child.data.borrow().value {
-                NodeValue::Text(text) => {
-                    current_spans.push(Span::styled(text.to_string(), style));
+                NodeValue::Text(t) => {
+                    let s = if is_table {
+                        t.replace('\t', " ")
+                    } else {
+                        t.to_string()
+                    };
+                    cur.push(Span::styled(s, style));
                 }
-                NodeValue::Code(code) => {
-                    let code_style = style
-                        .fg(self.theme.accent_amber)
-                        .add_modifier(Modifier::BOLD);
-                    current_spans.push(Span::styled(code.literal.clone(), code_style));
+                NodeValue::Code(c) => {
+                    let s = if is_table {
+                        c.literal.replace('\t', " ")
+                    } else {
+                        c.literal.clone()
+                    };
+                    cur.push(Span::styled(
+                        s,
+                        style.fg(th.accent_amber).add_modifier(Modifier::BOLD),
+                    ));
                 }
-                NodeValue::Strong => {
-                    let strong_style = style.fg(self.theme.fg_bold).add_modifier(Modifier::BOLD);
-                    self.collect_inlines(child, strong_style, indent, current_spans);
-                }
-                NodeValue::Emph => {
-                    let emph_style = style.add_modifier(Modifier::ITALIC);
-                    self.collect_inlines(child, emph_style, indent, current_spans);
-                }
-                NodeValue::Strikethrough => {
-                    let strike_style = style
-                        .fg(self.theme.fg_muted)
-                        .add_modifier(Modifier::CROSSED_OUT);
-                    self.collect_inlines(child, strike_style, indent, current_spans);
+                NodeValue::Strong | NodeValue::Emph | NodeValue::Strikethrough => {
+                    let next = match &child.data.borrow().value {
+                        NodeValue::Strong => style.fg(th.fg_bold).add_modifier(Modifier::BOLD),
+                        NodeValue::Emph => style.add_modifier(Modifier::ITALIC),
+                        _ => style.fg(th.fg_muted).add_modifier(Modifier::CROSSED_OUT),
+                    };
+                    self.collect_styled_inlines(
+                        child,
+                        next,
+                        indent,
+                        table_lines.as_deref_mut(),
+                        cur,
+                    );
                 }
                 NodeValue::Link(link) => {
-                    let link_style = Style::default()
-                        .fg(self.theme.accent_brand)
-                        .add_modifier(Modifier::UNDERLINED);
-                    let mut label_spans = Vec::new();
-                    self.collect_inlines(child, link_style, indent, &mut label_spans);
-                    let label_plain: String = label_spans
-                        .iter()
-                        .map(|s| s.content.as_ref())
-                        .collect::<String>()
-                        .trim()
-                        .to_string();
-                    current_spans.extend(label_spans);
-
-                    // Hide verbose local file:// URIs; only show external http(s) URL if distinct from label
-                    if (link.url.starts_with("http://") || link.url.starts_with("https://"))
-                        && label_plain != link.url
-                    {
-                        current_spans.push(Span::styled(
-                            format!(" ({})", link.url),
-                            Style::default().fg(self.theme.fg_muted),
-                        ));
-                    }
-                }
-                NodeValue::Image(img) => {
-                    let mut alt_spans = Vec::new();
-                    self.collect_inlines(
-                        child,
-                        Style::default().fg(self.theme.accent_soft),
-                        indent,
-                        &mut alt_spans,
-                    );
-                    current_spans.push(Span::styled(
-                        "[图片: ",
-                        Style::default().fg(self.theme.accent_soft),
-                    ));
-                    if alt_spans.is_empty() {
-                        current_spans.push(Span::styled(
-                            img.title.clone(),
-                            Style::default().fg(self.theme.accent_soft),
-                        ));
+                    if let Some(tlines) = table_lines.as_deref_mut() {
+                        let lst = style.fg(th.accent_brand).add_modifier(Modifier::UNDERLINED);
+                        let (mut llines, mut lcur) = (Vec::new(), Vec::new());
+                        self.collect_styled_inlines(child, lst, None, Some(&mut llines), &mut lcur);
+                        let has_txt = llines
+                            .iter()
+                            .chain(std::iter::once(&lcur))
+                            .flatten()
+                            .any(|s| !s.content.trim().is_empty());
+                        if has_txt {
+                            for l in llines {
+                                cur.extend(l);
+                                tlines.push(std::mem::take(cur));
+                            }
+                            cur.extend(lcur);
+                        } else if !link.url.trim().is_empty() {
+                            cur.push(Span::styled(link.url.clone(), lst));
+                        }
                     } else {
-                        current_spans.extend(alt_spans);
+                        let lst = fg(th.accent_brand).add_modifier(Modifier::UNDERLINED);
+                        let mut lspans = Vec::new();
+                        self.collect_styled_inlines(child, lst, indent, None, &mut lspans);
+                        let plain: String = lspans.iter().map(|s| s.content.as_ref()).collect();
+                        cur.extend(lspans);
+                        if (link.url.starts_with("http://") || link.url.starts_with("https://"))
+                            && plain.trim() != link.url
+                        {
+                            cur.push(Span::styled(format!(" ({})", link.url), fg(th.fg_muted)));
+                        }
                     }
-                    current_spans.push(Span::styled(
-                        "]",
-                        Style::default().fg(self.theme.accent_soft),
-                    ));
                 }
-                NodeValue::SoftBreak | NodeValue::LineBreak => {
-                    let finished = std::mem::take(current_spans);
-                    self.lines.push(Line::from(finished));
-                    current_spans.push(Span::raw(indent.to_string()));
+                NodeValue::Image(img) if !is_table => {
+                    let st = fg(th.accent_soft);
+                    let mut alt = Vec::new();
+                    self.collect_styled_inlines(child, st, indent, None, &mut alt);
+                    cur.push(Span::styled("[图片: ", st));
+                    if alt.is_empty() {
+                        cur.push(Span::styled(img.title.clone(), st));
+                    } else {
+                        cur.extend(alt);
+                    }
+                    cur.push(Span::styled("]", st));
+                }
+                NodeValue::SoftBreak => {
+                    if is_table {
+                        cur.push(Span::styled(" ".to_string(), style));
+                    } else {
+                        self.lines.push(Line::from(std::mem::take(cur)));
+                        cur.push(Span::raw(indent.unwrap_or("").to_string()));
+                    }
+                }
+                NodeValue::LineBreak => {
+                    if let Some(tlines) = table_lines.as_deref_mut() {
+                        tlines.push(std::mem::take(cur));
+                    } else {
+                        self.lines.push(Line::from(std::mem::take(cur)));
+                        cur.push(Span::raw(indent.unwrap_or("").to_string()));
+                    }
                 }
                 NodeValue::HtmlInline(raw) => {
-                    current_spans.push(Span::styled(
-                        raw.clone(),
-                        Style::default().fg(self.theme.fg_muted),
-                    ));
+                    if let Some(tlines) = table_lines.as_deref_mut() {
+                        if matches!(
+                            raw.trim().to_ascii_lowercase().as_str(),
+                            "<br>" | "<br/>" | "<br />"
+                        ) {
+                            tlines.push(std::mem::take(cur));
+                        } else {
+                            cur.push(Span::styled(raw.replace('\t', " "), fg(th.fg_muted)));
+                        }
+                    } else {
+                        cur.push(Span::styled(raw.clone(), fg(th.fg_muted)));
+                    }
                 }
-                _ => {
-                    self.collect_inlines(child, style, indent, current_spans);
-                }
+                _ => self.collect_styled_inlines(
+                    child,
+                    style,
+                    indent,
+                    table_lines.as_deref_mut(),
+                    cur,
+                ),
             }
         }
     }
 
     fn render_code_block(&mut self, indent: &str, lang: &str, code: &str) {
         let box_w = self.width.saturating_sub(indent.width()).max(16);
-        let border_style = Style::default().fg(self.theme.border_dim);
-        let btn_w = CODE_COPY_BTN.width();
+        let border_style = fg(self.theme.border_dim);
         let right_cap = " ─╮";
-        let right_cap_w = right_cap.width();
         let raw_lang = if lang.is_empty() { "code" } else { lang };
-        let max_lang_w = box_w.saturating_sub(btn_w + right_cap_w + 5);
-        let mut short_lang = String::new();
-        let mut lang_w = 0usize;
+        let max_lw = box_w.saturating_sub(CODE_COPY_BTN.width() + right_cap.width() + 5);
+        let (mut short_lang, mut lw) = (String::new(), 0usize);
         for ch in raw_lang.chars() {
             let cw = ch.width().unwrap_or(0);
-            if lang_w + cw > max_lang_w {
+            if lw + cw > max_lw {
                 break;
             }
             short_lang.push(ch);
-            lang_w += cw;
+            lw += cw;
         }
-
         let prefix = if short_lang.is_empty() {
             "╭─ ".to_string()
         } else {
             format!("╭─ {short_lang} ")
         };
-        let rem = box_w.saturating_sub(prefix.width() + btn_w + right_cap_w);
-        let left_header = if rem >= 2 {
+        let rem = box_w.saturating_sub(prefix.width() + CODE_COPY_BTN.width() + right_cap.width());
+        let left_hdr = if rem >= 2 {
             format!("{prefix}{} ", "─".repeat(rem - 1))
         } else {
             format!("{prefix}{}", "─".repeat(rem))
@@ -1233,189 +973,83 @@ impl MdRenderer {
             .push(code.trim_end_matches('\n').to_string());
         self.lines.push(Line::from(vec![
             Span::raw(indent.to_string()),
-            Span::styled(left_header, border_style),
-            Span::styled(CODE_COPY_BTN, code_copy_btn_style(self.theme)),
+            Span::styled(left_hdr, border_style),
+            Span::styled(CODE_COPY_BTN, fgb(self.theme.accent_soft)),
             Span::styled(right_cap, border_style),
         ]));
 
-        let (ss, dark_theme, light_theme) = syntect_resources();
-        let syn_theme = if self.theme.is_light {
-            light_theme
-        } else {
-            dark_theme
-        };
-        let syntax = if lang.is_empty() {
-            ss.find_syntax_plain_text()
-        } else {
-            ss.find_syntax_by_token(lang)
-                .unwrap_or_else(|| ss.find_syntax_plain_text())
-        };
-        let mut highlighter = HighlightLines::new(syntax, syn_theme);
+        let (ss, dark, light) = syntect_resources();
+        let syntax = (!lang.is_empty())
+            .then(|| ss.find_syntax_by_token(lang))
+            .flatten()
+            .unwrap_or_else(|| ss.find_syntax_plain_text());
+        let mut hl = HighlightLines::new(syntax, if self.theme.is_light { light } else { dark });
 
         let inner_w = box_w.saturating_sub(4).max(1);
         let indent_chars: Vec<(char, Style)> =
             indent.chars().map(|c| (c, Style::default())).collect();
-        let left_edge: [(char, Style); 2] = [('│', border_style), (' ', border_style)];
-        let right_edge: [(char, Style); 2] = [(' ', border_style), ('│', border_style)];
+        let left_edge = [('│', border_style), (' ', border_style)];
+        let right_edge = [(' ', border_style), ('│', border_style)];
+        let flush_row =
+            |code_chars: &[(char, Style)], used_w: usize, out: &mut Vec<Line<'static>>| {
+                let pad = inner_w.saturating_sub(used_w);
+                let mut row = Vec::with_capacity(indent_chars.len() + code_chars.len() + pad + 4);
+                row.extend_from_slice(&indent_chars);
+                row.extend_from_slice(&left_edge);
+                row.extend_from_slice(code_chars);
+                row.extend(std::iter::repeat_n((' ', Style::default()), pad));
+                row.extend_from_slice(&right_edge);
+                out.push(chars_to_line(&row));
+            };
 
-        let flush_boxed_row = |code_chars: &[(char, Style)],
-                               used_w: usize,
-                               out: &mut Vec<Line<'static>>| {
-            let pad = inner_w.saturating_sub(used_w);
-            let mut row = Vec::with_capacity(
-                indent_chars.len() + left_edge.len() + code_chars.len() + pad + right_edge.len(),
-            );
-            row.extend_from_slice(&indent_chars);
-            row.extend_from_slice(&left_edge);
-            row.extend_from_slice(code_chars);
-            row.extend(std::iter::repeat_n((' ', Style::default()), pad));
-            row.extend_from_slice(&right_edge);
-            out.push(chars_to_line(&row));
-        };
-
-        let trimmed_code = code.trim_end_matches('\n');
-        let raw_lines: Vec<&str> = if trimmed_code.is_empty() {
+        let trimmed = code.trim_end_matches('\n');
+        let raw_lines: Vec<&str> = if trimmed.is_empty() {
             vec![""]
         } else {
-            trimmed_code.split('\n').collect()
+            trimmed.split('\n').collect()
         };
-
         for raw_line in raw_lines {
             let expanded = raw_line.replace('\t', "    ");
-            let mut line_chars: Vec<(char, Style)> = Vec::with_capacity(expanded.len());
-            if let Ok(ranges) = highlighter.highlight_line(&expanded, ss) {
-                for (syn_style, piece) in ranges {
-                    let fg = Color::Rgb(
-                        syn_style.foreground.r,
-                        syn_style.foreground.g,
-                        syn_style.foreground.b,
-                    );
-                    let st = Style::default().fg(fg);
-                    for ch in piece.chars() {
-                        if ch != '\r' {
-                            line_chars.push((ch, st));
-                        }
-                    }
+            let mut lchars = Vec::with_capacity(expanded.len());
+            if let Ok(ranges) = hl.highlight_line(&expanded, ss) {
+                for (syn_st, piece) in ranges {
+                    let st = fg(Color::Rgb(
+                        syn_st.foreground.r,
+                        syn_st.foreground.g,
+                        syn_st.foreground.b,
+                    ));
+                    lchars.extend(piece.chars().filter(|&c| c != '\r').map(|c| (c, st)));
                 }
             } else {
-                let st = Style::default().fg(self.theme.fg_primary);
-                for ch in expanded.chars() {
-                    if ch != '\r' {
-                        line_chars.push((ch, st));
-                    }
-                }
+                let st = fg(self.theme.fg_primary);
+                lchars.extend(expanded.chars().filter(|&c| c != '\r').map(|c| (c, st)));
             }
-
-            if line_chars.is_empty() {
-                flush_boxed_row(&[], 0, &mut self.lines);
+            if lchars.is_empty() {
+                flush_row(&[], 0, &mut self.lines);
                 continue;
             }
-
-            let mut chunk: Vec<(char, Style)> = Vec::new();
-            let mut cur_w = 0usize;
-            for (ch, st) in line_chars {
+            let (mut chunk, mut cw_sum) = (Vec::new(), 0usize);
+            for (ch, st) in lchars {
                 let cw = ch.width().unwrap_or(0);
-                if cur_w + cw > inner_w && cur_w > 0 {
-                    flush_boxed_row(&chunk, cur_w, &mut self.lines);
+                if cw_sum + cw > inner_w && cw_sum > 0 {
+                    flush_row(&chunk, cw_sum, &mut self.lines);
                     chunk.clear();
-                    cur_w = 0;
+                    cw_sum = 0;
                 }
                 chunk.push((ch, st));
-                cur_w += cw;
+                cw_sum += cw;
             }
             if !chunk.is_empty() {
-                flush_boxed_row(&chunk, cur_w, &mut self.lines);
+                flush_row(&chunk, cw_sum, &mut self.lines);
             }
         }
-
-        let bottom = format!("╰{}╯", "─".repeat(box_w.saturating_sub(2)));
         self.lines.push(Line::from(vec![
             Span::raw(indent.to_string()),
-            Span::styled(bottom, border_style),
+            Span::styled(
+                format!("╰{}╯", "─".repeat(box_w.saturating_sub(2))),
+                border_style,
+            ),
         ]));
-    }
-
-    fn collect_table_cell_inlines<'a>(
-        &self,
-        node: &'a AstNode<'a>,
-        style: Style,
-        lines: &mut Vec<Vec<Span<'static>>>,
-        current: &mut Vec<Span<'static>>,
-    ) {
-        for child in node.children() {
-            match &child.data.borrow().value {
-                NodeValue::Text(text) => {
-                    current.push(Span::styled(text.replace('\t', " "), style));
-                }
-                NodeValue::Code(code) => {
-                    let code_style = style
-                        .fg(self.theme.accent_amber)
-                        .add_modifier(Modifier::BOLD);
-                    current.push(Span::styled(code.literal.replace('\t', " "), code_style));
-                }
-                NodeValue::Strong => {
-                    let strong_style = style.fg(self.theme.fg_bold).add_modifier(Modifier::BOLD);
-                    self.collect_table_cell_inlines(child, strong_style, lines, current);
-                }
-                NodeValue::Emph => {
-                    let emph_style = style.add_modifier(Modifier::ITALIC);
-                    self.collect_table_cell_inlines(child, emph_style, lines, current);
-                }
-                NodeValue::Strikethrough => {
-                    let strike_style = style
-                        .fg(self.theme.fg_muted)
-                        .add_modifier(Modifier::CROSSED_OUT);
-                    self.collect_table_cell_inlines(child, strike_style, lines, current);
-                }
-                NodeValue::Link(link) => {
-                    let link_style = style
-                        .fg(self.theme.accent_brand)
-                        .add_modifier(Modifier::UNDERLINED);
-                    let mut label_lines = Vec::new();
-                    let mut label_cur = Vec::new();
-                    self.collect_table_cell_inlines(
-                        child,
-                        link_style,
-                        &mut label_lines,
-                        &mut label_cur,
-                    );
-                    let had_text = label_lines
-                        .iter()
-                        .chain(std::iter::once(&label_cur))
-                        .flatten()
-                        .any(|s| !s.content.trim().is_empty());
-                    if had_text {
-                        for l in label_lines {
-                            current.extend(l);
-                            lines.push(std::mem::take(current));
-                        }
-                        current.extend(label_cur);
-                    } else if !link.url.trim().is_empty() {
-                        current.push(Span::styled(link.url.clone(), link_style));
-                    }
-                }
-                NodeValue::SoftBreak => {
-                    current.push(Span::styled(" ".to_string(), style));
-                }
-                NodeValue::LineBreak => {
-                    lines.push(std::mem::take(current));
-                }
-                NodeValue::HtmlInline(raw) => {
-                    let norm = raw.trim().to_ascii_lowercase();
-                    if matches!(norm.as_str(), "<br>" | "<br/>" | "<br />") {
-                        lines.push(std::mem::take(current));
-                    } else {
-                        current.push(Span::styled(
-                            raw.replace('\t', " "),
-                            Style::default().fg(self.theme.fg_muted),
-                        ));
-                    }
-                }
-                _ => {
-                    self.collect_table_cell_inlines(child, style, lines, current);
-                }
-            }
-        }
     }
 
     fn render_table<'a>(
@@ -1424,219 +1058,182 @@ impl MdRenderer {
         table_node: &'a AstNode<'a>,
         alignments: &[TableAlignment],
     ) {
-        let mut rows: Vec<(bool, Vec<Vec<Line<'static>>>)> = Vec::new();
+        let mut rows = Vec::new();
         let mut col_count = 0usize;
-
         for row_node in table_node.children() {
             let is_header = matches!(row_node.data.borrow().value, NodeValue::TableRow(true));
-            let base_style = if is_header {
-                Style::default()
-                    .fg(self.theme.accent_brand)
-                    .add_modifier(Modifier::BOLD)
+            let base = if is_header {
+                fgb(self.theme.accent_brand)
             } else {
-                Style::default().fg(self.theme.fg_primary)
+                fg(self.theme.fg_primary)
             };
             let mut cells = Vec::new();
             for cell_node in row_node.children() {
-                let mut logical_lines: Vec<Vec<Span<'static>>> = Vec::new();
-                let mut current: Vec<Span<'static>> = Vec::new();
-                self.collect_table_cell_inlines(
-                    cell_node,
-                    base_style,
-                    &mut logical_lines,
-                    &mut current,
+                let (mut llines, mut cur) = (Vec::new(), Vec::new());
+                self.collect_styled_inlines(cell_node, base, None, Some(&mut llines), &mut cur);
+                llines.push(cur);
+                cells.push(
+                    llines
+                        .into_iter()
+                        .map(trim_logical_cell_line)
+                        .collect::<Vec<_>>(),
                 );
-                logical_lines.push(current);
-                let trimmed_lines: Vec<Line<'static>> = logical_lines
-                    .into_iter()
-                    .map(trim_logical_cell_line)
-                    .collect();
-                cells.push(trimmed_lines);
             }
             col_count = col_count.max(cells.len());
             rows.push((is_header, cells));
         }
-
         if col_count == 0 || rows.is_empty() {
             return;
         }
 
         let mut eff_indent = indent;
-        let mut pad_each = 1usize;
-        if self.width < eff_indent.width() + 1 + 5 * col_count {
-            pad_each = 0;
-        }
-        if self.width < eff_indent.width() + 1 + (2 * pad_each + 1) * col_count + 2 * col_count {
+        let pad_each = usize::from(self.width >= eff_indent.width() + 1 + 5 * col_count);
+        if self.width < eff_indent.width() + 1 + (2 * pad_each + 3) * col_count {
             eff_indent = "";
         }
         let overhead = eff_indent.width() + 1 + (2 * pad_each + 1) * col_count;
-
-        // Pathological narrow fallback: stack each row cleanly within terminal width
         if self.width < overhead + 2 * col_count {
             let max_w = self.width.saturating_sub(eff_indent.width()).max(4);
-            let headers = rows
-                .first()
-                .filter(|(is_h, _)| *is_h)
-                .map(|(_, c)| c.clone());
-            for (r_idx, (is_header, cells)) in rows.iter().enumerate() {
-                if *is_header && r_idx == 0 {
+            let headers = rows.first().filter(|(h, _)| *h).map(|(_, c)| c.clone());
+            for (r_idx, (is_h, cells)) in rows.iter().enumerate() {
+                if *is_h && r_idx == 0 {
                     continue;
                 }
-                for (c_idx, cell_lines) in cells.iter().enumerate() {
-                    let label = headers
+                for (c_idx, clines) in cells.iter().enumerate() {
+                    let lbl = headers
                         .as_ref()
                         .and_then(|h| h.get(c_idx))
-                        .and_then(|ls| ls.first())
-                        .cloned();
-                    for (l_idx, cell_line) in cell_lines.iter().enumerate() {
+                        .and_then(|ls| ls.first());
+                    for (l_idx, cl) in clines.iter().enumerate() {
                         let mut spans = vec![Span::raw(eff_indent.to_string())];
                         if l_idx == 0
-                            && let Some(ref hline) = label
+                            && let Some(hl) = lbl
                         {
-                            spans.extend(hline.spans.clone());
-                            spans
-                                .push(Span::styled(": ", Style::default().fg(self.theme.fg_muted)));
+                            spans.extend(hl.spans.clone());
+                            spans.push(Span::styled(": ", fg(self.theme.fg_muted)));
                         }
-                        spans.extend(cell_line.spans.clone());
-                        wrap_table_cell_line(Line::from(spans), max_w, &mut self.lines);
+                        spans.extend(cl.spans.clone());
+                        wrap_line(Line::from(spans), max_w, false, &mut self.lines);
                     }
                 }
                 if r_idx + 1 < rows.len() {
-                    let rule_w = self.width.saturating_sub(eff_indent.width()).max(4);
                     self.lines.push(Line::from(vec![
                         Span::raw(eff_indent.to_string()),
-                        Span::styled(
-                            "─".repeat(rule_w),
-                            Style::default().fg(self.theme.border_dim),
-                        ),
+                        Span::styled("─".repeat(max_w), fg(self.theme.border_dim)),
                     ]));
                 }
             }
             return;
         }
 
-        let available = self.width - overhead;
         let mut natural = vec![2usize; col_count];
         for (_, cells) in &rows {
-            for (c_idx, cell_lines) in cells.iter().enumerate() {
-                for l in cell_lines {
-                    natural[c_idx] = natural[c_idx].max(line_display_width(l));
+            for (ci, clines) in cells.iter().enumerate() {
+                for l in clines {
+                    natural[ci] = natural[ci].max(line_display_width(l));
                 }
             }
         }
-        let col_widths = compute_table_col_widths(&natural, available);
-
-        let wrapped_rows: Vec<(bool, Vec<Vec<Line<'static>>>)> = rows
+        let col_widths = compute_table_col_widths(&natural, self.width - overhead);
+        let wrapped_rows: Vec<_> = rows
             .into_iter()
-            .map(|(is_header, cells)| {
-                let mut wrapped_cells = Vec::with_capacity(col_count);
-                for (c_idx, col_w) in col_widths.iter().enumerate() {
-                    let mut wrapped = Vec::new();
-                    if let Some(cell_lines) = cells.get(c_idx) {
-                        for logical_line in cell_lines {
-                            if logical_line.spans.is_empty()
-                                || line_display_width(logical_line) == 0
-                            {
-                                wrapped.push(Line::default());
+            .map(|(is_h, cells)| {
+                let wcells = col_widths
+                    .iter()
+                    .enumerate()
+                    .map(|(ci, &cw)| {
+                        let mut w = Vec::new();
+                        for ll in cells.get(ci).into_iter().flatten() {
+                            if ll.spans.is_empty() || line_display_width(ll) == 0 {
+                                w.push(Line::default());
                             } else {
-                                wrap_table_cell_line(logical_line.clone(), *col_w, &mut wrapped);
+                                wrap_line(ll.clone(), cw, false, &mut w);
                             }
                         }
-                    }
-                    if wrapped.is_empty() {
-                        wrapped.push(Line::default());
-                    }
-                    wrapped_cells.push(wrapped);
-                }
-                (is_header, wrapped_cells)
+                        if w.is_empty() {
+                            w.push(Line::default());
+                        }
+                        w
+                    })
+                    .collect::<Vec<_>>();
+                (is_h, wcells)
             })
             .collect();
 
-        let frame_style = Style::default().fg(self.theme.fg_muted);
-        let row_sep_style = Style::default().fg(self.theme.border_dim);
-        let draw_sep = |left: &str, mid: &str, right: &str, st: Style| -> Line<'static> {
-            let parts: Vec<String> = col_widths
+        let (frame_st, sep_st) = (fg(self.theme.fg_muted), fg(self.theme.border_dim));
+        let draw_sep = |l: &str, m: &str, r: &str, st: Style| {
+            let parts: Vec<_> = col_widths
                 .iter()
                 .map(|w| "─".repeat(*w + 2 * pad_each))
                 .collect();
             Line::from(vec![
                 Span::raw(eff_indent.to_string()),
-                Span::styled(format!("{left}{}{right}", parts.join(mid)), st),
+                Span::styled(format!("{l}{}{r}", parts.join(m)), st),
             ])
         };
-
-        self.lines.push(draw_sep("┌", "┬", "┐", frame_style));
-
-        let row_count = wrapped_rows.len();
-        for (r_idx, (is_header, row_cells)) in wrapped_rows.iter().enumerate() {
-            let row_height = row_cells.iter().map(|c| c.len()).max().unwrap_or(1).max(1);
-            for v_idx in 0..row_height {
+        self.lines.push(draw_sep("┌", "┬", "┐", frame_st));
+        let row_cnt = wrapped_rows.len();
+        for (r_idx, (is_h, rcells)) in wrapped_rows.iter().enumerate() {
+            let rh = rcells.iter().map(Vec::len).max().unwrap_or(1).max(1);
+            for v in 0..rh {
                 let mut spans = vec![
                     Span::raw(eff_indent.to_string()),
-                    Span::styled("│", frame_style),
+                    Span::styled("│", frame_st),
                 ];
-                for (c_idx, col_w) in col_widths.iter().enumerate() {
-                    let align = alignments
-                        .get(c_idx)
-                        .copied()
-                        .unwrap_or(TableAlignment::None);
-                    let sub_line = row_cells.get(c_idx).and_then(|lines| lines.get(v_idx));
-                    let used_w = sub_line.map_or(0, line_display_width);
-                    let rem = col_w.saturating_sub(used_w);
-                    let (left_fill, right_fill) = match align {
+                for (ci, &cw) in col_widths.iter().enumerate() {
+                    let sub = rcells.get(ci).and_then(|ls| ls.get(v));
+                    let rem = cw.saturating_sub(sub.map_or(0, line_display_width));
+                    let (lf, rf) = match alignments.get(ci).copied().unwrap_or(TableAlignment::None)
+                    {
                         TableAlignment::Center => (rem / 2, rem - rem / 2),
                         TableAlignment::Right => (rem, 0),
-                        TableAlignment::None | TableAlignment::Left => (0, rem),
+                        _ => (0, rem),
                     };
-                    let lpad = pad_each + left_fill;
-                    let rpad = right_fill + pad_each;
-                    if lpad > 0 {
-                        spans.push(Span::raw(" ".repeat(lpad)));
+                    if pad_each + lf > 0 {
+                        spans.push(Span::raw(" ".repeat(pad_each + lf)));
                     }
-                    if let Some(l) = sub_line {
+                    if let Some(l) = sub {
                         spans.extend(l.spans.iter().cloned());
                     }
-                    if rpad > 0 {
-                        spans.push(Span::raw(" ".repeat(rpad)));
+                    if rf + pad_each > 0 {
+                        spans.push(Span::raw(" ".repeat(rf + pad_each)));
                     }
-                    spans.push(Span::styled("│", frame_style));
+                    spans.push(Span::styled("│", frame_st));
                 }
                 self.lines.push(Line::from(spans));
             }
-
-            if r_idx + 1 < row_count {
-                let sep_st = if *is_header {
-                    frame_style
-                } else {
-                    row_sep_style
-                };
-                self.lines.push(draw_sep("├", "┼", "┤", sep_st));
+            if r_idx + 1 < row_cnt {
+                self.lines.push(draw_sep(
+                    "├",
+                    "┼",
+                    "┤",
+                    if *is_h { frame_st } else { sep_st },
+                ));
             }
         }
-
-        self.lines.push(draw_sep("└", "┴", "┘", frame_style));
+        self.lines.push(draw_sep("└", "┴", "┘", frame_st));
     }
 }
 
 fn trim_logical_cell_line(mut spans: Vec<Span<'static>>) -> Line<'static> {
-    while let Some(first) = spans.first_mut() {
-        let trimmed = first.content.trim_start_matches(char::is_whitespace);
-        if trimmed.is_empty() {
+    while let Some(f) = spans.first_mut() {
+        let t = f.content.trim_start_matches(char::is_whitespace);
+        if t.is_empty() {
             spans.remove(0);
         } else {
-            if trimmed.len() != first.content.len() {
-                first.content = std::borrow::Cow::Owned(trimmed.to_string());
+            if t.len() != f.content.len() {
+                f.content = t.to_string().into();
             }
             break;
         }
     }
-    while let Some(last) = spans.last_mut() {
-        let trimmed = last.content.trim_end_matches(char::is_whitespace);
-        if trimmed.is_empty() {
+    while let Some(l) = spans.last_mut() {
+        let t = l.content.trim_end_matches(char::is_whitespace);
+        if t.is_empty() {
             spans.pop();
         } else {
-            if trimmed.len() != last.content.len() {
-                last.content = std::borrow::Cow::Owned(trimmed.to_string());
+            if t.len() != l.content.len() {
+                l.content = t.to_string().into();
             }
             break;
         }
@@ -1644,102 +1241,71 @@ fn trim_logical_cell_line(mut spans: Vec<Span<'static>>) -> Line<'static> {
     Line::from(spans)
 }
 
-/// Allocates terminal widths across table columns via iterative water-filling:
-/// compact columns receive their full natural width while excess width is split
-/// smoothly among wider columns proportional to `sqrt(natural_width)`.
 fn compute_table_col_widths(natural: &[usize], available: usize) -> Vec<usize> {
     let n = natural.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    if natural.iter().sum::<usize>() <= available {
+    if n == 0 || natural.iter().sum::<usize>() <= available {
         return natural.to_vec();
     }
-
     let floor_w = (available / n).clamp(2, 6);
-    let mut widths = vec![0usize; n];
-    let mut locked = vec![false; n];
-    let mut remaining = available;
-    let mut unlocked_count = n;
-
-    while unlocked_count > 0 {
-        let share = remaining / unlocked_count;
-        let mut newly_locked = false;
+    let (mut widths, mut locked, mut rem, mut unlocked) =
+        (vec![0usize; n], vec![false; n], available, n);
+    while unlocked > 0 {
+        let share = rem / unlocked;
+        let mut changed = false;
         for i in 0..n {
             if !locked[i] && natural[i] <= share {
-                let w = natural[i].max(floor_w).min(remaining);
+                let w = natural[i].max(floor_w).min(rem);
                 widths[i] = w;
                 locked[i] = true;
-                remaining = remaining.saturating_sub(w);
-                unlocked_count -= 1;
-                newly_locked = true;
+                rem = rem.saturating_sub(w);
+                unlocked -= 1;
+                changed = true;
             }
         }
-        if !newly_locked {
+        if !changed {
             break;
         }
     }
-
-    if unlocked_count == 0 {
-        // Give any rounding surplus to the widest column so total matches `available` when possible.
-        if remaining > 0
-            && let Some((max_i, _)) = natural.iter().enumerate().max_by_key(|&(_, &v)| v)
+    if unlocked == 0 {
+        if rem > 0
+            && let Some((mi, _)) = natural.iter().enumerate().max_by_key(|&(_, &v)| v)
         {
-            widths[max_i] += remaining;
+            widths[mi] += rem;
         }
         return widths;
     }
-
-    let base_sum = unlocked_count * floor_w;
-    let extra = remaining.saturating_sub(base_sum);
-    let mut weights: Vec<(usize, f64)> = (0..n)
+    let extra = rem.saturating_sub(unlocked * floor_w);
+    let weights: Vec<_> = (0..n)
         .filter(|&i| !locked[i])
         .map(|i| (i, (natural[i].max(1) as f64).sqrt()))
         .collect();
-    let total_weight: f64 = weights.iter().map(|(_, wt)| *wt).sum::<f64>().max(1e-9);
-
-    let mut fracs: Vec<(usize, f64)> = Vec::with_capacity(weights.len());
-    let mut assigned_extra = 0usize;
-    for (i, wt) in weights.drain(..) {
-        let exact = (extra as f64) * (wt / total_weight);
-        let add = (exact.floor() as usize).min(extra - assigned_extra);
+    let total_w = weights.iter().map(|(_, wt)| *wt).sum::<f64>().max(1e-9);
+    let (mut fracs, mut assigned) = (Vec::with_capacity(weights.len()), 0usize);
+    for (i, wt) in weights {
+        let exact = (extra as f64) * (wt / total_w);
+        let add = (exact.floor() as usize).min(extra - assigned);
         widths[i] = floor_w + add;
-        assigned_extra += add;
+        assigned += add;
         fracs.push((i, exact - exact.floor()));
     }
-
-    let mut leftover = extra.saturating_sub(assigned_extra);
     fracs.sort_by(|a, b| {
         b.1.partial_cmp(&a.1)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.0.cmp(&b.0))
     });
-    for (i, _) in fracs {
-        if leftover == 0 {
-            break;
-        }
+    for (i, _) in fracs.into_iter().take(extra.saturating_sub(assigned)) {
         widths[i] += 1;
-        leftover -= 1;
     }
-
     widths
 }
 
-/// Wraps styled `Line`s to `max_width` terminal columns with CJK-aware + kinsoku + English word-wrap,
-/// preserving hanging indents for bullets, ordered lists, blockquotes, thinking blocks, and code blocks.
-///
-/// Why custom wrapping instead of Ratatui's `Paragraph::wrap`?
-/// Ratatui's built-in `WordWrapper` splits words strictly on ASCII whitespace. In mixed Chinese + English
-/// text (e.g. `"  • 在 Ratatui 中，边框不是强制的基础结构……"`), any unbroken 30–50 character Chinese
-/// clause after a space is treated by `WordWrapper` as one giant indivisible word, forcing the current
-/// line to break prematurely while dozens of columns remain empty on the right!
 pub fn wrap_styled_lines(lines: Vec<Line<'static>>, max_width: usize) -> Vec<Line<'static>> {
     if max_width < 8 {
         return lines;
     }
     let mut out = Vec::with_capacity(lines.len());
     for line in lines {
-        wrap_single_line(line, max_width, &mut out);
+        wrap_line(line, max_width, true, &mut out);
     }
     out
 }
@@ -1748,39 +1314,33 @@ fn line_display_width(line: &Line<'_>) -> usize {
     line.spans.iter().map(|s| s.content.width()).sum()
 }
 
-#[derive(Clone)]
 struct WrapToken {
     chars: Vec<(char, Style)>,
     width: usize,
     is_space: bool,
 }
 
-fn wrap_single_line(line: Line<'static>, max_width: usize, out: &mut Vec<Line<'static>>) {
+fn wrap_line(
+    line: Line<'static>,
+    max_width: usize,
+    detect_pfx: bool,
+    out: &mut Vec<Line<'static>>,
+) {
+    let max_w = if detect_pfx {
+        max_width
+    } else {
+        max_width.max(2)
+    };
     if line.spans.is_empty() {
         out.push(Line::default());
-        return;
-    }
-    let total_w = line_display_width(&line);
-    if total_w <= max_width {
+    } else if line_display_width(&line) <= max_w {
         out.push(line);
-        return;
+    } else if detect_pfx {
+        let (p, w, c) = detect_continuation_prefix(&line, max_w);
+        wrap_line_with_prefix(line, max_w, p, w, c, out);
+    } else {
+        wrap_line_with_prefix(line, max_w, Vec::new(), 0, false, out);
     }
-
-    let (cont_prefix, cont_w, is_code_line) = detect_continuation_prefix(&line, max_width);
-    wrap_line_with_prefix(line, max_width, cont_prefix, cont_w, is_code_line, out);
-}
-
-fn wrap_table_cell_line(line: Line<'static>, col_w: usize, out: &mut Vec<Line<'static>>) {
-    let max_width = col_w.max(2);
-    if line.spans.is_empty() {
-        out.push(Line::default());
-        return;
-    }
-    if line_display_width(&line) <= max_width {
-        out.push(line);
-        return;
-    }
-    wrap_line_with_prefix(line, max_width, Vec::new(), 0, false, out);
 }
 
 fn wrap_line_with_prefix(
@@ -1788,99 +1348,79 @@ fn wrap_line_with_prefix(
     max_width: usize,
     cont_prefix: Vec<(char, Style)>,
     cont_w: usize,
-    is_code_line: bool,
+    is_code: bool,
     out: &mut Vec<Line<'static>>,
 ) {
-    let total_w = line_display_width(&line);
-    let mut flat: Vec<(char, Style)> = Vec::with_capacity(total_w);
-    for span in &line.spans {
-        for ch in span.content.chars() {
-            flat.push((ch, span.style));
-        }
-    }
+    let flat: Vec<(char, Style)> = line
+        .spans
+        .iter()
+        .flat_map(|s| s.content.chars().map(move |c| (c, s.style)))
+        .collect();
     if flat.is_empty() {
         out.push(Line::default());
         return;
     }
+    let mut current = Vec::new();
+    let (mut cur_w, mut first) = (0usize, true);
+    let flush = |cur: &mut Vec<(char, Style)>,
+                 cw: &mut usize,
+                 fst: &mut bool,
+                 out: &mut Vec<Line<'static>>| {
+        trim_trailing_ascii_spaces(cur, cont_w, is_code);
+        out.push(chars_to_line(cur));
+        *cur = cont_prefix.clone();
+        *cw = cont_w;
+        *fst = false;
+    };
 
-    let tokens = tokenize_for_cjk_wrap(&flat, cont_w, is_code_line);
-    let mut current: Vec<(char, Style)> = Vec::new();
-    let mut cur_w = 0usize;
-    let mut on_first_line = true;
-
-    for tok in tokens {
-        if tok.is_space && !is_code_line {
-            // Skip spaces that would land right at the start of a wrapped continuation line
-            if !on_first_line && cur_w <= cont_w {
+    for tok in tokenize_for_cjk_wrap(&flat, cont_w, is_code) {
+        if tok.is_space && !is_code {
+            if !first && cur_w <= cont_w {
                 continue;
             }
             if cur_w + tok.width <= max_width {
                 current.extend(tok.chars);
                 cur_w += tok.width;
             } else {
-                trim_trailing_ascii_spaces(&mut current, cont_w, is_code_line);
-                out.push(chars_to_line(&current));
-                current = cont_prefix.clone();
-                cur_w = cont_w;
-                on_first_line = false;
+                flush(&mut current, &mut cur_w, &mut first, out);
             }
             continue;
         }
-
         if cur_w + tok.width <= max_width {
             current.extend(tok.chars);
             cur_w += tok.width;
-            continue;
-        }
-
-        // If moving this token to a new continuation line lets it fit cleanly (and current line already has content beyond indent), wrap before token!
-        if cur_w > cont_w && cont_w + tok.width <= max_width {
-            trim_trailing_ascii_spaces(&mut current, cont_w, is_code_line);
-            out.push(chars_to_line(&current));
-            current = cont_prefix.clone();
-            cur_w = cont_w;
-            on_first_line = false;
+        } else if cur_w > cont_w && cont_w + tok.width <= max_width {
+            flush(&mut current, &mut cur_w, &mut first, out);
             current.extend(tok.chars);
             cur_w += tok.width;
-            continue;
-        }
-
-        // Overlong single token (e.g. long URL/identifier or code line): split character-by-character right at max_width
-        for (ch, st) in tok.chars {
-            let cw = ch.width().unwrap_or(0);
-            if cur_w + cw > max_width && cur_w > 0 {
-                trim_trailing_ascii_spaces(&mut current, cont_w, is_code_line);
-                out.push(chars_to_line(&current));
-                current = cont_prefix.clone();
-                cur_w = cont_w;
-                on_first_line = false;
-                if ch == ' ' && !is_code_line && cur_w == cont_w {
-                    continue;
+        } else {
+            for (ch, st) in tok.chars {
+                let cw = ch.width().unwrap_or(0);
+                if cur_w + cw > max_width && cur_w > 0 {
+                    flush(&mut current, &mut cur_w, &mut first, out);
+                    if ch == ' ' && !is_code && cur_w == cont_w {
+                        continue;
+                    }
                 }
+                current.push((ch, st));
+                cur_w += cw;
             }
-            current.push((ch, st));
-            cur_w += cw;
         }
     }
-
     if !current.is_empty() {
-        trim_trailing_ascii_spaces(&mut current, cont_w, is_code_line);
+        trim_trailing_ascii_spaces(&mut current, cont_w, is_code);
         out.push(chars_to_line(&current));
     }
 }
 
-fn trim_trailing_ascii_spaces(
-    chars: &mut Vec<(char, Style)>,
-    keep_min_width: usize,
-    is_code_line: bool,
-) {
-    if is_code_line {
+fn trim_trailing_ascii_spaces(chars: &mut Vec<(char, Style)>, keep_min: usize, is_code: bool) {
+    if is_code {
         return;
     }
-    let mut total_w: usize = chars.iter().map(|(c, _)| c.width().unwrap_or(0)).sum();
-    while total_w > keep_min_width && chars.last().is_some_and(|(c, _)| *c == ' ') {
+    let mut total: usize = chars.iter().map(|(c, _)| c.width().unwrap_or(0)).sum();
+    while total > keep_min && chars.last().is_some_and(|(c, _)| *c == ' ') {
         chars.pop();
-        total_w = total_w.saturating_sub(1);
+        total = total.saturating_sub(1);
     }
 }
 
@@ -1888,211 +1428,121 @@ fn chars_to_line(chars: &[(char, Style)]) -> Line<'static> {
     if chars.is_empty() {
         return Line::default();
     }
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    let mut buf = String::new();
-    let mut cur_style = chars[0].1;
-
+    let (mut spans, mut buf, mut cur_st) = (Vec::new(), String::new(), chars[0].1);
     for &(ch, st) in chars {
-        if st == cur_style {
-            buf.push(ch);
-        } else {
+        if st != cur_st {
             if !buf.is_empty() {
-                spans.push(Span::styled(std::mem::take(&mut buf), cur_style));
+                spans.push(Span::styled(std::mem::take(&mut buf), cur_st));
             }
-            cur_style = st;
-            buf.push(ch);
+            cur_st = st;
         }
+        buf.push(ch);
     }
     if !buf.is_empty() {
-        spans.push(Span::styled(buf, cur_style));
+        spans.push(Span::styled(buf, cur_st));
     }
     Line::from(spans)
 }
 
-/// Computes `(continuation_prefix_chars, continuation_width, is_code_line)` for wrapped lines.
 fn detect_continuation_prefix(
     line: &Line<'static>,
     max_width: usize,
 ) -> (Vec<(char, Style)>, usize, bool) {
     let max_indent = (max_width / 3).max(2);
-
-    // 1. Code block interior line: `indent` + `"│ "`
     if line.spans.len() >= 2
         && line.spans[0].content.chars().all(|c| c == ' ')
         && line.spans[1].content.as_ref() == "│ "
     {
-        let mut pfx = Vec::new();
-        for span in &line.spans[..2] {
-            for ch in span.content.chars() {
-                pfx.push((ch, span.style));
-            }
-        }
+        let pfx: Vec<_> = line.spans[..2]
+            .iter()
+            .flat_map(|s| s.content.chars().map(move |c| (c, s.style)))
+            .collect();
         let w: usize = pfx.iter().map(|(c, _)| c.width().unwrap_or(0)).sum();
         if w <= max_indent {
             return (pfx, w, true);
         }
     }
-
-    // 2. Thinking block line: `"    │ ..."`
-    if let Some(first) = line.spans.first()
-        && let Some(idx) = first.content.find("│ ")
-        && first.content[..idx].chars().all(|c| c == ' ')
-    {
-        let end = idx + "│ ".len();
-        let prefix_str = &first.content[..end];
-        let w = prefix_str.width();
-        if w <= max_indent {
-            let pfx = prefix_str.chars().map(|c| (c, first.style)).collect();
-            return (pfx, w, false);
-        }
-    }
-
-    // 3. Blockquote line (`"  ▎ "` or `"  ▎ • "`): keep `"▎ "` bar and pad any inner list marker with spaces
-    if let Some(first) = line.spans.first()
-        && first.content.contains('▎')
-    {
-        let w = first.content.width();
-        if w <= max_indent {
-            let mut pfx = Vec::new();
-            let mut seen_bar = false;
-            for ch in first.content.chars() {
-                if ch == '▎' {
-                    seen_bar = true;
-                    pfx.push(('▎', first.style));
-                } else if !seen_bar || ch == ' ' {
-                    pfx.push((' ', first.style));
-                } else {
-                    let cw = ch.width().unwrap_or(1);
-                    for _ in 0..cw {
-                        pfx.push((' ', Style::default()));
-                    }
-                }
-            }
-            return (pfx, w, false);
-        }
-    }
-
-    // 4. Bullet / ordered / task / heading / paragraph first span prefix
     if let Some(first) = line.spans.first() {
         let s = first.content.as_ref();
+        if let Some(idx) = s.find("│ ")
+            && s[..idx].chars().all(|c| c == ' ')
+        {
+            let ps = &s[..idx + "│ ".len()];
+            if ps.width() <= max_indent {
+                return (
+                    ps.chars().map(|c| (c, first.style)).collect(),
+                    ps.width(),
+                    false,
+                );
+            }
+        }
+        if s.contains('▎') && s.width() <= max_indent {
+            let (mut pfx, mut seen) = (Vec::new(), false);
+            for ch in s.chars() {
+                if ch == '▎' {
+                    seen = true;
+                    pfx.push(('▎', first.style));
+                } else if !seen || ch == ' ' {
+                    pfx.push((' ', first.style));
+                } else {
+                    pfx.extend(std::iter::repeat_n(
+                        (' ', Style::default()),
+                        ch.width().unwrap_or(1),
+                    ));
+                }
+            }
+            return (pfx, s.width(), false);
+        }
         if is_structural_marker_prefix(s) {
             let w = s.width().min(max_indent);
-            let pfx = (0..w).map(|_| (' ', Style::default())).collect();
-            return (pfx, w, false);
+            return (vec![(' ', Style::default()); w], w, false);
         }
-        let leading_spaces = s.chars().take_while(|c| *c == ' ').count().min(max_indent);
-        if leading_spaces > 0 {
-            let pfx = (0..leading_spaces)
-                .map(|_| (' ', Style::default()))
-                .collect();
-            return (pfx, leading_spaces, false);
+        let sp = s.chars().take_while(|c| *c == ' ').count().min(max_indent);
+        if sp > 0 {
+            return (vec![(' ', Style::default()); sp], sp, false);
         }
     }
-
     (Vec::new(), 0, false)
 }
 
 fn is_structural_marker_prefix(s: &str) -> bool {
-    let trimmed = s.trim_start_matches(' ');
-    if trimmed.is_empty() {
+    let t = s.trim_start_matches(' ');
+    if t.is_empty() {
         return !s.is_empty();
     }
-    if matches!(trimmed, "• " | "▍ " | "▸ " | "[✓] " | "[ ] " | "│ ") {
-        return true;
-    }
-    if let Some(num_part) = trimmed.strip_suffix(". ")
-        && !num_part.is_empty()
-        && num_part.chars().all(|c| c.is_ascii_digit())
-    {
-        return true;
-    }
-    false
+    matches!(t, "• " | "▍ " | "▸ " | "[✓] " | "[ ] " | "│ ")
+        || t.strip_suffix(". ")
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
 fn tokenize_for_cjk_wrap(
     flat: &[(char, Style)],
     prefix_cols: usize,
-    is_code_line: bool,
+    is_code: bool,
 ) -> Vec<WrapToken> {
-    let mut tokens: Vec<WrapToken> = Vec::new();
-    let n = flat.len();
-    let mut i = 0usize;
-
-    // Keep the structural leading prefix on line 1 intact as the first token
+    let (mut tokens, n, mut i) = (Vec::new(), flat.len(), 0usize);
     if prefix_cols > 0 {
-        let mut pfx_chars = Vec::new();
-        let mut pw = 0usize;
-        while i < n && pw < prefix_cols {
-            let cw = flat[i].0.width().unwrap_or(0);
-            if pw + cw > prefix_cols {
-                break;
-            }
-            pfx_chars.push(flat[i]);
-            pw += cw;
+        let (mut pfx, mut pw) = (Vec::new(), 0usize);
+        while i < n && pw + flat[i].0.width().unwrap_or(0) <= prefix_cols && pw < prefix_cols {
+            pw += flat[i].0.width().unwrap_or(0);
+            pfx.push(flat[i]);
             i += 1;
         }
-        if !pfx_chars.is_empty() {
+        if !pfx.is_empty() {
             tokens.push(WrapToken {
-                chars: pfx_chars,
+                chars: pfx,
                 width: pw,
                 is_space: false,
             });
         }
     }
-
-    if is_code_line {
-        // Inside code blocks, break at spaces or CJK chars while preserving exact spacing
-        while i < n {
-            let (ch, st) = flat[i];
-            let cw = ch.width().unwrap_or(0);
-            if ch == ' ' || ch == '\t' {
-                tokens.push(WrapToken {
-                    chars: vec![(ch, st)],
-                    width: cw,
-                    is_space: true,
-                });
-                i += 1;
-            } else if is_cjk_breakable(ch) {
-                tokens.push(WrapToken {
-                    chars: vec![(ch, st)],
-                    width: cw,
-                    is_space: false,
-                });
-                i += 1;
-            } else {
-                let mut word = vec![(ch, st)];
-                let mut ww = cw;
-                i += 1;
-                while i < n && flat[i].0 != ' ' && flat[i].0 != '\t' && !is_cjk_breakable(flat[i].0)
-                {
-                    let w2 = flat[i].0.width().unwrap_or(0);
-                    word.push(flat[i]);
-                    ww += w2;
-                    i += 1;
-                    if matches!(word.last().map(|x| x.0), Some('/' | '-' | '_')) && ww >= 8 {
-                        break;
-                    }
-                }
-                tokens.push(WrapToken {
-                    chars: word,
-                    width: ww,
-                    is_space: false,
-                });
-            }
-        }
-        return tokens;
-    }
-
     while i < n {
         let (ch, st) = flat[i];
         let cw = ch.width().unwrap_or(0);
-
-        // 1. Whitespace run
-        if ch == ' ' || ch == '\t' {
-            let mut sp = vec![(ch, st)];
-            let mut sw = cw;
+        if matches!(ch, ' ' | '\t') {
+            let (mut sp, mut sw) = (vec![(ch, st)], cw);
             i += 1;
-            while i < n && (flat[i].0 == ' ' || flat[i].0 == '\t') {
+            while !is_code && i < n && matches!(flat[i].0, ' ' | '\t') {
                 sw += flat[i].0.width().unwrap_or(0);
                 sp.push(flat[i]);
                 i += 1;
@@ -2102,118 +1552,65 @@ fn tokenize_for_cjk_wrap(
                 width: sw,
                 is_space: true,
             });
-            continue;
-        }
-
-        // 2. CJK / Fullwidth character (with opening + closing kinsoku punctuation attachment)
-        if is_cjk_breakable(ch) {
-            let mut unit = vec![(ch, st)];
-            let mut uw = cw;
+        } else if is_cjk_breakable(ch) {
+            let (mut unit, mut uw) = (vec![(ch, st)], cw);
             i += 1;
-
-            // Opening CJK bracket/quote stays attached to the following char so it isn't orphaned at line end
-            if is_opening_cjk_punct(ch) && i < n && flat[i].0 != ' ' {
-                let nc = flat[i];
-                uw += nc.0.width().unwrap_or(0);
-                unit.push(nc);
-                i += 1;
+            if !is_code {
+                if is_opening_cjk_punct(ch) && i < n && flat[i].0 != ' ' {
+                    uw += flat[i].0.width().unwrap_or(0);
+                    unit.push(flat[i]);
+                    i += 1;
+                }
+                while i < n && is_closing_kinsoku_punct(flat[i].0) && uw <= 6 {
+                    uw += flat[i].0.width().unwrap_or(0);
+                    unit.push(flat[i]);
+                    i += 1;
+                }
             }
-
-            // Closing punctuation attaches to this character so it never starts a new line
-            while i < n && is_closing_kinsoku_punct(flat[i].0) && uw <= 6 {
-                let nc = flat[i];
-                uw += nc.0.width().unwrap_or(0);
-                unit.push(nc);
-                i += 1;
-            }
-
             tokens.push(WrapToken {
                 chars: unit,
                 width: uw,
                 is_space: false,
             });
-            continue;
-        }
-
-        // 3. Narrow / ASCII word (break before CJK or whitespace, soft-break long paths after '/' or '-')
-        let mut word = vec![(ch, st)];
-        let mut ww = cw;
-        i += 1;
-        while i < n && flat[i].0 != ' ' && flat[i].0 != '\t' && !is_cjk_breakable(flat[i].0) {
-            let nc = flat[i];
-            ww += nc.0.width().unwrap_or(0);
-            word.push(nc);
+        } else {
+            let (mut word, mut ww) = (vec![(ch, st)], cw);
             i += 1;
-            if matches!(nc.0, '/' | '-') && ww >= 10 {
-                break;
+            while i < n && !matches!(flat[i].0, ' ' | '\t') && !is_cjk_breakable(flat[i].0) {
+                let nc = flat[i];
+                ww += nc.0.width().unwrap_or(0);
+                word.push(nc);
+                i += 1;
+                if (is_code && matches!(nc.0, '/' | '-' | '_') && ww >= 8)
+                    || (!is_code && matches!(nc.0, '/' | '-') && ww >= 10)
+                {
+                    break;
+                }
             }
+            while !is_code && i < n && is_closing_kinsoku_punct(flat[i].0) && ww <= 28 {
+                ww += flat[i].0.width().unwrap_or(0);
+                word.push(flat[i]);
+                i += 1;
+            }
+            tokens.push(WrapToken {
+                chars: word,
+                width: ww,
+                is_space: false,
+            });
         }
-        // Attach trailing CJK closing punctuation (e.g. `Ratatui，` or `ui.rs。`) so punctuation isn't orphaned
-        while i < n && is_closing_kinsoku_punct(flat[i].0) && ww <= 28 {
-            let nc = flat[i];
-            ww += nc.0.width().unwrap_or(0);
-            word.push(nc);
-            i += 1;
-        }
-        tokens.push(WrapToken {
-            chars: word,
-            width: ww,
-            is_space: false,
-        });
     }
-
     tokens
 }
 
 fn is_cjk_breakable(ch: char) -> bool {
-    if ch.is_ascii() {
-        return false;
-    }
-    if ch.width().unwrap_or(0) >= 2 {
-        return true;
-    }
-    matches!(ch, '·' | '—' | '…' | '“' | '”' | '‘' | '’')
+    !ch.is_ascii() && (ch.width().unwrap_or(0) >= 2 || "·—…“”‘’".contains(ch))
 }
 
 fn is_opening_cjk_punct(ch: char) -> bool {
-    matches!(
-        ch,
-        '（' | '《' | '「' | '『' | '【' | '〔' | '〖' | '〘' | '〚' | '“' | '‘'
-    )
+    "（《「『【〔〖〘〚“‘".contains(ch)
 }
 
 fn is_closing_kinsoku_punct(ch: char) -> bool {
-    matches!(
-        ch,
-        '，' | '。'
-            | '！'
-            | '？'
-            | '；'
-            | '：'
-            | '、'
-            | '）'
-            | '》'
-            | '」'
-            | '』'
-            | '】'
-            | '〕'
-            | '〗'
-            | '〙'
-            | '〛'
-            | '”'
-            | '’'
-            | '％'
-            | '…'
-            | '—'
-            | '·'
-            | ','
-            | '.'
-            | ';'
-            | ':'
-            | '!'
-            | '?'
-            | ')'
-    )
+    "，。！？；：、）》」』】〕〗〙〛”’％…—·,.;:!?)".contains(ch)
 }
 
 #[cfg(test)]

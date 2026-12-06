@@ -6,16 +6,16 @@ mod sidebar;
 
 use chat::{render_center_column, render_slash_command_popup, wrap_plain_width};
 use inspector::render_right_column;
-use modals::{clip_line_to_width, prepare_overlay_area, render_modal};
+use modals::render_modal;
 use sidebar::render_left_column;
+use std::borrow::Cow;
 
 use crate::app::{
-    App, ArchiveFolderMenuAction, ArchiveMoveTarget, ArchiveTreeRow, ChatCacheKey, ChatSelection,
-    ConfirmKind, CopyTarget, InputBuffer, LeftBottomTab, MessageRole, ModalState, OutlineEntry,
-    OutlineMenuAction, PopupMenuKind, PopupMenuState, PromptKind, PromptModalState,
-    RightSidebarTab, SessionMenuAction, SettingsTab, SidebarSessionFilter, SidebarTreeRow,
-    SkillRepoGroup, SkillsFilterTab, SlashCommandSource, SlashPopupState, TodoMenuAction,
-    TodoVisualRowHit, TokenStatsTab, TopConfigItem, compute_skill_repo_groups,
+    App, ArchiveTreeRow, ChatCacheKey, ChatSelection, ConfirmKind, CopyTarget, HitLayer,
+    LeftBottomTab, MessageRole, ModalState, OutlineEntry, PanelZone, PopupMenuKind, PopupMenuState,
+    PromptModalState, RightSidebarTab, SettingsTab, SidebarSessionFilter, SidebarTreeRow,
+    SkillsFilterTab, SlashCommandSource, SlashPopupState, TodoVisualRowHit, TokenStatsTab,
+    TopConfigItem, UiHitAction, compute_skill_repo_groups,
 };
 use crate::sessions::{
     CategorizedSkillEntry, LiveStepState, ModelTokenSummary, RightFileKind, SessionTokenSummary,
@@ -26,7 +26,7 @@ use crate::sessions::{
 use crate::theme::{FONT_OPTIONS, FONT_SIZE_OPTIONS, Theme, ThemePreset};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
@@ -69,30 +69,20 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         frame.render_widget(root_block, area);
     }
 
-    if area.height >= 16 {
-        let vertical = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(3), // Top box with "AntiGravity"
-                Constraint::Min(10),   // Main 3-column body
-                Constraint::Length(1), // Bottom footer row with Gregorian + Lunar date
-            ])
-            .split(area);
-
-        render_top_brand_box(frame, app, vertical[0]);
-        render_body(frame, app, vertical[1], &mut paper);
-        render_bottom_date_bar(frame, app, vertical[2]);
+    let constraints: &[Constraint] = if area.height >= 16 {
+        &[
+            Constraint::Length(3),
+            Constraint::Min(10),
+            Constraint::Length(1),
+        ]
     } else {
-        let vertical = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(3), // Top box with "AntiGravity"
-                Constraint::Min(10),   // Main 3-column body
-            ])
-            .split(area);
-
-        render_top_brand_box(frame, app, vertical[0]);
-        render_body(frame, app, vertical[1], &mut paper);
+        &[Constraint::Length(3), Constraint::Min(10)]
+    };
+    let rows = Layout::vertical(constraints).split(area);
+    render_top_brand_box(frame, app, rows[0]);
+    render_body(frame, app, rows[1], &mut paper);
+    if rows.len() == 3 {
+        render_bottom_date_bar(frame, app, rows[2]);
     }
 
     if paper.textured {
@@ -107,7 +97,6 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
     render_slash_command_popup(frame, app);
     render_modal(frame, app, area);
-    app.hits.rebuild_registry();
     sync_host_modal_overlay(app);
 
     if let Some(orig) = saved_theme {
@@ -123,7 +112,6 @@ fn panel_border_type(app: &App) -> BorderType {
         BorderType::Rounded
     }
 }
-
 #[inline]
 fn optional_panel_style(app: &App, bg: Color) -> Style {
     if app.is_aged_paper_textured() {
@@ -132,11 +120,10 @@ fn optional_panel_style(app: &App, bg: Color) -> Style {
         Style::default().bg(bg)
     }
 }
-
 #[inline]
 fn panel_border_style(app: &App, primary_panel: bool) -> Style {
     if primary_panel && app.is_aged_paper_theme() {
-        Style::default().fg(app.theme.border_accent)
+        sty(app.theme.border_accent)
     } else {
         app.theme.border_style()
     }
@@ -146,125 +133,96 @@ fn render_bottom_date_bar(frame: &mut Frame, app: &mut App, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let textured = app.is_aged_paper_textured();
-    let bg = app.theme.bg_base;
-    let apply_bg = |st: Style| if textured { st } else { st.bg(bg) };
-    let base_style = apply_bg(Style::default().fg(app.theme.fg_secondary));
-    let sep_style = apply_bg(Style::default().fg(app.theme.border_dim));
-
-    let full_date = now_local_gregorian_and_lunar();
-    let (cpu_text, cpu_color) = match app.sys_cpu_pct {
-        Some(pct) => {
-            let fg = if pct >= 88.0 {
-                app.theme.accent_red
-            } else if pct >= 70.0 {
-                app.theme.accent_amber
-            } else {
-                app.theme.fg_secondary
-            };
-            (format!("CPU {pct:.1}%"), fg)
+    let (t, textured) = (app.theme, app.is_aged_paper_textured());
+    let obg = |st| opt_bg(st, t.bg_base, textured);
+    let (base_st, sep_st, blank_st) = (
+        obg(sty(t.fg_secondary)),
+        obg(sty(t.border_dim)),
+        obg(Style::default()),
+    );
+    let thresh_fg = |v: f64, hi: f64, mid: f64| {
+        if v >= hi {
+            t.accent_red
+        } else if v >= mid {
+            t.accent_amber
+        } else {
+            t.fg_secondary
         }
-        None => ("CPU --.-%".to_string(), app.theme.fg_secondary),
     };
-    let (mem_text, mem_color) = match app.sys_mem {
-        Some(m) => {
-            let fg = if m.percent >= 90.0 {
-                app.theme.accent_red
-            } else if m.percent >= 75.0 {
-                app.theme.accent_amber
-            } else {
-                app.theme.fg_secondary
-            };
+    let (cpu_txt, cpu_fg) = app
+        .sys_cpu_pct
+        .map_or(("CPU --.-%".into(), t.fg_secondary), |p| {
+            (format!("CPU {p:.1}%"), thresh_fg(p, 88.0, 70.0))
+        });
+    let (mem_txt, mem_fg) = app
+        .sys_mem
+        .map_or(("内存 --/--G".into(), t.fg_secondary), |m| {
             (
                 format!(
                     "内存 {:.1}/{:.1}G ({:.0}%)",
                     m.used_gib, m.total_gib, m.percent
                 ),
-                fg,
+                thresh_fg(m.percent, 90.0, 75.0),
             )
-        }
-        None => ("内存 --/--G".to_string(), app.theme.fg_secondary),
-    };
-
+        });
     let raw_spans = vec![
-        Span::styled(full_date, base_style),
-        Span::styled(" | ", sep_style),
-        Span::styled(cpu_text, apply_bg(Style::default().fg(cpu_color))),
-        Span::styled(" | ", sep_style),
-        Span::styled(mem_text, apply_bg(Style::default().fg(mem_color))),
+        Span::styled(now_local_gregorian_and_lunar(), base_st),
+        Span::styled(" | ", sep_st),
+        Span::styled(cpu_txt, obg(sty(cpu_fg))),
+        Span::styled(" | ", sep_st),
+        Span::styled(mem_txt, obg(sty(mem_fg))),
     ];
 
-    let total_w = area.width as usize;
-    let settings_lbl = " \u{F013} ";
+    let (total_w, settings_lbl) = (area.width as usize, " \u{F013} ");
     let settings_w = settings_lbl.width();
     let show_settings = total_w >= settings_w + 3;
-    let right_account = app
+    let right_acct = app
         .logged_in_account
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty() && area.width >= 32)
-        .map(|acct| {
-            let max_acct_w = (total_w / 2).saturating_sub(settings_w + 1).max(12);
-            truncate_str(acct, max_acct_w)
-        });
+        .map(|a| truncate_str(a, (total_w / 2).saturating_sub(settings_w + 1).max(12)));
+    let right_w = right_acct.as_ref().map_or(0, |a| a.width() + 1)
+        + if show_settings { settings_w + 1 } else { 1 };
+    let mut clipped = truncate_spans(raw_spans, total_w.saturating_sub(right_w + 2));
+    let left_w: usize = clipped.iter().map(|s| s.content.width()).sum();
 
-    let acct_part_w = right_account.as_ref().map_or(0, |a| a.width() + 1);
-    let right_block_w = if show_settings {
-        acct_part_w + settings_w + 1
-    } else {
-        acct_part_w + 1
-    };
-    let max_left_w = total_w.saturating_sub(right_block_w + 2);
-    let mut clipped_spans = truncate_spans(raw_spans, max_left_w);
-    let left_w: usize = clipped_spans.iter().map(|s| s.content.width()).sum();
-
-    let mut spans = Vec::with_capacity(clipped_spans.len() + 8);
-    spans.push(Span::styled(" ", apply_bg(Style::default())));
-    spans.append(&mut clipped_spans);
-
-    let used = 1 + left_w + right_block_w;
-    if total_w >= used {
-        let gap = total_w - used;
-        if gap > 0 {
-            spans.push(Span::styled(" ".repeat(gap), apply_bg(Style::default())));
-        }
+    let mut spans = vec![Span::styled(" ", blank_st)];
+    spans.append(&mut clipped);
+    if total_w > 1 + left_w + right_w {
+        spans.push(Span::styled(
+            " ".repeat(total_w - 1 - left_w - right_w),
+            blank_st,
+        ));
     }
-    if let Some(acct) = right_account {
-        spans.push(Span::styled(acct, base_style));
+    if let Some(acct) = right_acct {
+        spans.push(Span::styled(acct, base_st));
         if show_settings {
-            spans.push(Span::styled(" ", apply_bg(Style::default())));
+            spans.push(Span::styled(" ", blank_st));
         }
     }
     if show_settings {
-        let settings_active = matches!(app.modal, ModalState::Settings { .. });
-        if settings_active {
-            let st = Style::default()
-                .fg(app.theme.bg_base)
-                .bg(app.theme.accent_brand)
-                .add_modifier(Modifier::BOLD);
-            spans.push(Span::styled(settings_lbl, st));
+        let st = if matches!(app.modal, ModalState::Settings { .. }) {
+            sty_bg_bold(t.bg_base, t.accent_brand)
         } else {
-            let label_st = apply_bg(
-                Style::default()
-                    .fg(app.theme.accent_amber)
-                    .add_modifier(Modifier::BOLD),
-            );
-            spans.push(Span::styled(settings_lbl, label_st));
-        }
-        spans.push(Span::styled(" ", apply_bg(Style::default())));
-        let settings_x = area.right().saturating_sub((settings_w + 1) as u16);
-        app.hits.settings_btn = Some(Rect {
-            x: settings_x,
-            y: area.y,
-            width: settings_w as u16,
-            height: 1,
-        });
+            obg(sty_bold(t.accent_amber))
+        };
+        spans.extend([Span::styled(settings_lbl, st), Span::styled(" ", blank_st)]);
+        app.hits.register(
+            HitLayer::Chrome,
+            Rect::new(
+                area.right().saturating_sub((settings_w + 1) as u16),
+                area.y,
+                settings_w as u16,
+                1,
+            ),
+            UiHitAction::OpenSettings,
+        );
     } else if !spans.is_empty() {
-        spans.push(Span::styled(" ", apply_bg(Style::default())));
+        spans.push(Span::styled(" ", blank_st));
     }
-
     frame.render_widget(
-        Paragraph::new(Line::from(spans)).style(optional_panel_style(app, bg)),
+        Paragraph::new(Line::from(spans)).style(optional_panel_style(app, t.bg_base)),
         area,
     );
 }
@@ -328,8 +286,6 @@ fn primary_panel_block<'a>(app: &App, title_line: Line<'a>, bg: Color) -> Block<
     panel_block(app, bg, true).title(title_line)
 }
 
-const SIDEBAR_SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
 fn render_border_tabs(
     frame: &mut Frame,
     area: Rect,
@@ -339,62 +295,45 @@ fn render_border_tabs(
     textured: bool,
 ) -> Vec<Rect> {
     let widths: Vec<u16> = titles.iter().map(|t| t.width() as u16).collect();
-    let div_w = 1u16;
-    let max_tabs_w = area.width.saturating_sub(4);
-    let natural_w: u16 =
-        widths.iter().sum::<u16>() + (titles.len().saturating_sub(1) as u16) * div_w;
-    let total_tabs_w = natural_w.min(max_tabs_w);
-    if area.width < 12 || total_tabs_w == 0 {
+    let natural_w: u16 = widths.iter().sum::<u16>() + titles.len().saturating_sub(1) as u16;
+    let total_w = natural_w.min(area.width.saturating_sub(4));
+    if area.width < 12 || total_w == 0 {
         return Vec::new();
     }
-
-    let tabs_x = area.x + 2;
-    let tabs_rect = Rect {
-        x: tabs_x,
-        y: area.y,
-        width: total_tabs_w,
-        height: 1,
+    let t = app.theme;
+    let (div_st, tab_st) = if textured {
+        (sty(t.border_dim), sty(t.fg_secondary))
+    } else {
+        (
+            sty_bg(t.border_dim, t.bg_panel),
+            sty_bg(t.fg_secondary, t.bg_surface),
+        )
     };
-    let mut div_st = Style::default().fg(app.theme.border_dim);
-    let mut tab_st = Style::default().fg(app.theme.fg_secondary);
-    if !textured {
-        div_st = div_st.bg(app.theme.bg_panel);
-        tab_st = tab_st.bg(app.theme.bg_surface);
-    }
     let lines: Vec<Line<'static>> = titles
         .iter()
-        .map(|t| Line::from((*t).to_string()))
+        .map(|s| Line::from((*s).to_string()))
         .collect();
     let tabs = Tabs::new(lines)
         .select(selected.min(titles.len().saturating_sub(1)))
         .padding("", "")
         .divider(Span::styled("│", div_st))
         .style(tab_st)
-        .highlight_style(
-            Style::default()
-                .fg(app.theme.bg_panel)
-                .bg(app.theme.accent_brand)
-                .add_modifier(Modifier::BOLD),
-        );
-    frame.render_widget(tabs, tabs_rect);
+        .highlight_style(sty_bg_bold(t.bg_panel, t.accent_brand));
+    let tabs_x = area.x + 2;
+    frame.render_widget(tabs, Rect::new(tabs_x, area.y, total_w, 1));
 
-    let right_limit = tabs_x + total_tabs_w;
-    let mut hit_rects = Vec::with_capacity(titles.len());
-    let mut cur_x = tabs_x;
-    for (idx, &w) in widths.iter().enumerate() {
-        if cur_x >= right_limit {
+    let limit = tabs_x + total_w;
+    let mut rects = Vec::with_capacity(titles.len());
+    let mut cx = tabs_x;
+    for (i, &w) in widths.iter().enumerate() {
+        if cx >= limit {
             break;
         }
-        let clipped_w = w.min(right_limit - cur_x);
-        hit_rects.push(Rect {
-            x: cur_x,
-            y: area.y,
-            width: clipped_w,
-            height: 1,
-        });
-        cur_x = cur_x.saturating_add(clipped_w + if idx + 1 < widths.len() { div_w } else { 0 });
+        let cw = w.min(limit - cx);
+        rects.push(Rect::new(cx, area.y, cw, 1));
+        cx = cx.saturating_add(cw + u16::from(i + 1 < widths.len()));
     }
-    hit_rects
+    rects
 }
 
 fn apply_aged_paper_scroll_pane(
@@ -404,22 +343,275 @@ fn apply_aged_paper_scroll_pane(
     scroll: usize,
 ) {
     if paper.textured && scroll > 0 {
-        let border_inner = Rect {
-            x: area.x.saturating_add(1),
-            y: area.y.saturating_add(1),
-            width: area.width.saturating_sub(2),
-            height: area.height.saturating_sub(2),
-        };
-        if border_inner.width > 0 && border_inner.height > 0 {
-            aged_paper::render_aged_paper_pane_scroll(
-                frame.buffer_mut(),
-                border_inner,
-                paper.viewport,
-                scroll,
-            );
-            paper.scroll_regions.push((border_inner, scroll));
+        apply_aged_paper_scroll_force(frame, area, paper, scroll);
+    }
+}
+
+fn apply_aged_paper_scroll_force(
+    frame: &mut Frame,
+    area: Rect,
+    paper: &mut PaperRenderContext,
+    scroll: usize,
+) {
+    if !paper.textured {
+        return;
+    }
+    let inner = Rect::new(
+        area.x.saturating_add(1),
+        area.y.saturating_add(1),
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+    );
+    if inner.width > 0 && inner.height > 0 {
+        aged_paper::render_aged_paper_pane_scroll(
+            frame.buffer_mut(),
+            inner,
+            paper.viewport,
+            scroll,
+        );
+        paper.scroll_regions.push((inner, scroll));
+    }
+}
+
+pub(super) const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+#[inline]
+pub(super) const fn sty(fg: Color) -> Style {
+    Style::new().fg(fg)
+}
+#[inline]
+pub(super) const fn sty_bg(fg: Color, bg: Color) -> Style {
+    Style::new().fg(fg).bg(bg)
+}
+#[inline]
+pub(super) const fn sty_bold(fg: Color) -> Style {
+    Style::new().fg(fg).add_modifier(Modifier::BOLD)
+}
+#[inline]
+pub(super) const fn sty_bg_bold(fg: Color, bg: Color) -> Style {
+    Style::new().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
+}
+#[inline]
+pub(super) fn sf(s: impl Into<Cow<'static, str>>, fg: Color) -> Span<'static> {
+    Span::styled(s.into(), sty(fg))
+}
+#[inline]
+pub(super) fn sfb(s: impl Into<Cow<'static, str>>, fg: Color) -> Span<'static> {
+    Span::styled(s.into(), sty_bold(fg))
+}
+#[inline]
+pub(super) fn sp(s: impl Into<Cow<'static, str>>, fg: Color, bg: Color) -> Span<'static> {
+    Span::styled(s.into(), sty_bg(fg, bg))
+}
+#[inline]
+pub(super) fn spb(s: impl Into<Cow<'static, str>>, fg: Color, bg: Color) -> Span<'static> {
+    Span::styled(s.into(), sty_bg_bold(fg, bg))
+}
+#[inline]
+pub(super) fn pad_sp(n: usize, bg: Color) -> Span<'static> {
+    Span::styled(" ".repeat(n), Style::new().bg(bg))
+}
+
+pub(super) fn clip_line_to_width(line: &Line<'static>, max_w: usize) -> Line<'static> {
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for span in &line.spans {
+        if used >= max_w {
+            break;
+        }
+        let rem = max_w - used;
+        let sw = span.content.width();
+        if sw <= rem {
+            out.push(span.clone());
+            used += sw;
+        } else {
+            out.push(Span::styled(truncate_str(&span.content, rem), span.style));
+            break;
         }
     }
+    Line::from(out)
+}
+
+pub(super) fn begin_frosted_modal_box(
+    buf: &mut Buffer,
+    hits: &mut crate::app::HitZones,
+    full_area: Rect,
+    area: Rect,
+    theme: Theme,
+) {
+    render_frosted_backdrop(buf, full_area, theme);
+    prepare_overlay_area(buf, area, theme.bg_panel);
+    hits.set_panel(PanelZone::ActiveFrostedModal, area);
+}
+
+pub(super) fn render_frosted_backdrop(buf: &mut Buffer, full_area: Rect, theme: Theme) {
+    let (bg_a, fg_a) = if theme.is_light { (70, 68) } else { (82, 78) };
+    let (x0, y0) = (full_area.x.max(buf.area.x), full_area.y.max(buf.area.y));
+    let (x1, y1) = (
+        full_area.right().min(buf.area.right()),
+        full_area.bottom().min(buf.area.bottom()),
+    );
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let cell = &mut buf[(x, y)];
+            cell.set_bg(blend_rgb(
+                color_to_rgb(cell.bg, theme.bg_base),
+                theme.scrim_rgb,
+                bg_a,
+            ));
+            cell.set_fg(blend_rgb(
+                color_to_rgb(cell.fg, theme.fg_secondary),
+                theme.scrim_fg_rgb,
+                fg_a,
+            ));
+            cell.modifier.remove(
+                Modifier::BOLD
+                    | Modifier::UNDERLINED
+                    | Modifier::SLOW_BLINK
+                    | Modifier::RAPID_BLINK
+                    | Modifier::REVERSED,
+            );
+            cell.modifier.insert(Modifier::DIM);
+        }
+    }
+}
+
+pub(super) fn prepare_overlay_area(buf: &mut Buffer, area: Rect, bg: Color) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let (y0, y1) = (area.y.max(buf.area.y), area.bottom().min(buf.area.bottom()));
+    let (x0, x1) = (area.x.max(buf.area.x), area.right().min(buf.area.right()));
+    for y in y0..y1 {
+        if x0 > buf.area.x && buf[(x0 - 1, y)].symbol().width() > 1 {
+            let st = buf[(x0 - 1, y)].style();
+            buf[(x0 - 1, y)].reset();
+            buf[(x0 - 1, y)].set_style(st);
+            buf[(x0 - 1, y)].set_symbol(" ");
+        }
+        if x1 > buf.area.x && x1 < buf.area.right() && buf[(x1 - 1, y)].symbol().width() > 1 {
+            let mut st = buf[(x1, y)].style();
+            let (r, g, b) = color_to_rgb(st.fg.unwrap_or(Color::Reset), bg);
+            st.fg = Some(Color::Rgb(r ^ 1, g, b));
+            buf[(x1, y)].reset();
+            buf[(x1, y)].set_style(st);
+            buf[(x1, y)].set_symbol(" ");
+        }
+        for x in x0..x1 {
+            let cell = &mut buf[(x, y)];
+            cell.reset();
+            cell.set_symbol(" ");
+            cell.set_bg(bg);
+        }
+    }
+}
+
+pub(super) fn render_hdiv(frame: &mut Frame, rect: Rect, theme: Theme) {
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            "─".repeat(rect.width as usize),
+            sty_bg(theme.border_dim, theme.bg_panel),
+        )),
+        rect,
+    );
+}
+
+pub(super) fn render_vertical_scrollbar(
+    frame: &mut Frame,
+    theme: Theme,
+    sb_area: Rect,
+    max_s: usize,
+    pos: usize,
+) {
+    let mut sb_state = ScrollbarState::new(max_s + 1).position(pos);
+    let sb = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(Some("│"))
+        .track_style(sty(theme.border_dim))
+        .thumb_symbol("┃")
+        .thumb_style(sty(theme.accent_brand));
+    frame.render_stateful_widget(sb, sb_area, &mut sb_state);
+}
+
+#[inline]
+pub(super) const fn opt_bg(st: Style, bg: Color, textured: bool) -> Style {
+    if textured { st } else { st.bg(bg) }
+}
+
+pub(super) struct SpanRun {
+    spans: Vec<Span<'static>>,
+    buf: String,
+    cur: Option<Style>,
+}
+impl SpanRun {
+    pub(super) fn new(prefix: Vec<Span<'static>>) -> Self {
+        Self {
+            spans: prefix,
+            buf: String::new(),
+            cur: None,
+        }
+    }
+    pub(super) fn push(&mut self, ch: char, st: Style) {
+        if self.cur != Some(st) {
+            if let Some(prev) = self.cur.take()
+                && !self.buf.is_empty()
+            {
+                self.spans
+                    .push(Span::styled(std::mem::take(&mut self.buf), prev));
+            }
+            self.cur = Some(st);
+        }
+        self.buf.push(ch);
+    }
+    pub(super) fn finish(mut self) -> Vec<Span<'static>> {
+        if let Some(prev) = self.cur
+            && !self.buf.is_empty()
+        {
+            self.spans.push(Span::styled(self.buf, prev));
+        }
+        self.spans
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_scrollable_pane<F>(
+    frame: &mut Frame,
+    theme: Theme,
+    area: Rect,
+    inner: Rect,
+    paper: &mut PaperRenderContext,
+    scroll: usize,
+    mut build: F,
+) -> (usize, usize, u16, Option<Rect>)
+where
+    F: FnMut(u16) -> Vec<Line<'static>>,
+{
+    let vis_h = inner.height as usize;
+    let mut lines = build(inner.width);
+    let has_sb = lines.len() > vis_h && vis_h > 0 && area.width >= 10;
+    let cw = if has_sb {
+        inner.width.saturating_sub(1).max(6)
+    } else {
+        inner.width
+    };
+    if has_sb {
+        lines = build(cw);
+    }
+    let max_s = lines.len().saturating_sub(vis_h);
+    let clamped = scroll.min(max_s);
+    apply_aged_paper_scroll_pane(frame, area, paper, clamped.min(u16::MAX as usize));
+    let end = (clamped + vis_h).min(lines.len());
+    frame.render_widget(
+        Paragraph::new(lines[clamped..end].to_vec()),
+        Rect::new(inner.x, inner.y, cw, inner.height),
+    );
+    let sb = has_sb.then(|| {
+        let r = Rect::new(area.right().saturating_sub(2), inner.y, 1, inner.height);
+        render_vertical_scrollbar(frame, theme, r, max_s, clamped);
+        r
+    });
+    (max_s, clamped, cw, sb)
 }
 
 fn render_panel_scrollbar(
@@ -430,640 +622,452 @@ fn render_panel_scrollbar(
     max_s: usize,
     pos: usize,
 ) -> Rect {
-    let sb_area = Rect {
-        x: area.right().saturating_sub(2),
-        y: inner.y,
-        width: 1,
-        height: inner.height,
-    };
-    let mut sb_state = ScrollbarState::new(max_s + 1).position(pos);
-    let sb = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-        .begin_symbol(None)
-        .end_symbol(None)
-        .track_symbol(Some("│"))
-        .track_style(Style::default().fg(app.theme.border_dim))
-        .thumb_symbol("┃")
-        .thumb_style(Style::default().fg(app.theme.accent_brand));
-    frame.render_stateful_widget(sb, sb_area, &mut sb_state);
+    let sb_area = Rect::new(area.right().saturating_sub(2), inner.y, 1, inner.height);
+    render_vertical_scrollbar(frame, app.theme, sb_area, max_s, pos);
     sb_area
 }
 
 /// Top box with `AntiGravity` on the left and `[ CLI ]` `[ 󰖰 ]` `[ 󰖯 ]`/`[ 󰖲 ]` `[ 󰖭 ]` buttons on the right.
 fn render_top_brand_box(frame: &mut Frame, app: &mut App, area: Rect) {
-    let textured = app.is_aged_paper_textured();
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(panel_border_type(app))
-        .border_style(panel_border_style(app, true))
-        .padding(Padding::horizontal(1))
-        .style(optional_panel_style(app, app.theme.bg_panel));
+    let (t, textured) = (app.theme, app.is_aged_paper_textured());
+    let block = panel_block(app, t.bg_panel, true);
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
 
-    if inner.width > 0 && inner.height > 0 {
-        let brand = "AntiGravity";
-        let brand_w = (brand.width() as u16).min(inner.width);
-        let brand_rect = Rect {
-            x: inner.x,
-            y: inner.y,
-            width: brand_w,
-            height: 1,
-        };
-        let title = Line::from(Span::styled(
+    let brand = "AntiGravity";
+    let brand_w = (brand.width() as u16).min(inner.width);
+    frame.render_widget(
+        Paragraph::new(Line::from(sfb(
             truncate_str(brand, inner.width as usize),
-            Style::default()
-                .fg(app.theme.accent_brand)
-                .add_modifier(Modifier::BOLD),
-        ));
-        frame.render_widget(Paragraph::new(title), brand_rect);
+            t.accent_brand,
+        ))),
+        Rect::new(inner.x, inner.y, brand_w, 1),
+    );
 
-        let cli_lbl = "[ CLI ]";
-        let min_inner = " \u{F05B0} ";
-        let min_lbl = "[ \u{F05B0} ]";
-        let max_inner = if app.window_maximized {
-            " \u{F05B2} "
+    let max_lbl = if app.window_maximized {
+        " \u{F05B2} "
+    } else {
+        " \u{F05AF} "
+    };
+    let quit_on = matches!(app.modal, ModalState::Confirm(ConfirmKind::Quit));
+    #[rustfmt::skip]
+    let buttons = [
+        (" CLI ", t.accent_amber, t.accent_brand, false, 2u16, UiHitAction::OpenCli),
+        (" \u{F05B0} ", t.accent_soft, t.accent_soft, false, 1, UiHitAction::WindowMinimize),
+        (max_lbl, t.accent_soft, t.accent_soft, false, 1, UiHitAction::WindowToggleMaximize),
+        (" \u{F05AD} ", t.accent_soft, t.accent_red, quit_on, 0, UiHitAction::OpenQuitConfirm),
+    ];
+    let total_w: u16 = buttons
+        .iter()
+        .map(|(l, .., gap, _)| l.width() as u16 + 2 + gap)
+        .sum();
+    if inner.width < brand_w + total_w + 2 {
+        return;
+    }
+    let mut rx = inner.right();
+    for (lbl, fg, act_bg, active, gap_after, act) in buttons.into_iter().rev() {
+        let w = lbl.width() as u16 + 2;
+        rx -= w;
+        let r = Rect::new(rx, inner.y, w, 1);
+        let line = if active {
+            Line::from(spb(format!("[{lbl}]"), t.bg_base, act_bg))
         } else {
-            " \u{F05AF} "
+            let br = opt_bg(sty(t.border_dim), t.bg_panel, textured);
+            Line::from(vec![
+                Span::styled("[", br),
+                Span::styled(lbl.to_string(), opt_bg(sty_bold(fg), t.bg_panel, textured)),
+                Span::styled("]", br),
+            ])
         };
-        let max_lbl = format!("[{max_inner}]");
-        let quit_inner = " \u{F05AD} ";
-        let quit_lbl = "[ \u{F05AD} ]";
-        let cli_w = cli_lbl.width() as u16;
-        let min_w = min_lbl.width() as u16;
-        let max_w = max_lbl.width() as u16;
-        let quit_w = quit_lbl.width() as u16;
-        if inner.width >= brand_w + cli_w + min_w + max_w + quit_w + 6 {
-            let quit_x = inner.right().saturating_sub(quit_w);
-            let max_x = quit_x.saturating_sub(1 + max_w);
-            let min_x = max_x.saturating_sub(1 + min_w);
-            let cli_x = min_x.saturating_sub(2 + cli_w);
-            let cli_rect = Rect {
-                x: cli_x,
-                y: inner.y,
-                width: cli_w,
-                height: 1,
-            };
-            let min_rect = Rect {
-                x: min_x,
-                y: inner.y,
-                width: min_w,
-                height: 1,
-            };
-            let max_rect = Rect {
-                x: max_x,
-                y: inner.y,
-                width: max_w,
-                height: 1,
-            };
-            let quit_rect = Rect {
-                x: quit_x,
-                y: inner.y,
-                width: quit_w,
-                height: 1,
-            };
-
-            let quit_active = matches!(app.modal, ModalState::Confirm(ConfirmKind::Quit));
-            let make_pill = |inner_label: &str,
-                             accent_fg: Color,
-                             active_bg: Color,
-                             active: bool|
-             -> Line<'static> {
-                if active {
-                    let st = Style::default()
-                        .fg(app.theme.bg_base)
-                        .bg(active_bg)
-                        .add_modifier(Modifier::BOLD);
-                    Line::from(Span::styled(format!("[{inner_label}]"), st))
-                } else {
-                    let mut bracket_st = Style::default().fg(app.theme.border_dim);
-                    let mut label_st = Style::default().fg(accent_fg).add_modifier(Modifier::BOLD);
-                    if !textured {
-                        bracket_st = bracket_st.bg(app.theme.bg_panel);
-                        label_st = label_st.bg(app.theme.bg_panel);
-                    }
-                    Line::from(vec![
-                        Span::styled("[", bracket_st),
-                        Span::styled(inner_label.to_string(), label_st),
-                        Span::styled("]", bracket_st),
-                    ])
-                }
-            };
-
-            frame.render_widget(
-                Paragraph::new(make_pill(
-                    " CLI ",
-                    app.theme.accent_amber,
-                    app.theme.accent_brand,
-                    false,
-                )),
-                cli_rect,
-            );
-            frame.render_widget(
-                Paragraph::new(make_pill(
-                    min_inner,
-                    app.theme.accent_soft,
-                    app.theme.accent_soft,
-                    false,
-                )),
-                min_rect,
-            );
-            frame.render_widget(
-                Paragraph::new(make_pill(
-                    max_inner,
-                    app.theme.accent_soft,
-                    app.theme.accent_soft,
-                    false,
-                )),
-                max_rect,
-            );
-            frame.render_widget(
-                Paragraph::new(make_pill(
-                    quit_inner,
-                    app.theme.accent_soft,
-                    app.theme.accent_red,
-                    quit_active,
-                )),
-                quit_rect,
-            );
-            app.hits.cli_btn = Some(cli_rect);
-            app.hits.minimize_btn = Some(min_rect);
-            app.hits.maximize_btn = Some(max_rect);
-            app.hits.quit_btn = Some(quit_rect);
-        }
+        frame.render_widget(Paragraph::new(line), r);
+        app.hits.register(HitLayer::Chrome, r, act);
+        rx = rx.saturating_sub(gap_after);
     }
 }
 
 const LEFT_SIDEBAR_WIDTH: u16 = 38;
 const RIGHT_SIDEBAR_WIDTH: u16 = 40;
 
-/// Renders the 3-column body with fixed-width sidebars so widening the window expands only the center column.
 fn render_body(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut PaperRenderContext) {
-    if area.width < 70 {
-        let bottom_h = bottom_panel_height(app, area.width, area.height);
-        render_center_column(frame, app, area, bottom_h, paper);
-        return;
-    }
-
-    if area.width < 105 {
-        let left_w = 34u16.min(area.width / 3);
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(left_w), Constraint::Min(30)])
-            .split(area);
-        let bottom_h = bottom_panel_height(app, cols[0].width, area.height);
-        render_left_column(frame, app, cols[0], bottom_h, paper);
-        render_center_column(frame, app, cols[1], bottom_h, paper);
-        return;
-    }
-
-    let (left_w, right_w) = if area.width < 120 {
-        (34u16, 36u16)
-    } else {
-        (LEFT_SIDEBAR_WIDTH, RIGHT_SIDEBAR_WIDTH)
-    };
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Length(left_w),
-            Constraint::Min(35),
-            Constraint::Length(right_w),
-        ])
-        .split(area);
-
-    let bottom_h = bottom_panel_height(app, cols[0].width, area.height);
-    render_left_column(frame, app, cols[0], bottom_h, paper);
-    render_center_column(frame, app, cols[1], bottom_h, paper);
-    render_right_column(frame, app, cols[2], paper);
-}
-
-/// Shared height for the left-bottom `TODO` card and center-bottom composer box so
-/// their horizontal borders align cleanly across columns.
-fn bottom_panel_height(_app: &App, _left_col_width: u16, column_height: u16) -> u16 {
-    if column_height < 18 {
+    let bh = if area.height < 18 {
         6
-    } else if column_height < 26 {
+    } else if area.height < 26 {
         7
     } else {
         9
+    };
+    if area.width < 70 {
+        return render_center_column(frame, app, area, bh, paper);
     }
+    if area.width < 105 {
+        let cols = Layout::horizontal([
+            Constraint::Length(34u16.min(area.width / 3)),
+            Constraint::Min(30),
+        ])
+        .split(area);
+        render_left_column(frame, app, cols[0], bh, paper);
+        return render_center_column(frame, app, cols[1], bh, paper);
+    }
+    let (lw, rw) = if area.width < 120 {
+        (34, 36)
+    } else {
+        (LEFT_SIDEBAR_WIDTH, RIGHT_SIDEBAR_WIDTH)
+    };
+    let cols = Layout::horizontal([
+        Constraint::Length(lw),
+        Constraint::Min(35),
+        Constraint::Length(rw),
+    ])
+    .split(area);
+    render_left_column(frame, app, cols[0], bh, paper);
+    render_center_column(frame, app, cols[1], bh, paper);
+    render_right_column(frame, app, cols[2], paper);
 }
 
 fn rgb_to_hex(rgb: (u8, u8, u8)) -> String {
     format!("#{:02X}{:02X}{:02X}", rgb.0, rgb.1, rgb.2)
 }
 
-/// Syncs active frosted modal bounds & panel/scrim colors to the Wayland GTK host (`macos_shell.py`)
-/// so Cairo masks the 90°-cornered VTE `bg_panel` plate into a smooth anti-aliased rounded card.
 fn sync_host_modal_overlay(app: &mut App) {
     let legacy_path =
         std::env::var_os("RATATUI_ANTICLI_MODAL_STATE_FILE").filter(|v| !v.is_empty());
     if app.host_ipc.is_none() && legacy_path.is_none() {
         return;
     }
-    let val = if let Some(area) = app.hits.active_frosted_modal_rect {
-        let base_rgb = color_to_rgb(app.theme.bg_base, app.theme.bg_base);
-        let scrim_alpha = if app.theme.is_light { 70 } else { 82 };
+    let val = if let Some(area) = app.hits.panel(PanelZone::ActiveFrostedModal) {
+        let t = app.theme;
+        let base_rgb = color_to_rgb(t.bg_base, t.bg_base);
         let scrim_canvas = color_to_rgb(
-            blend_rgb(base_rgb, app.theme.scrim_rgb, scrim_alpha),
-            app.theme.bg_base,
+            blend_rgb(base_rgb, t.scrim_rgb, if t.is_light { 70 } else { 82 }),
+            t.bg_base,
         );
-        let panel_rgb = color_to_rgb(app.theme.bg_panel, app.theme.bg_base);
-        let border_rgb = color_to_rgb(app.theme.border_dim, app.theme.bg_base);
         serde_json::json!({
-            "active": true,
-            "col": area.x,
-            "row": area.y,
-            "cols": area.width,
-            "rows": area.height,
-            "panel_hex": rgb_to_hex(panel_rgb),
+            "active": true, "col": area.x, "row": area.y, "cols": area.width, "rows": area.height,
+            "panel_hex": rgb_to_hex(color_to_rgb(t.bg_panel, t.bg_base)),
             "scrim_hex": rgb_to_hex(scrim_canvas),
-            "border_hex": rgb_to_hex(border_rgb),
-            "is_light": app.theme.is_light,
+            "border_hex": rgb_to_hex(color_to_rgb(t.border_dim, t.bg_base)),
+            "is_light": t.is_light,
         })
     } else {
         serde_json::json!({"active": false})
     };
     let payload = val.to_string();
-
     if app.last_synced_modal_overlay == payload {
         return;
     }
-    if let Some(ipc) = &app.host_ipc
-        && ipc.send_modal_overlay_json(&val)
+    if app
+        .host_ipc
+        .as_ref()
+        .is_some_and(|ipc| ipc.send_modal_overlay_json(&val))
     {
         app.last_synced_modal_overlay = payload;
-        return;
-    }
-    if let Some(path) = legacy_path {
-        let target = std::path::PathBuf::from(path);
-        if crate::sessions::atomic_write_bytes(&target, payload.as_bytes()).is_ok() {
-            app.last_synced_modal_overlay = payload;
-        }
+    } else if let Some(p) = legacy_path
+        && crate::sessions::atomic_write_bytes(&std::path::PathBuf::from(p), payload.as_bytes())
+            .is_ok()
+    {
+        app.last_synced_modal_overlay = payload;
     }
 }
 
 fn color_to_rgb(c: Color, fallback: Color) -> (u8, u8, u8) {
-    match c {
-        Color::Rgb(r, g, b) => (r, g, b),
-        _ => match fallback {
-            Color::Rgb(r, g, b) => (r, g, b),
-            _ => (18, 19, 24),
-        },
+    match (c, fallback) {
+        (Color::Rgb(r, g, b), _) | (_, Color::Rgb(r, g, b)) => (r, g, b),
+        _ => (18, 19, 24),
     }
 }
 
 fn blend_rgb(src: (u8, u8, u8), dst: (u8, u8, u8), dst_weight_pct: u16) -> Color {
     let w = dst_weight_pct.min(100);
-    let inv = 100 - w;
-    let r = ((u16::from(src.0) * inv + u16::from(dst.0) * w) / 100) as u8;
-    let g = ((u16::from(src.1) * inv + u16::from(dst.1) * w) / 100) as u8;
-    let b = ((u16::from(src.2) * inv + u16::from(dst.2) * w) / 100) as u8;
-    Color::Rgb(r, g, b)
+    let mix = |s: u8, d: u8| ((u16::from(s) * (100 - w) + u16::from(d) * w) / 100) as u8;
+    Color::Rgb(mix(src.0, dst.0), mix(src.1, dst.1), mix(src.2, dst.2))
 }
 
 fn truncate_str(s: &str, max_w: usize) -> String {
     crate::text::truncate_to_display_width(s, max_w)
 }
-
 fn pad_or_truncate(s: &str, target_w: usize) -> String {
     crate::text::pad_or_truncate_width(s, target_w)
 }
-
 fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
-    let w = width.min(area.width.saturating_sub(2)).max(20);
-    let h = height.min(area.height.saturating_sub(2)).max(5);
-    let x = area.x + (area.width.saturating_sub(w)) / 2;
-    let y = area.y + (area.height.saturating_sub(h)) / 2;
-    Rect {
-        x,
-        y,
-        width: w,
-        height: h,
-    }
+    let (w, h) = (
+        width.min(area.width.saturating_sub(2)).max(20),
+        height.min(area.height.saturating_sub(2)).max(5),
+    );
+    Rect::new(
+        area.x + area.width.saturating_sub(w) / 2,
+        area.y + area.height.saturating_sub(h) / 2,
+        w,
+        h,
+    )
 }
-
-fn quota_text_color(formatted: &str, theme: &crate::theme::Theme) -> Color {
-    let Some(pct_str) = formatted.split('%').next() else {
-        return theme.fg_muted;
-    };
-    let Ok(pct) = pct_str.trim().parse::<f64>() else {
-        return theme.fg_muted;
-    };
-    if pct >= 50.0 {
-        theme.accent_green
-    } else if pct >= 20.0 {
-        theme.accent_amber
-    } else {
-        theme.accent_red
+fn quota_text_color(formatted: &str, t: &crate::theme::Theme) -> Color {
+    match formatted
+        .split('%')
+        .next()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+    {
+        Some(p) if p >= 50.0 => t.accent_green,
+        Some(p) if p >= 20.0 => t.accent_amber,
+        Some(_) => t.accent_red,
+        None => t.fg_muted,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::{ChatMessage, SettingsTab};
+    use crate::theme::ThemePreset;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
-    fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {
+    struct MiniUiRig {
+        term: Terminal<TestBackend>,
+        app: App,
+    }
+
+    impl MiniUiRig {
+        fn sized(w: u16, h: u16) -> Self {
+            Self {
+                term: Terminal::new(TestBackend::new(w, h)).expect("test terminal"),
+                app: App::new_hermetic(),
+            }
+        }
+        fn draw(&mut self) {
+            self.term
+                .draw(|f| render(f, &mut self.app))
+                .expect("draw succeeds");
+        }
+        fn buf(&self) -> &ratatui::buffer::Buffer {
+            self.term.backend().buffer()
+        }
+        fn row(&self, y: u16) -> String {
+            row_text(self.buf(), y)
+        }
+        fn text(&self) -> String {
+            buffer_text(self.buf())
+        }
+        fn panel(&self, zone: PanelZone) -> Rect {
+            self.app.hits.panel(zone).expect("panel zone")
+        }
+        fn rect_for(&self, action: UiHitAction) -> Rect {
+            self.app.hits.rect_for(action).expect("hit action")
+        }
+    }
+
+    fn ui_msg(role: MessageRole, ts: &str, content: &str) -> ChatMessage {
+        ChatMessage {
+            role,
+            timestamp: ts.into(),
+            thinking: None,
+            content: content.into(),
+        }
+    }
+
+    fn row_slice(buf: &ratatui::buffer::Buffer, x0: u16, x1: u16, y: u16) -> String {
         let mut out = String::new();
-        let mut skip_next = false;
-        for cell in buf.content() {
-            if skip_next {
-                skip_next = false;
+        let mut skip = false;
+        for x in x0..x1.min(buf.area.width) {
+            if skip {
+                skip = false;
                 continue;
             }
-            let sym = cell.symbol();
+            let sym = buf[(x, y)].symbol();
             out.push_str(sym);
             if sym.width() > 1 {
-                skip_next = true;
+                skip = true;
             }
         }
         out
     }
 
     fn row_text(buf: &ratatui::buffer::Buffer, y: u16) -> String {
-        let mut out = String::new();
-        let mut skip_next = false;
-        for x in 0..buf.area.width {
-            if skip_next {
-                skip_next = false;
-                continue;
-            }
-            let sym = buf[(x, y)].symbol();
-            out.push_str(sym);
-            if sym.width() > 1 {
-                skip_next = true;
-            }
-        }
-        out
+        row_slice(buf, 0, buf.area.width, y)
+    }
+
+    fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {
+        (0..buf.area.height)
+            .map(|y| row_text(buf, y))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     #[test]
     fn renders_workspace_tree_no_gray_input_bg_and_blinking_underline() {
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.messages.clear();
-        app.workspace_path = "/tmp/demo-ws".to_string();
-        app.note_user_input(); // Force blink phase visible
+        let mut rig = MiniUiRig::sized(160, 42);
+        rig.app.messages.clear();
+        rig.app.workspace_path = "/tmp/demo-ws".to_string();
+        rig.app.note_user_input();
+        rig.draw();
 
-        terminal
-            .draw(|frame| render(frame, &mut app))
-            .expect("draw succeeds");
+        let full_text = rig.text();
+        assert!(full_text.contains("▾ ") && (full_text.contains("├─") || full_text.contains("└─")));
 
-        let buf = terminal.backend().buffer();
-        let full_text = buffer_text(buf);
-
-        // 1. Workspace tree connectors & workspace group header appear in left sidebar
-        assert!(full_text.contains("▾ "));
-        assert!(full_text.contains("├─") || full_text.contains("└─"));
-
-        // 2. Left-bottom `TODO` and center-bottom composer outer box align at the same top & bottom y above bottom date row
+        let buf = rig.buf();
         let todo_top_y = (3..41u16)
-            .find(|&y| buf[(0, y)].symbol() == "╭" && row_text(buf, y).contains("TODO"))
+            .find(|&y| buf[(0, y)].symbol() == "╭" && rig.row(y).contains("TODO"))
             .expect("TODO top border");
         assert_eq!(todo_top_y, 32);
-        assert_eq!(buf[(38, todo_top_y)].symbol(), "╭");
-        assert_eq!(buf[(0, 40)].symbol(), "╰");
-        assert_eq!(buf[(38, 40)].symbol(), "╰");
-
-        // 3. Single-card input editor & status row sit on unified bg_panel (NO gray bg_surface fill)
-        let input_y = todo_top_y + 1;
-        assert_eq!(buf[(50, input_y)].bg, app.theme.bg_panel);
-        assert_ne!(buf[(50, input_y)].bg, app.theme.bg_surface);
-        assert_eq!(buf[(50, 39)].bg, app.theme.bg_panel);
-
-        // 4. Visible blinking underline glyph '▁' appears in empty input box right after '❯ '
-        assert!(row_text(buf, input_y).contains("❯ ▁"));
-
-        // 5. Status row has context bar before 5h余 / 周余 and NO Token
-        let status_row = row_text(buf, 39);
-        let pct_idx = status_row.find("%").expect("context percentage before 5h");
-        let h5_idx = status_row.find("5h余：").expect("5h quota");
-        assert!(pct_idx < h5_idx && status_row.contains("周余:"));
-        assert!(status_row.contains('█') || status_row.contains('░'));
-        assert!(!status_row.contains("Token"));
-
-        // 6. Bottom-left footer row (y = 41) displays Gregorian + Chinese Lunar date
-        let footer = row_text(buf, 41);
-        assert!(
-            footer.contains("农历") && footer.contains("周"),
-            "footer={footer}"
+        assert_eq!(
+            (
+                buf[(38, todo_top_y)].symbol(),
+                buf[(0, 40)].symbol(),
+                buf[(38, 40)].symbol()
+            ),
+            ("╭", "╰", "╰")
         );
+
+        let input_y = todo_top_y + 1;
+        assert_eq!(buf[(50, input_y)].bg, rig.app.theme.bg_panel);
+        assert_ne!(buf[(50, input_y)].bg, rig.app.theme.bg_surface);
+        assert_eq!(buf[(50, 39)].bg, rig.app.theme.bg_panel);
+        assert!(rig.row(input_y).contains("❯ ▁"));
+
+        let status_row = rig.row(39);
+        assert!(status_row.find('%').unwrap() < status_row.find("5h余：").unwrap());
+        assert!(status_row.contains("周余:") && !status_row.contains("Token"));
+        assert!(status_row.contains('█') || status_row.contains('░'));
+        assert!(rig.row(41).contains("农历") && rig.row(41).contains("周"));
     }
 
     #[test]
     fn renders_full_date_and_time_after_you_and_antigravity_badges() {
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.demo_anim = false;
-        app.transcript_pending = false;
-        app.messages = vec![
-            crate::app::ChatMessage {
-                role: MessageRole::User,
-                timestamp: "2026-11-13 20:05:10".into(),
-                thinking: None,
-                content: "测试用户消息".into(),
-            },
-            crate::app::ChatMessage {
-                role: MessageRole::Assistant,
-                timestamp: "2026-11-13 20:05:18".into(),
-                thinking: None,
-                content: "测试助手回复".into(),
-            },
+        let mut rig = MiniUiRig::sized(160, 42);
+        rig.app.messages = vec![
+            ui_msg(MessageRole::User, "2026-11-13 20:05:10", "测试用户消息"),
+            ui_msg(
+                MessageRole::Assistant,
+                "2026-11-13 20:05:18",
+                "测试助手回复",
+            ),
         ];
+        rig.draw();
 
-        terminal
-            .draw(|frame| render(frame, &mut app))
-            .expect("draw succeeds");
-
-        let full_text = buffer_text(terminal.backend().buffer());
+        let full_text = rig.text();
+        assert!(full_text.contains('▀') || full_text.contains('▄') || full_text.contains('█'));
+        assert!(!full_text.contains("YOU") && !full_text.contains("ANTIGRAVITY"));
         assert!(
-            full_text.contains('▀') || full_text.contains('▄') || full_text.contains('█'),
-            "expected half-block pixel avatar glyphs in chat headers"
+            full_text.contains("2026-11-13 20:05:10") && full_text.contains("2026-11-13 20:05:18")
         );
-        assert!(
-            !full_text.contains("YOU") && !full_text.contains("ANTIGRAVITY"),
-            "chat headers should replace YOU/ANTIGRAVITY text badges with pixel avatars"
-        );
-        assert!(
-            full_text.contains("2026-11-13 20:05:10"),
-            "missing user YYYY-MM-DD HH:MM:SS timestamp beside pixel avatar"
-        );
-        assert!(
-            full_text.contains("2026-11-13 20:05:18"),
-            "missing assistant YYYY-MM-DD HH:MM:SS timestamp beside pixel avatar"
-        );
-        assert!(!full_text.contains("复制全文"));
-        assert!(
-            full_text.matches("[⧉ ]").count() >= 2,
-            "expected icon-only copy button [⧉ ] after both user and assistant timestamps: {full_text}"
-        );
+        assert!(!full_text.contains("复制全文") && full_text.matches("[⧉ ]").count() >= 2);
     }
 
     #[test]
     fn renders_modals_and_narrow_terminal_gracefully() {
-        let backend = TestBackend::new(140, 36);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-
-        app.open_model_picker();
-        terminal
-            .draw(|frame| render(frame, &mut app))
-            .expect("model picker draw");
-        let picker_txt = buffer_text(terminal.backend().buffer());
+        let mut rig = MiniUiRig::sized(140, 36);
+        rig.app.open_model_picker();
+        rig.draw();
+        let picker_txt = rig.text();
         assert!(picker_txt.contains("切换模型与挡位"));
         assert!(picker_txt.contains("[High]") || picker_txt.contains("[Medium]"));
-        assert!(!app.hits.model_tier_pills.is_empty());
+        assert!(
+            rig.app
+                .hits
+                .registry
+                .iter()
+                .any(|e| matches!(e.action, UiHitAction::ModelTierPill(_, _)))
+        );
 
-        app.open_workspace_context_menu(
+        rig.app.open_workspace_context_menu(
             "/mnt/mydata/Antigravity".into(),
             "Antigravity".into(),
             6,
             5,
         );
-        terminal
-            .draw(|frame| render(frame, &mut app))
-            .expect("workspace context menu draw");
-        let ws_menu_txt = buffer_text(terminal.backend().buffer());
-        assert!(ws_menu_txt.contains("新增会话"));
-        assert!(ws_menu_txt.contains("打开对应目录"));
+        rig.draw();
+        let ws_menu_txt = rig.text();
+        assert!(ws_menu_txt.contains("新增会话") && ws_menu_txt.contains("打开对应目录"));
 
-        let narrow = TestBackend::new(50, 18);
-        let mut narrow_term = Terminal::new(narrow).expect("narrow terminal");
-        app.close_modal();
-        narrow_term
-            .draw(|frame| render(frame, &mut app))
-            .expect("narrow draw succeeds");
+        let mut narrow = MiniUiRig::sized(50, 18);
+        narrow.draw();
     }
 
     #[test]
     fn renders_todo_in_left_bottom_closed_wait_box_and_lunar_footer() {
-        let backend = TestBackend::new(220, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.messages.clear();
-        app.demo_anim = true;
-        app.live_turn_activity = crate::sessions::LiveTurnActivity {
+        use crate::sessions::{
+            LiveChecklistItem, LiveStepState, LiveToolStep, LiveTurnActivity, TodoItem,
+        };
+        let mut rig = MiniUiRig::sized(220, 42);
+        rig.app.messages.clear();
+        rig.app.demo_anim = true;
+        rig.app.live_turn_activity = LiveTurnActivity {
             signature: (4, 0),
             local_progress: "正在检查代码".into(),
             latest_thinking: "先核查等待区渲染对齐与测试覆盖情况".into(),
             latest_commentary: String::new(),
             checklist: vec![
-                crate::sessions::LiveChecklistItem {
+                LiveChecklistItem {
                     title: "解析 transcript 步骤".into(),
-                    state: crate::sessions::LiveStepState::Done,
+                    state: LiveStepState::Done,
                 },
-                crate::sessions::LiveChecklistItem {
+                LiveChecklistItem {
                     title: "渲染执行步骤卡片".into(),
-                    state: crate::sessions::LiveStepState::Running,
+                    state: LiveStepState::Running,
                 },
             ],
             tool_steps: vec![
-                crate::sessions::LiveToolStep {
+                LiveToolStep {
                     tool_label: "Read".into(),
                     detail: "src/ui.rs (L2610-L2735)".into(),
-                    state: crate::sessions::LiveStepState::Done,
+                    state: LiveStepState::Done,
                     result_note: None,
                 },
-                crate::sessions::LiveToolStep {
+                LiveToolStep {
                     tool_label: "Bash".into(),
                     detail: "Run unit tests".into(),
-                    state: crate::sessions::LiveStepState::Done,
+                    state: LiveStepState::Done,
                     result_note: Some("exit 0".into()),
                 },
             ],
             subagent_notes: Vec::new(),
             total_tool_count: 2,
         };
+        rig.draw();
 
-        terminal
-            .draw(|frame| render(frame, &mut app))
-            .expect("draw succeeds");
-
-        let buf = terminal.backend().buffer();
-        let full_text = buffer_text(buf);
-
-        // 1. Old 会话详情 removed cleanly
-        assert!(!full_text.contains("[F2 重命名]"));
-        assert!(!full_text.contains("[^D 删除]"));
-        assert!(!full_text.contains("会话详情"));
-
-        // 2. TODO panel appears in the left-bottom region (y > 20, x < 38)
-        let mut found_left_bottom_todo = false;
-        for y in 20..41 {
-            let full_row = row_text(buf, y);
-            if let Some(byte_pos) = full_row.find("TODO")
-                && full_row[..byte_pos].width() < 38
-            {
-                found_left_bottom_todo = true;
-                break;
-            }
+        let buf = rig.buf();
+        let full_text = rig.text();
+        for gone in ["[F2 重命名]", "[^D 删除]", "会话详情", "] 0.0s"] {
+            assert!(!full_text.contains(gone));
         }
-        assert!(found_left_bottom_todo, "TODO must sit in left-bottom");
-
-        // 3. Right column on wide 220x42 has rounded placeholder above footer row 41
-        assert_eq!(buf[(180, 3)].symbol(), "╭");
-        assert_eq!(buf[(219, 3)].symbol(), "╮");
-        assert_eq!(buf[(180, 40)].symbol(), "╰");
-        assert_eq!(buf[(219, 40)].symbol(), "╯");
-
-        // 4. Waiting animation timer uses integer seconds and closed rounded box capped <= 72 cols
         assert!(full_text.contains("] 0s") || full_text.contains("] 1s"));
-        assert!(!full_text.contains("] 0.0s"));
+        assert!((20..41).any(|y| {
+            rig.row(y)
+                .find("TODO")
+                .is_some_and(|p| rig.row(y)[..p].width() < 38)
+        }));
+        assert_eq!(
+            (
+                buf[(180, 3)].symbol(),
+                buf[(219, 3)].symbol(),
+                buf[(180, 40)].symbol(),
+                buf[(219, 40)].symbol()
+            ),
+            ("╭", "╮", "╰", "╯")
+        );
 
-        let chat = app.hits.chat_inner.expect("chat inner");
-        let chat_row = |y: u16| -> String {
-            let mut s = String::new();
-            let mut skip = false;
-            for x in chat.x..chat.right() {
-                if skip {
-                    skip = false;
-                    continue;
-                }
-                let sym = buf[(x, y)].symbol();
-                s.push_str(sym);
-                if sym.width() > 1 {
-                    skip = true;
-                }
-            }
-            s
-        };
-        let mut top_row = None;
-        let mut bot_row = None;
-        for y in chat.y..chat.bottom() {
-            let line = chat_row(y);
-            if line.contains("╭─ ✦ 执行步骤") {
-                top_row = Some((y, line));
-            } else if line.contains("╰─") {
-                bot_row = Some((y, line));
-            }
-        }
-        let (ty, top_line) = top_row.expect("closed wait box top row");
-        let (by, bot_line) = bot_row.expect("closed wait box bottom row");
-        assert!(
-            top_line.trim_end().ends_with('╮'),
-            "top edge closed: {top_line}"
-        );
-        assert!(
-            bot_line.trim_end().ends_with('╯'),
-            "bottom edge closed: {bot_line}"
-        );
+        let chat = rig.panel(PanelZone::ChatInner);
+        let chat_row = |y: u16| row_slice(buf, chat.x, chat.right(), y);
+        let (ty, top_line) = (chat.y..chat.bottom())
+            .map(|y| (y, chat_row(y)))
+            .find(|(_, l)| l.contains("╭─ ✦ 执行步骤"))
+            .expect("closed wait box top row");
+        let (by, bot_line) = (chat.y..chat.bottom())
+            .map(|y| (y, chat_row(y)))
+            .find(|(_, l)| l.contains("╰─"))
+            .expect("closed wait box bottom row");
+        assert!(top_line.trim_end().ends_with('╮') && bot_line.trim_end().ends_with('╯'));
         assert_eq!(top_line.trim_end().width(), bot_line.trim_end().width());
-        assert!(
-            top_line.trim_end().width() <= 74,
-            "capped box width: {}",
-            top_line.trim_end().width()
-        );
+        assert!(top_line.trim_end().width() <= 74);
         let mut box_inner_rows = Vec::new();
         for y in (ty + 1)..by {
             let mid_line = chat_row(y);
             assert!(
-                mid_line.trim_end().ends_with('│'),
-                "row {y} closed with │: {mid_line}"
+                mid_line.trim_end().ends_with('│')
+                    && mid_line.trim_end().width() == top_line.trim_end().width()
             );
-            assert_eq!(mid_line.trim_end().width(), top_line.trim_end().width());
             box_inner_rows.push(mid_line);
         }
         let box_body = box_inner_rows.join("\n");
@@ -1074,31 +1078,18 @@ mod tests {
             "Bash Run unit tests · exit 0",
             "思考：",
         ] {
-            assert!(
-                box_body.contains(expected),
-                "missing '{expected}' in wait box:\n{box_body}"
-            );
+            assert!(box_body.contains(expected), "missing {expected}");
         }
+        assert!(!box_body.contains("吐槽：") && !box_body.contains("Tip ："));
+        let wait_chat_text: String = (chat.y..chat.bottom()).map(&chat_row).collect();
         assert!(
-            !box_body.contains("吐槽："),
-            "must remove roast:\n{box_body}"
+            !wait_chat_text
+                .chars()
+                .any(|c| ['⠁', '⠂', '⠄', '⡀', '⢀', '⠠', '⠐', '⠈'].contains(&c))
         );
-        assert!(!box_body.contains("Tip ："), "must remove tip:\n{box_body}");
-        // Waiting animation line must NOT contain the removed middle Braille sine wave
-        let wait_chat_text: String = (chat.y..chat.bottom())
-            .map(&chat_row)
-            .collect::<Vec<_>>()
-            .join("\n");
-        for wave_ch in ['⠁', '⠂', '⠄', '⡀', '⢀', '⠠', '⠐', '⠈'] {
-            assert!(
-                !wait_chat_text.contains(wave_ch),
-                "unexpected Braille wave glyph '{wave_ch}' in wait animation:\n{wait_chat_text}"
-            );
-        }
 
-        // 5. TODO panel wraps multi-line items cleanly and displays scrollbar on overflow
-        app.todos = (1..=8)
-            .map(|i| crate::sessions::TodoItem {
+        rig.app.todos = (1..=8)
+            .map(|i| TodoItem {
                 id: i,
                 text: if i == 1 {
                     "这是一条特别长的待办事项内容用于测试多行自动换行显示不会截断末尾字符".into()
@@ -1106,162 +1097,105 @@ mod tests {
                     format!("今日待办第 {i} 项")
                 },
                 done: i == 2,
-                created_date: app.last_todo_date.clone(),
+                created_date: rig.app.last_todo_date.clone(),
             })
             .collect();
-        app.todo_scroll = 0;
-        terminal
-            .draw(|frame| render(frame, &mut app))
-            .expect("draw overflowing wrapped todos");
-        let todo_buf = terminal.backend().buffer();
-        let sb_rect = app
-            .hits
-            .todo_scrollbar
-            .expect("overflowing TODO items should render scrollbar");
+        rig.app.todo_scroll = 0;
+        rig.draw();
+        let sb_rect = rig.panel(PanelZone::TodoScrollbar);
         let sb_syms: String = (sb_rect.y..sb_rect.bottom())
-            .map(|y| todo_buf[(sb_rect.x, y)].symbol())
+            .map(|y| rig.buf()[(sb_rect.x, y)].symbol())
             .collect();
         assert!(sb_syms.contains('┃') || sb_syms.contains('│'));
-        let list_rect = app.hits.todo_list_inner.expect("todo list inner");
-        let first_lines: String = (list_rect.y..list_rect.y + 3)
-            .map(|y| row_text(todo_buf, y))
-            .collect();
-        assert!(
-            first_lines.contains("末尾字符"),
-            "long TODO item must wrap onto multiple lines without truncating: {first_lines}"
-        );
+        let list_rect = rig.panel(PanelZone::TodoListInner);
+        let first_lines: String = (list_rect.y..list_rect.y + 3).map(|y| rig.row(y)).collect();
+        assert!(first_lines.contains("末尾字符"));
     }
 
     #[test]
     fn centered_model_picker_applies_frosted_backdrop_and_never_bleeds_cjk_borders() {
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.demo_anim = false;
-        app.transcript_pending = false;
-        // Fill center chat with dense wall-to-wall 2-column Chinese characters to stress-test CJK boundary overlap
-        app.messages = (0..18)
-            .map(|_| crate::app::ChatMessage {
-                role: MessageRole::Assistant,
-                timestamp: "2026-11-13 21:00:00".into(),
-                thinking: None,
-                content: "这是一整行铺满中间窗口的宽字符中文测试内容用于验证中心模型选择框绝不会被底层文字遮挡破坏边框".repeat(2),
-            })
+        let mut rig = MiniUiRig::sized(160, 42);
+        let fill = "这是一整行铺满中间窗口的宽字符中文测试内容用于验证中心模型选择框绝不会被底层文字遮挡破坏边框".repeat(2);
+        rig.app.messages = (0..18)
+            .map(|_| ui_msg(MessageRole::Assistant, "2026-11-13 21:00:00", &fill))
             .collect();
-        app.open_model_picker();
+        rig.app.open_model_picker();
+        rig.draw();
 
-        terminal
-            .draw(|frame| render(frame, &mut app))
-            .expect("centered model picker draw");
-
-        let buf = terminal.backend().buffer();
-        let picker = app.hits.center_modal_area.expect("settings modal area");
-
-        // 1. Centered horizontally & vertically on 160x42 and widened to 82 cols with spaced arrows
+        let buf = rig.buf();
+        let picker = rig.panel(PanelZone::CenterModal);
         assert_eq!(picker.width, 82);
-        assert_eq!(picker.x, (160 - picker.width) / 2);
-        assert_eq!(picker.y, (42 - picker.height) / 2);
-        let top_tab_row = row_text(buf, picker.y + 1);
-        assert!(top_tab_row.contains("字体设置") && top_tab_row.contains("模型切换"));
-        let model_hint_row = row_text(buf, picker.y + 3);
-        assert!(
-            model_hint_row.contains("↑ / ↓"),
-            "expected spaced vertical arrows: {model_hint_row}"
+        assert_eq!(
+            (picker.x, picker.y),
+            ((160 - picker.width) / 2, (42 - picker.height) / 2)
         );
         assert!(
-            model_hint_row.contains("← / →"),
-            "expected spaced horizontal arrows: {model_hint_row}"
+            rig.row(picker.y + 1).contains("字体设置")
+                && rig.row(picker.y + 1).contains("模型切换")
         );
-
-        // 2. Background outside picker has frosted DIM modifier applied
+        assert!(rig.row(picker.y + 3).contains("↑ / ↓") && rig.row(picker.y + 3).contains("← / →"));
         assert!(buf[(2, 1)].modifier.contains(Modifier::DIM));
-
-        // 3. Every row of the picker has intact borders and NO 2-width CJK char straddling `picker.x - 1`
-        assert_eq!(buf[(picker.x, picker.y)].symbol(), "╭");
-        assert_eq!(buf[(picker.right() - 1, picker.y)].symbol(), "╮");
-        assert_eq!(buf[(picker.x, picker.bottom() - 1)].symbol(), "╰");
-        assert_eq!(buf[(picker.right() - 1, picker.bottom() - 1)].symbol(), "╯");
+        assert_eq!(
+            (
+                buf[(picker.x, picker.y)].symbol(),
+                buf[(picker.right() - 1, picker.y)].symbol(),
+                buf[(picker.x, picker.bottom() - 1)].symbol(),
+                buf[(picker.right() - 1, picker.bottom() - 1)].symbol(),
+            ),
+            ("╭", "╮", "╰", "╯")
+        );
         for y in (picker.y + 1)..(picker.bottom() - 1) {
-            assert!(
-                buf[(picker.x - 1, y)].symbol().width() <= 1,
-                "row {y} has wide CJK glyph bleeding into left border"
+            assert!(buf[(picker.x - 1, y)].symbol().width() <= 1);
+            assert_eq!(
+                (
+                    buf[(picker.x, y)].symbol(),
+                    buf[(picker.right() - 1, y)].symbol()
+                ),
+                ("│", "│")
             );
-            assert_eq!(buf[(picker.x, y)].symbol(), "│");
-            assert_eq!(buf[(picker.right() - 1, y)].symbol(), "│");
             assert!(!buf[(picker.x, y)].modifier.contains(Modifier::DIM));
         }
     }
 
     #[test]
     fn avatar_center_row_aligns_with_timestamp_and_copy_button() {
-        let backend = TestBackend::new(140, 36);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.demo_anim = false;
-        app.transcript_pending = false;
-        app.messages = vec![crate::app::ChatMessage {
-            role: MessageRole::User,
-            timestamp: "2026-11-14 16:40:12".into(),
-            thinking: None,
-            content: "测试头像中心与日期垂直对齐".into(),
-        }];
-
-        terminal
-            .draw(|frame| render(frame, &mut app))
-            .expect("chat render");
-        let buf = terminal.backend().buffer();
-        let chat = app.hits.chat_inner.expect("chat inner");
-        let mut ts_row = None;
-        for y in chat.y..chat.bottom() {
-            let line = row_text(buf, y);
-            if line.contains("2026-11-14 16:40:12") {
-                ts_row = Some(y);
-                assert!(
-                    line.contains("[⧉ ]"),
-                    "copy button should share timestamp row: {line}"
-                );
-                break;
-            }
-        }
-        let y = ts_row.expect("timestamp row must render in chat");
+        let mut rig = MiniUiRig::sized(140, 36);
+        rig.app.messages = vec![ui_msg(
+            MessageRole::User,
+            "2026-11-14 16:40:12",
+            "测试头像中心与日期垂直对齐",
+        )];
+        rig.draw();
+        let buf = rig.buf();
+        let chat = rig.panel(PanelZone::ChatInner);
+        let y = (chat.y..chat.bottom())
+            .find(|&ry| {
+                let line = rig.row(ry);
+                line.contains("2026-11-14 16:40:12") && {
+                    assert!(line.contains("[⧉ ]"));
+                    true
+                }
+            })
+            .expect("timestamp row must render in chat");
         assert!(y > chat.y && y + 1 < chat.bottom());
-        // Top half-row uses `▄` only, middle row has avatar center sprite, bottom row uses `▀` only
-        let top_avatar: String = (0..5)
-            .map(|dx| buf[(chat.x + dx, y - 1)].symbol())
-            .collect();
-        let mid_avatar: String = (0..5).map(|dx| buf[(chat.x + dx, y)].symbol()).collect();
-        let bot_avatar: String = (0..5)
-            .map(|dx| buf[(chat.x + dx, y + 1)].symbol())
-            .collect();
+        let band =
+            |ry: u16| -> String { (0..5).map(|dx| buf[(chat.x + dx, ry)].symbol()).collect() };
         assert!(
-            top_avatar.contains('▄'),
-            "expected top edge band `▄`: {top_avatar:?}"
-        );
-        assert!(
-            !mid_avatar.trim().is_empty(),
-            "expected center sprite row on timestamp line"
-        );
-        assert!(
-            bot_avatar.contains('▀'),
-            "expected bottom edge band `▀`: {bot_avatar:?}"
+            band(y - 1).contains('▄') && !band(y).trim().is_empty() && band(y + 1).contains('▀')
         );
     }
 
     #[test]
     fn settings_modal_renders_all_tabs_and_claude_light_theme() {
-        let backend = TestBackend::new(140, 40);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-
-        let mut app_normal = App::new();
-        terminal
-            .draw(|frame| render(frame, &mut app_normal))
-            .expect("normal header render");
-        let cli_btn = app_normal.hits.cli_btn.expect("cli_btn hit zone");
-        let min_btn = app_normal.hits.minimize_btn.expect("minimize_btn hit zone");
-        let max_btn = app_normal.hits.maximize_btn.expect("maximize_btn hit zone");
-        let quit_btn = app_normal.hits.quit_btn.expect("quit_btn hit zone");
-        let settings_btn = app_normal.hits.settings_btn.expect("settings_btn hit zone");
+        let mut rig = MiniUiRig::sized(140, 40);
+        rig.draw();
+        let (cli_btn, min_btn, max_btn, quit_btn, settings_btn) = (
+            rig.rect_for(UiHitAction::OpenCli),
+            rig.rect_for(UiHitAction::WindowMinimize),
+            rig.rect_for(UiHitAction::WindowToggleMaximize),
+            rig.rect_for(UiHitAction::OpenQuitConfirm),
+            rig.rect_for(UiHitAction::OpenSettings),
+        );
         assert!(
             cli_btn.x < min_btn.x
                 && min_btn.x < max_btn.x
@@ -1269,239 +1203,211 @@ mod tests {
                 && cli_btn.y == quit_btn.y
         );
         assert!(settings_btn.y > quit_btn.y);
-        assert!(app_normal.hits.top_config_mcp_row.is_some());
-        let normal_buf = terminal.backend().buffer();
+        assert!(
+            rig.app
+                .hits
+                .rect_for(UiHitAction::TopConfig(TopConfigItem::Mcp))
+                .is_some()
+        );
+        let normal_buf = rig.buf();
         assert_eq!(
             normal_buf[(cli_btn.x + 2, cli_btn.y)].fg,
-            normal_buf[(settings_btn.x + 1, settings_btn.y)].fg,
-            "[ CLI ] and \u{F013} gear must share identical foreground color"
+            normal_buf[(settings_btn.x + 1, settings_btn.y)].fg
         );
         assert_eq!(
             normal_buf[(min_btn.x + 2, min_btn.y)].fg,
-            normal_buf[(max_btn.x + 2, max_btn.y)].fg,
-            "[ \u{F05B0} ] and [ \u{F05AF} ] labels must share identical foreground color"
+            normal_buf[(max_btn.x + 2, max_btn.y)].fg
         );
         assert_eq!(
             normal_buf[(max_btn.x + 2, max_btn.y)].fg,
-            normal_buf[(quit_btn.x + 2, quit_btn.y)].fg,
-            "[ \u{F05AF} ] and [ \u{F05AD} ] labels must share identical foreground color"
+            normal_buf[(quit_btn.x + 2, quit_btn.y)].fg
         );
 
-        app.open_settings_modal();
-        terminal
-            .draw(|frame| render(frame, &mut app))
-            .expect("font tab render again");
-        let txt = buffer_text(terminal.backend().buffer());
-        assert!(txt.contains(" \u{F013} "));
-        assert!(!txt.contains("[ \u{F013} ]"));
-        assert!(txt.contains("霞鹜文楷等宽"));
-        assert!(!txt.contains("LXGW WenKai Mono"));
-        assert!(!txt.contains("文泉驿"));
-        assert!(!txt.contains("系统默认推荐"));
-        assert!(!txt.contains("╭──────╮"));
-        assert!(!txt.contains("╰──────╯"));
-        assert!(txt.contains("9pt") && txt.contains("14pt"));
-        assert!(!app.hits.settings_tab_btns.is_empty());
-        assert_eq!(app.hits.settings_font_rows.len(), 1);
-        assert!(app.hits.settings_font_slider_track.is_some());
+        rig.app.open_settings_modal();
+        rig.draw();
+        let txt = rig.text();
+        assert!(txt.contains(" \u{F013} ") && !txt.contains("[ \u{F013} ]"));
+        assert!(txt.contains("霞鹜文楷等宽") && txt.contains("9pt") && txt.contains("14pt"));
+        for gone in [
+            "LXGW WenKai Mono",
+            "文泉驿",
+            "系统默认推荐",
+            "╭──────╮",
+            "╰──────╯",
+        ] {
+            assert!(!txt.contains(gone));
+        }
+        let reg = &rig.app.hits.registry;
+        assert!(
+            reg.iter()
+                .any(|e| matches!(e.action, UiHitAction::SettingsTab(_)))
+        );
         assert_eq!(
-            app.hits.settings_font_size_pills.len(),
+            reg.iter()
+                .filter(|e| matches!(e.action, UiHitAction::SettingsFontRow(_)))
+                .count(),
+            1
+        );
+        assert!(
+            rig.app
+                .hits
+                .panel(PanelZone::SettingsFontSliderTrack)
+                .is_some()
+        );
+        assert_eq!(
+            reg.iter()
+                .filter(|e| matches!(e.action, UiHitAction::SettingsFontSize(_)))
+                .count(),
             FONT_SIZE_OPTIONS.len()
         );
 
-        app.switch_settings_tab(crate::app::SettingsTab::Theme);
-        app.select_theme_index(crate::theme::ThemePreset::ClaudeParchment.index(), false);
-        terminal
-            .draw(|frame| render(frame, &mut app))
-            .expect("theme tab render");
-        let theme_txt = buffer_text(terminal.backend().buffer());
-        assert!(theme_txt.contains("Claude 经典暗曜"));
-        assert!(theme_txt.contains("传统色 · 德化白瓷"));
-        assert!(theme_txt.contains("传统色 · 杏粉莓红"));
-        assert!(theme_txt.contains("传统色 · 汝窑天青"));
-        assert!(theme_txt.contains("传统色 · 护眼宣纸"));
-        assert!(theme_txt.contains("古籍 · 做旧宣纸"));
-        assert!(!theme_txt.contains("#F3E7CC"));
-        assert!(!theme_txt.contains("#E7CEC3"));
-        assert!(!theme_txt.contains("色板联动预览"));
-        assert!(!theme_txt.contains("Aa "));
-        assert!(!theme_txt.contains("温润护眼"));
-        assert!(!app.hits.settings_theme_rows.is_empty());
-        // With Settings modal open, light scrim blends root border subtly; closing restores #F3E7CC
-        assert_ne!(
-            terminal.backend().buffer()[(0, 0)].bg,
-            Color::Rgb(24, 23, 22)
+        rig.app.switch_settings_tab(SettingsTab::Theme);
+        rig.app
+            .select_theme_index(ThemePreset::ClaudeParchment.index());
+        rig.draw();
+        let theme_txt = rig.text();
+        for present in [
+            "Claude 经典暗曜",
+            "传统色 · 德化白瓷",
+            "传统色 · 杏粉莓红",
+            "传统色 · 汝窑天青",
+            "传统色 · 护眼宣纸",
+            "古籍 · 做旧宣纸",
+        ] {
+            assert!(theme_txt.contains(present));
+        }
+        for gone in ["#F3E7CC", "#E7CEC3", "色板联动预览", "Aa ", "温润护眼"] {
+            assert!(!theme_txt.contains(gone));
+        }
+        assert!(
+            rig.app
+                .hits
+                .registry
+                .iter()
+                .any(|e| matches!(e.action, UiHitAction::SettingsThemeRow(_)))
         );
-        app.close_modal();
-        terminal
-            .draw(|frame| render(frame, &mut app))
-            .expect("light canvas draw");
-        assert_eq!(
-            terminal.backend().buffer()[(0, 0)].bg,
-            Color::Rgb(243, 231, 204)
-        );
+        assert_ne!(rig.buf()[(0, 0)].bg, Color::Rgb(24, 23, 22));
+        rig.app.close_modal();
+        rig.draw();
+        assert_eq!(rig.buf()[(0, 0)].bg, Color::Rgb(243, 231, 204));
 
-        // Switch to 4th theme (传统色 · 杏粉莓红) and verify 沉稳杏粉 + 李紫 apply cleanly
-        app.open_settings_modal();
-        app.switch_settings_tab(crate::app::SettingsTab::Theme);
-        app.select_theme_index(crate::theme::ThemePreset::ClaudeSand.index(), false);
-        assert!(app.theme.is_light);
-        assert_eq!(app.theme.bg_hex(), "#E7CEC3");
-        assert_eq!(app.theme.fg_hex(), "#2B1216");
-        app.close_modal();
-        terminal
-            .draw(|frame| render(frame, &mut app))
-            .expect("xingfen light canvas draw");
-        assert_eq!(
-            terminal.backend().buffer()[(0, 0)].bg,
-            Color::Rgb(231, 206, 195)
-        );
-
-        // Switch to 5th theme (传统色 · 汝窑天青) and verify celadon-blue + 靛青 apply cleanly
-        app.open_settings_modal();
-        app.switch_settings_tab(crate::app::SettingsTab::Theme);
-        app.select_theme_index(crate::theme::ThemePreset::ClaudeMidnight.index(), false);
-        assert!(app.theme.is_light);
-        assert_eq!(app.theme.bg_hex(), "#C3D8DC");
-        assert_eq!(app.theme.fg_hex(), "#182638");
-        app.close_modal();
-        terminal
-            .draw(|frame| render(frame, &mut app))
-            .expect("celadon light canvas draw");
-        assert_eq!(
-            terminal.backend().buffer()[(0, 0)].bg,
-            Color::Rgb(195, 216, 220)
-        );
-
-        // Switch to 7th theme (传统色 · 护眼宣纸) and verify eye-care bamboo paper applies cleanly
-        app.open_settings_modal();
-        app.switch_settings_tab(crate::app::SettingsTab::Theme);
-        app.select_theme_index(crate::theme::ThemePreset::ClaudePaper.index(), false);
-        assert!(app.theme.is_light);
-        assert_eq!(app.theme.bg_hex(), "#DED6C1");
-        assert_eq!(app.theme.fg_hex(), "#24201A");
-        app.close_modal();
-        terminal
-            .draw(|frame| render(frame, &mut app))
-            .expect("paper light canvas draw");
-        assert_eq!(
-            terminal.backend().buffer()[(0, 0)].bg,
-            Color::Rgb(222, 214, 193)
-        );
+        for (preset, bg_hex, fg_hex, expected_rgb) in [
+            (
+                ThemePreset::ClaudeSand,
+                "#E7CEC3",
+                "#2B1216",
+                Color::Rgb(231, 206, 195),
+            ),
+            (
+                ThemePreset::ClaudeMidnight,
+                "#C3D8DC",
+                "#182638",
+                Color::Rgb(195, 216, 220),
+            ),
+            (
+                ThemePreset::ClaudePaper,
+                "#DED6C1",
+                "#24201A",
+                Color::Rgb(222, 214, 193),
+            ),
+        ] {
+            rig.app.open_settings_modal();
+            rig.app.switch_settings_tab(SettingsTab::Theme);
+            rig.app.select_theme_index(preset.index());
+            assert!(rig.app.theme.is_light);
+            assert_eq!(
+                (
+                    rig.app.theme.bg_hex().as_str(),
+                    rig.app.theme.fg_hex().as_str()
+                ),
+                (bg_hex, fg_hex)
+            );
+            rig.app.close_modal();
+            rig.draw();
+            assert_eq!(rig.buf()[(0, 0)].bg, expected_rgb);
+        }
     }
 
     #[test]
     fn aged_parchment_theme_renders_procedural_texture_scroll_and_fallback() {
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.demo_anim = false;
-        app.transcript_pending = false;
-        app.truecolor_override = Some(true);
-        app.messages = (0..16)
-            .map(|i| crate::app::ChatMessage {
-                role: if i % 2 == 0 {
-                    MessageRole::User
-                } else {
-                    MessageRole::Assistant
-                },
-                timestamp: format!("2026-11-17 19:{i:02}:00"),
-                thinking: None,
-                content: format!("第 {i} 卷 · 史记本纪选读与松烟墨竹纸排版校验。"),
+        let mut rig = MiniUiRig::sized(160, 42);
+        rig.app.truecolor_override = Some(true);
+        rig.app.messages = (0..16)
+            .map(|i| {
+                ui_msg(
+                    if i % 2 == 0 {
+                        MessageRole::User
+                    } else {
+                        MessageRole::Assistant
+                    },
+                    &format!("2026-11-17 19:{i:02}:00"),
+                    &format!("第 {i} 卷 · 史记本纪选读与松烟墨竹纸排版校验。"),
+                )
             })
             .collect();
 
-        app.select_theme_index(crate::theme::ThemePreset::AgedParchment.index(), false);
+        rig.app
+            .select_theme_index(ThemePreset::AgedParchment.index());
         assert_eq!(
-            crate::theme::ThemePreset::AgedParchment.index(),
-            crate::theme::ThemePreset::ALL.len() - 1
+            ThemePreset::AgedParchment.index(),
+            ThemePreset::ALL.len() - 1
         );
-        assert!(app.theme.is_light);
-        assert_eq!(app.theme.bg_hex(), "#E0CFAE");
-        assert_eq!(app.theme.fg_hex(), "#2C2620");
+        assert!(rig.app.theme.is_light);
+        assert_eq!(
+            (
+                rig.app.theme.bg_hex().as_str(),
+                rig.app.theme.fg_hex().as_str()
+            ),
+            ("#E0CFAE", "#2C2620")
+        );
 
-        app.auto_follow_chat = false;
-        app.chat_scroll = 0;
-        terminal
-            .draw(|frame| render(frame, &mut app))
-            .expect("aged parchment draw 0");
+        rig.app.auto_follow_chat = false;
+        rig.app.chat_scroll = 0;
+        rig.draw();
 
-        let buf0 = terminal.backend().buffer().clone();
-        // 1. Plain Vermilion Border (朱丝栏) on top brand bar & composer box
-        assert_eq!(buf0[(0, 0)].symbol(), "┌");
-        assert_eq!(buf0[(159, 0)].symbol(), "┐");
+        let buf0 = rig.buf().clone();
+        assert_eq!((buf0[(0, 0)].symbol(), buf0[(159, 0)].symbol()), ("┌", "┐"));
         assert_eq!(buf0[(0, 0)].fg, Color::Rgb(165, 58, 48));
-        // 2. Vignette darkens corners compared to center parchment background
-        let corner_bg = match buf0[(0, 0)].bg {
+        let rgb_sum = |c: Color| match c {
             Color::Rgb(r, g, b) => u16::from(r) + u16::from(g) + u16::from(b),
-            other => panic!("expected TrueColor bg at corner, got {other:?}"),
+            other => panic!("expected TrueColor, got {other:?}"),
         };
-        let chat = app.hits.chat_inner.expect("chat inner");
-        // Sample blank parchment area to the right of message text so TestBackend never hits
-        // the skipped trailing column of a 2-cell CJK glyph.
-        let sample_x = chat.x + 52;
-        let sample_y = chat.y + chat.height / 2;
-        let expected_rgb_0 =
+        let chat = rig.panel(PanelZone::ChatInner);
+        let (sample_x, sample_y) = (chat.x + 52, chat.y + chat.height / 2);
+        let exp0 =
             aged_paper::sample_aged_paper_rgb(sample_x, sample_y, Rect::new(0, 0, 160, 42), 0);
         assert_eq!(
             buf0[(sample_x, sample_y)].bg,
-            Color::Rgb(expected_rgb_0.0, expected_rgb_0.1, expected_rgb_0.2)
+            Color::Rgb(exp0.0, exp0.1, exp0.2)
         );
-        let center_bg = match buf0[(sample_x, sample_y)].bg {
-            Color::Rgb(r, g, b) => u16::from(r) + u16::from(g) + u16::from(b),
-            other => panic!("expected TrueColor bg at center sample, got {other:?}"),
-        };
-        assert!(corner_bg + 15 < center_bg);
+        assert!(rgb_sum(buf0[(0, 0)].bg) + 15 < rgb_sum(buf0[(sample_x, sample_y)].bg));
 
-        // Verify CJK pine-soot ink text floats directly on parchment TrueColor background
-        let mut ink_cell_pos = None;
-        for y in chat.y..chat.bottom() {
-            for x in chat.x..chat.right() {
-                if buf0[(x, y)].symbol() == "史" {
-                    ink_cell_pos = Some((x, y));
-                    break;
-                }
-            }
-        }
-        let (ix, iy) = ink_cell_pos.expect("expected pine-soot ink character inside chat");
+        let (ix, iy) = (chat.y..chat.bottom())
+            .flat_map(|y| (chat.x..chat.right()).map(move |x| (x, y)))
+            .find(|&(x, y)| buf0[(x, y)].symbol() == "史")
+            .expect("pine-soot ink char");
         assert_eq!(buf0[(ix, iy)].fg, Color::Rgb(44, 38, 32));
         assert!(matches!(buf0[(ix, iy)].bg, Color::Rgb(_, _, _)));
-
-        // 3. Textured paper fiber dots appear across blank canvas areas
-        let mut fiber_count = 0usize;
-        for y in chat.y..chat.bottom() {
-            for x in chat.x..chat.right() {
-                if aged_paper::FIBER_GLYPHS.contains(&buf0[(x, y)].symbol()) {
-                    fiber_count += 1;
-                }
-            }
-        }
-        assert!(fiber_count > 0, "expected paper fiber specks inside chat");
-
-        // 4. Scrolling chat moves underlying stains & fiber map cleanly with `chat_scroll`
-        app.chat_scroll = 8;
-        terminal
-            .draw(|frame| render(frame, &mut app))
-            .expect("aged parchment scrolled draw");
-        let buf8 = terminal.backend().buffer();
-        let expected_scrolled_rgb =
-            aged_paper::sample_aged_paper_rgb(sample_x, sample_y, Rect::new(0, 0, 160, 42), 8);
-        assert_eq!(
-            buf8[(sample_x, sample_y)].bg,
-            Color::Rgb(
-                expected_scrolled_rgb.0,
-                expected_scrolled_rgb.1,
-                expected_scrolled_rgb.2
-            )
+        assert!(
+            (chat.y..chat.bottom())
+                .flat_map(|y| (chat.x..chat.right()).map(move |x| (x, y)))
+                .any(|(x, y)| aged_paper::FIBER_GLYPHS.contains(&buf0[(x, y)].symbol()))
         );
 
-        // 5. Disabling TrueColor automatically falls back to safe static ANSI-256 palette
-        app.truecolor_override = Some(false);
-        terminal
-            .draw(|frame| render(frame, &mut app))
-            .expect("aged parchment static fallback draw");
-        let fb_buf = terminal.backend().buffer();
-        assert_eq!(fb_buf[(0, 0)].bg, Color::Indexed(223));
-        assert_eq!(fb_buf[(0, 0)].fg, Color::Indexed(124));
+        rig.app.chat_scroll = 8;
+        rig.draw();
+        let exp8 =
+            aged_paper::sample_aged_paper_rgb(sample_x, sample_y, Rect::new(0, 0, 160, 42), 8);
+        assert_eq!(
+            rig.buf()[(sample_x, sample_y)].bg,
+            Color::Rgb(exp8.0, exp8.1, exp8.2)
+        );
+
+        rig.app.truecolor_override = Some(false);
+        rig.draw();
+        assert_eq!(
+            (rig.buf()[(0, 0)].bg, rig.buf()[(0, 0)].fg),
+            (Color::Indexed(223), Color::Indexed(124))
+        );
     }
 }

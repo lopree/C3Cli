@@ -5,65 +5,36 @@ use ratatui::style::Color;
 use std::sync::{Mutex, OnceLock};
 use unicode_width::UnicodeWidthStr;
 
-/// Primary aged Xuan/bamboo paper base RGB (`#E0CFAE`).
 pub const PAPER_BASE_RGB: (u8, u8, u8) = (224, 207, 174);
-
-/// Oxidized / damp book-margin dark amber-brown RGB (`#B29870`).
 pub const PAPER_OXIDIZED_RGB: (u8, u8, u8) = (178, 152, 112);
-
-/// Pine-soot ink (`松烟墨`) foreground RGB (`#2C2620`), avoiding harsh pure black.
 pub const INK_PRIMARY_RGB: (u8, u8, u8) = (44, 38, 32);
-
-/// Cinnabar ruling (`朱丝栏`) crimson border & annotation RGB (`#A53A30`).
 pub const CINNABAR_BORDER_RGB: (u8, u8, u8) = (165, 58, 48);
-
-/// Deterministic fixed seed so keyboard-driven redraws never shimmer or flicker.
 pub const AGED_PAPER_SEED: u64 = 0x5855_414E_5A48_4921;
-
-/// Sparse Braille & dot fiber glyphs used on blank paper cells for tactile relief.
 pub const FIBER_GLYPHS: [&str; 5] = ["·", "⠂", "⠄", "⠐", "⠠"];
 
-/// Returns `true` when a `COLORTERM` value indicates 24-bit TrueColor terminal support.
 pub fn colorterm_supports_truecolor(colorterm: Option<&str>) -> bool {
-    let Some(val) = colorterm else {
-        return false;
-    };
-    let lower = val.trim().to_ascii_lowercase();
-    lower.contains("truecolor") || lower.contains("24bit")
+    colorterm.is_some_and(|v| {
+        let l = v.trim().to_ascii_lowercase();
+        l.contains("truecolor") || l.contains("24bit")
+    })
 }
 
-/// Checks the current process environment (`COLORTERM`) for TrueColor capability.
 pub fn supports_truecolor() -> bool {
     colorterm_supports_truecolor(std::env::var("COLORTERM").ok().as_deref())
 }
 
-/// Safe static ANSI-256 fallback theme when running Aged Parchment on non-TrueColor terminals.
+#[rustfmt::skip]
 pub fn fallback_static_theme() -> Theme {
+    let i = Color::Indexed;
     Theme {
-        bg_base: Color::Indexed(223),
-        bg_panel: Color::Indexed(223),
-        bg_surface: Color::Indexed(187),
-        bg_highlight: Color::Indexed(180),
-        fg_primary: Color::Indexed(235),
-        fg_bold: Color::Indexed(232),
-        fg_secondary: Color::Indexed(94),
-        fg_muted: Color::Indexed(137),
-        accent_brand: Color::Indexed(124),
-        accent_soft: Color::Indexed(24),
-        accent_green: Color::Indexed(22),
-        accent_amber: Color::Indexed(130),
-        accent_red: Color::Indexed(124),
-        border_dim: Color::Indexed(137),
-        border_accent: Color::Indexed(124),
-        selection_bg: Color::Indexed(187),
-        selection_fg: Color::Indexed(232),
-        scrim_rgb: PAPER_OXIDIZED_RGB,
-        scrim_fg_rgb: (118, 100, 78),
-        is_light: true,
+        bg_base: i(223), bg_panel: i(223), bg_surface: i(187), bg_highlight: i(180),
+        fg_primary: i(235), fg_bold: i(232), fg_secondary: i(94), fg_muted: i(137),
+        accent_brand: i(124), accent_soft: i(24), accent_green: i(22), accent_amber: i(130),
+        accent_red: i(124), border_dim: i(137), border_accent: i(124), selection_bg: i(187),
+        selection_fg: i(232), scrim_rgb: PAPER_OXIDIZED_RGB, scrim_fg_rgb: (118, 100, 78), is_light: true,
     }
 }
 
-/// Deterministic SplitMix64 spatial hash for integer grid coordinates `(ix, iy)`.
 pub fn hash2d(ix: i64, iy: i64, seed: u64) -> u64 {
     let mut z = (ix as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (iy as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
@@ -75,8 +46,7 @@ pub fn hash2d(ix: i64, iy: i64, seed: u64) -> u64 {
 
 #[inline]
 fn hash_to_unit_f32(ix: i64, iy: i64, seed: u64) -> f32 {
-    let h = hash2d(ix, iy, seed);
-    ((h >> 40) as f32) / 16_777_215.0
+    ((hash2d(ix, iy, seed) >> 40) as f32) / 16_777_215.0
 }
 
 #[inline]
@@ -89,29 +59,27 @@ fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-/// 2D quintic-interpolated smooth Value Noise returning `[0.0, 1.0]`.
 pub fn value_noise_2d(x: f32, y: f32, seed: u64) -> f32 {
-    let x0_f = x.floor();
-    let y0_f = y.floor();
-    let ix0 = x0_f as i64;
-    let iy0 = y0_f as i64;
-    let ix1 = ix0.saturating_add(1);
-    let iy1 = iy0.saturating_add(1);
-
-    let fx = quintic((x - x0_f).clamp(0.0, 1.0));
-    let fy = quintic((y - y0_f).clamp(0.0, 1.0));
-
-    let v00 = hash_to_unit_f32(ix0, iy0, seed);
-    let v10 = hash_to_unit_f32(ix1, iy0, seed);
-    let v01 = hash_to_unit_f32(ix0, iy1, seed);
-    let v11 = hash_to_unit_f32(ix1, iy1, seed);
-
-    let nx0 = lerp_f32(v00, v10, fx);
-    let nx1 = lerp_f32(v01, v11, fx);
+    let (x0, y0) = (x.floor(), y.floor());
+    let (ix0, iy0) = (x0 as i64, y0 as i64);
+    let (ix1, iy1) = (ix0.saturating_add(1), iy0.saturating_add(1));
+    let (fx, fy) = (
+        quintic((x - x0).clamp(0.0, 1.0)),
+        quintic((y - y0).clamp(0.0, 1.0)),
+    );
+    let nx0 = lerp_f32(
+        hash_to_unit_f32(ix0, iy0, seed),
+        hash_to_unit_f32(ix1, iy0, seed),
+        fx,
+    );
+    let nx1 = lerp_f32(
+        hash_to_unit_f32(ix0, iy1, seed),
+        hash_to_unit_f32(ix1, iy1, seed),
+        fx,
+    );
     lerp_f32(nx0, nx1, fy).clamp(0.0, 1.0)
 }
 
-/// Two-octave fractal Brownian motion noise returning `[0.0, 1.0]`.
 pub fn fbm_noise_2d(x: f32, y: f32, seed: u64) -> f32 {
     let o1 = value_noise_2d(x, y, seed);
     let o2 = value_noise_2d(
@@ -133,9 +101,8 @@ struct PaperTileCell {
     tea_warm: f32,
 }
 
-type VignetteCacheEntry = (Rect, Vec<f32>);
-
 static PAPER_TILE_LUT: OnceLock<Box<[PaperTileCell]>> = OnceLock::new();
+type VignetteCacheEntry = (Rect, Vec<f32>);
 static VIGNETTE_CACHE: OnceLock<Mutex<Option<VignetteCacheEntry>>> = OnceLock::new();
 
 fn paper_tile_lut() -> &'static [PaperTileCell] {
@@ -146,27 +113,21 @@ fn paper_tile_lut() -> &'static [PaperTileCell] {
                 let wy = (y as f32) * 2.0;
                 for x in 0..PAPER_TILE_W {
                     let wx = x as f32;
-                    let macro_mottle =
-                        fbm_noise_2d(wx * 0.042 + 3.1, wy * 0.042 + 7.4, AGED_PAPER_SEED);
-                    let stain_field = fbm_noise_2d(
+                    let mottle = fbm_noise_2d(wx * 0.042 + 3.1, wy * 0.042 + 7.4, AGED_PAPER_SEED);
+                    let stain = fbm_noise_2d(
                         wx * 0.021 + 19.7,
                         wy * 0.021 + 11.3,
                         AGED_PAPER_SEED ^ 0xA24B_AED4_963E_E407,
                     );
-                    let tea_spot = ((stain_field - 0.58).max(0.0) / 0.42).clamp(0.0, 1.0);
-                    let tea_ring = (1.0 - ((stain_field - 0.58).abs() / 0.06).min(1.0)) * 0.16;
-                    let stain_weight = ((macro_mottle - 0.45) * 0.28 + tea_spot * 0.48 + tea_ring)
-                        .clamp(0.0, 0.72);
-                    let dry_patch = ((0.38 - macro_mottle).max(0.0) / 0.38) * 5.0;
-                    let micro_h =
-                        hash2d(x as i64, y as i64, AGED_PAPER_SEED ^ 0xD6E8_FEB8_6659_FD93);
-                    let grain = (((micro_h & 0xFF) as f32 / 255.0) - 0.5) * 7.0;
-                    let tea_warm = tea_spot * 6.0;
+                    let spot = ((stain - 0.58).max(0.0) / 0.42).clamp(0.0, 1.0);
+                    let ring = (1.0 - ((stain - 0.58).abs() / 0.06).min(1.0)) * 0.16;
+                    let mh = hash2d(x as i64, y as i64, AGED_PAPER_SEED ^ 0xD6E8_FEB8_6659_FD93);
                     cells.push(PaperTileCell {
-                        stain_weight,
-                        dry_patch,
-                        grain,
-                        tea_warm,
+                        stain_weight: ((mottle - 0.45) * 0.28 + spot * 0.48 + ring)
+                            .clamp(0.0, 0.72),
+                        dry_patch: ((0.38 - mottle).max(0.0) / 0.38) * 5.0,
+                        grain: (((mh & 0xFF) as f32 / 255.0) - 0.5) * 7.0,
+                        tea_warm: spot * 6.0,
                     });
                 }
             }
@@ -175,102 +136,88 @@ fn paper_tile_lut() -> &'static [PaperTileCell] {
         .as_ref()
 }
 
-fn compute_vignette_cell(x: u16, y: u16, viewport: Rect) -> f32 {
-    let vw = viewport.width.max(1) as f32;
-    let vh = viewport.height.max(1) as f32;
-    let cx = viewport.x as f32 + (vw - 1.0) * 0.5;
-    let cy = viewport.y as f32 + (vh - 1.0) * 0.5;
-    let half_w = (vw * 0.5).max(1.0);
-    let half_h_phys = (vh * 0.5 * 2.0).max(1.0);
-    let dx_phys = x as f32 - cx;
-    let dy_phys = (y as f32 - cy) * 2.0;
-    let half_diag_phys = (half_w * half_w + half_h_phys * half_h_phys)
-        .sqrt()
-        .max(1.0);
-    let radial_phys =
-        ((dx_phys * dx_phys + dy_phys * dy_phys).sqrt() / half_diag_phys).clamp(0.0, 1.0);
-    let edge_box = (dx_phys.abs() / half_w)
-        .max(dy_phys.abs() / half_h_phys)
-        .clamp(0.0, 1.0);
-    let vig_raw = ((radial_phys * 0.65 + edge_box * 0.35 - 0.24).max(0.0) / 0.76).clamp(0.0, 1.0);
-    vig_raw.powf(1.45) * 0.72
+fn compute_vignette_cell(x: u16, y: u16, vp: Rect) -> f32 {
+    let (vw, vh) = (vp.width.max(1) as f32, vp.height.max(1) as f32);
+    let (hw, hh) = ((vw * 0.5).max(1.0), vh.max(1.0));
+    let dx = x as f32 - (vp.x as f32 + (vw - 1.0) * 0.5);
+    let dy = (y as f32 - (vp.y as f32 + (vh - 1.0) * 0.5)) * 2.0;
+    let radial = ((dx * dx + dy * dy).sqrt() / (hw * hw + hh * hh).sqrt().max(1.0)).clamp(0.0, 1.0);
+    let edge = (dx.abs() / hw).max(dy.abs() / hh).clamp(0.0, 1.0);
+    (((radial * 0.65 + edge * 0.35 - 0.24).max(0.0) / 0.76).clamp(0.0, 1.0)).powf(1.45) * 0.72
 }
 
-fn with_vignette_lut<R>(viewport: Rect, f: impl FnOnce(&[f32]) -> R) -> R {
-    let lock = VIGNETTE_CACHE.get_or_init(|| Mutex::new(None));
-    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let needs_rebuild = !matches!(guard.as_ref(), Some((cached_vp, _)) if *cached_vp == viewport);
-    if needs_rebuild {
-        let w = usize::from(viewport.width);
-        let h = usize::from(viewport.height);
-        let mut table = Vec::with_capacity(w * h);
-        for dy in 0..viewport.height {
-            let y = viewport.y.saturating_add(dy);
-            for dx in 0..viewport.width {
-                let x = viewport.x.saturating_add(dx);
-                table.push(compute_vignette_cell(x, y, viewport));
+fn with_vignette_lut<R>(vp: Rect, f: impl FnOnce(&[f32]) -> R) -> R {
+    let mut g = VIGNETTE_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !matches!(g.as_ref(), Some((cv, _)) if *cv == vp) {
+        let mut table = Vec::with_capacity(usize::from(vp.width) * usize::from(vp.height));
+        for dy in 0..vp.height {
+            for dx in 0..vp.width {
+                table.push(compute_vignette_cell(
+                    vp.x.saturating_add(dx),
+                    vp.y.saturating_add(dy),
+                    vp,
+                ));
             }
         }
-        *guard = Some((viewport, table));
+        *g = Some((vp, table));
     }
-    let (_, table) = guard.as_ref().expect("vignette lut initialized");
-    f(table)
+    f(&g.as_ref().expect("vignette lut").1)
 }
 
 #[inline]
 fn sample_aged_paper_rgb_fast(
     x: u16,
     y: u16,
-    viewport: Rect,
-    scroll_offset: usize,
-    vignette_lut: &[f32],
-    tile_lut: &[PaperTileCell],
+    vp: Rect,
+    scroll: usize,
+    vig: &[f32],
+    tile: &[PaperTileCell],
 ) -> (u8, u8, u8) {
-    let vignette =
-        if x >= viewport.x && x < viewport.right() && y >= viewport.y && y < viewport.bottom() {
-            let dx = usize::from(x - viewport.x);
-            let dy = usize::from(y - viewport.y);
-            vignette_lut
-                .get(dy * usize::from(viewport.width) + dx)
-                .copied()
-                .unwrap_or_else(|| compute_vignette_cell(x, y, viewport))
-        } else {
-            compute_vignette_cell(x, y, viewport)
-        };
-
-    let sy_u = usize::from(y).wrapping_add(scroll_offset);
-    let tx = usize::from(x) & (PAPER_TILE_W - 1);
-    let ty = sy_u & (PAPER_TILE_H - 1);
-    let cell = tile_lut[ty * PAPER_TILE_W + tx];
-
-    let laid_rib = if sy_u.is_multiple_of(5) { -1.6 } else { 0.8 };
-    let chain_rib = if usize::from(x).is_multiple_of(11) {
+    let vignette = if x >= vp.x && x < vp.right() && y >= vp.y && y < vp.bottom() {
+        vig.get(usize::from(y - vp.y) * usize::from(vp.width) + usize::from(x - vp.x))
+            .copied()
+            .unwrap_or_else(|| compute_vignette_cell(x, y, vp))
+    } else {
+        compute_vignette_cell(x, y, vp)
+    };
+    let sy = usize::from(y).wrapping_add(scroll);
+    let cell =
+        tile[(sy & (PAPER_TILE_H - 1)) * PAPER_TILE_W + (usize::from(x) & (PAPER_TILE_W - 1))];
+    let laid = if sy.is_multiple_of(5) { -1.6 } else { 0.8 };
+    let chain = if usize::from(x).is_multiple_of(11) {
         -1.2
     } else {
         0.0
     };
-
-    let mix_oxidized = (vignette + cell.stain_weight * 0.78).clamp(0.0, 0.94);
-    let mut r = lerp_f32(
+    let mix = (vignette + cell.stain_weight * 0.78).clamp(0.0, 0.94);
+    let r = lerp_f32(
         f32::from(PAPER_BASE_RGB.0),
         f32::from(PAPER_OXIDIZED_RGB.0),
-        mix_oxidized,
-    );
-    let mut g = lerp_f32(
+        mix,
+    ) + cell.dry_patch
+        + cell.grain
+        + laid
+        + chain
+        + cell.tea_warm * 0.35;
+    let g = lerp_f32(
         f32::from(PAPER_BASE_RGB.1),
         f32::from(PAPER_OXIDIZED_RGB.1),
-        mix_oxidized,
-    );
-    let mut b = lerp_f32(
+        mix,
+    ) + cell.dry_patch * 0.85
+        + cell.grain * 0.92
+        + laid
+        + chain;
+    let b = lerp_f32(
         f32::from(PAPER_BASE_RGB.2),
         f32::from(PAPER_OXIDIZED_RGB.2),
-        mix_oxidized,
-    );
-
-    r += cell.dry_patch + cell.grain + laid_rib + chain_rib + cell.tea_warm * 0.35;
-    g += cell.dry_patch * 0.85 + cell.grain * 0.92 + laid_rib + chain_rib;
-    b += cell.dry_patch * 0.55 + cell.grain * 0.82 + laid_rib * 0.9 - cell.tea_warm;
-
+        mix,
+    ) + cell.dry_patch * 0.55
+        + cell.grain * 0.82
+        + laid * 0.9
+        - cell.tea_warm;
     (
         r.round().clamp(140.0, 238.0) as u8,
         g.round().clamp(118.0, 224.0) as u8,
@@ -278,39 +225,36 @@ fn sample_aged_paper_rgb_fast(
     )
 }
 
-/// Samples the procedural three-layer aged parchment background RGB for cell `(x, y)`
-/// using the precomputed viewport vignette LUT and periodic 256×512 parchment grain tile.
 #[allow(dead_code)]
-pub fn sample_aged_paper_rgb(x: u16, y: u16, viewport: Rect, scroll_offset: usize) -> (u8, u8, u8) {
-    let tile_lut = paper_tile_lut();
-    with_vignette_lut(viewport, |vig_lut| {
-        sample_aged_paper_rgb_fast(x, y, viewport, scroll_offset, vig_lut, tile_lut)
+pub fn sample_aged_paper_rgb(x: u16, y: u16, vp: Rect, scroll: usize) -> (u8, u8, u8) {
+    let tile = paper_tile_lut();
+    with_vignette_lut(vp, |vig| {
+        sample_aged_paper_rgb_fast(x, y, vp, scroll, vig, tile)
     })
 }
 
-/// Samples an optional tactile fiber speck (`'·'`, `'⠂'`, `'⠄'`, `'⠐'`, `'⠠'`) for a blank cell.
-///
-/// The foreground color is strictly `12..=18` RGB steps darker than `bg_rgb`.
 pub fn sample_fiber_speck(
     x: u16,
     y: u16,
-    scroll_offset: usize,
-    bg_rgb: (u8, u8, u8),
+    scroll: usize,
+    bg: (u8, u8, u8),
 ) -> Option<(&'static str, Color)> {
-    let sy = (y as u64).wrapping_add(scroll_offset as u64) as i64;
-    let h = hash2d(i64::from(x), sy, AGED_PAPER_SEED ^ 0x9E37_79B9_7F4A_7C15);
-    // ~4.3% density (11/256), suppressed cleanly at deterministic spacing.
-    if (h & 0xFF) >= 11 {
-        return None;
-    }
-    let glyph = FIBER_GLYPHS[((h >> 12) as usize) % FIBER_GLYPHS.len()];
-    let delta = 12 + (((h >> 8) % 7) as u8); // 12..=18 darker steps
-    let fg = Color::Rgb(
-        bg_rgb.0.saturating_sub(delta),
-        bg_rgb.1.saturating_sub(delta),
-        bg_rgb.2.saturating_sub(delta),
+    let h = hash2d(
+        i64::from(x),
+        (y as u64).wrapping_add(scroll as u64) as i64,
+        AGED_PAPER_SEED ^ 0x9E37_79B9_7F4A_7C15,
     );
-    Some((glyph, fg))
+    ((h & 0xFF) < 11).then(|| {
+        let d = 12 + (((h >> 8) % 7) as u8);
+        (
+            FIBER_GLYPHS[((h >> 12) as usize) % FIBER_GLYPHS.len()],
+            Color::Rgb(
+                bg.0.saturating_sub(d),
+                bg.1.saturating_sub(d),
+                bg.2.saturating_sub(d),
+            ),
+        )
+    })
 }
 
 #[inline]
@@ -318,43 +262,41 @@ fn is_trailing_half_of_wide_char(buf: &Buffer, x: u16, y: u16) -> bool {
     x > buf.area.x && buf[(x - 1, y)].symbol().width() > 1
 }
 
-/// Renders procedural aged parchment texture directly into `buf` across `area`.
-pub fn render_aged_paper_bg(buf: &mut Buffer, area: Rect, scroll_offset: usize) {
-    render_aged_paper_pane_scroll(buf, area, area, scroll_offset);
+fn clamp_bounds(r: Rect, b: Rect) -> Option<(u16, u16, u16, u16)> {
+    let (xs, ys, xe, ye) = (
+        r.x.max(b.x),
+        r.y.max(b.y),
+        r.right().min(b.right()),
+        r.bottom().min(b.bottom()),
+    );
+    (xs < xe && ys < ye).then_some((xs, ys, xe, ye))
 }
 
-/// Renders aged parchment texture for a sub-pane (`pane_inner`) using a shared outer `viewport`
-/// so vignette continuity holds across columns while stains/fibers scroll with `scroll_offset`.
-pub fn render_aged_paper_pane_scroll(
-    buf: &mut Buffer,
-    pane_inner: Rect,
-    viewport: Rect,
-    scroll_offset: usize,
-) {
-    let x_start = pane_inner.x.max(buf.area.x);
-    let y_start = pane_inner.y.max(buf.area.y);
-    let x_end = pane_inner.right().min(buf.area.right());
-    let y_end = pane_inner.bottom().min(buf.area.bottom());
-    if x_start >= x_end || y_start >= y_end {
-        return;
-    }
+pub fn render_aged_paper_bg(buf: &mut Buffer, area: Rect, scroll: usize) {
+    render_aged_paper_pane_scroll(buf, area, area, scroll);
+}
 
-    let ink_fg = Color::Rgb(INK_PRIMARY_RGB.0, INK_PRIMARY_RGB.1, INK_PRIMARY_RGB.2);
-    let tile_lut = paper_tile_lut();
-    with_vignette_lut(viewport, |vig_lut| {
-        for y in y_start..y_end {
-            for x in x_start..x_end {
-                let bg_rgb =
-                    sample_aged_paper_rgb_fast(x, y, viewport, scroll_offset, vig_lut, tile_lut);
-                let is_wide_tail = is_trailing_half_of_wide_char(buf, x, y);
+pub fn render_aged_paper_pane_scroll(buf: &mut Buffer, pane: Rect, vp: Rect, scroll: usize) {
+    let Some((xs, ys, xe, ye)) = clamp_bounds(pane, buf.area) else {
+        return;
+    };
+    let (ink, tile) = (
+        Color::Rgb(INK_PRIMARY_RGB.0, INK_PRIMARY_RGB.1, INK_PRIMARY_RGB.2),
+        paper_tile_lut(),
+    );
+    with_vignette_lut(vp, |vig| {
+        for y in ys..ye {
+            for x in xs..xe {
+                let bg = sample_aged_paper_rgb_fast(x, y, vp, scroll, vig, tile);
+                let tail = is_trailing_half_of_wide_char(buf, x, y);
                 let cell = &mut buf[(x, y)];
-                cell.set_bg(Color::Rgb(bg_rgb.0, bg_rgb.1, bg_rgb.2));
-                if cell.symbol() == " " && !is_wide_tail {
-                    if let Some((glyph, fg)) = sample_fiber_speck(x, y, scroll_offset, bg_rgb) {
-                        cell.set_symbol(glyph);
+                cell.set_bg(Color::Rgb(bg.0, bg.1, bg.2));
+                if cell.symbol() == " " && !tail {
+                    if let Some((g, fg)) = sample_fiber_speck(x, y, scroll, bg) {
+                        cell.set_symbol(g);
                         cell.set_fg(fg);
                     } else {
-                        cell.set_fg(ink_fg);
+                        cell.set_fg(ink);
                     }
                 }
             }
@@ -362,70 +304,55 @@ pub fn render_aged_paper_pane_scroll(
     });
 }
 
-#[inline]
-fn scroll_for_point(x: u16, y: u16, scroll_regions: &[(Rect, usize)]) -> usize {
-    for &(rect, scroll) in scroll_regions {
-        if x >= rect.x && x < rect.right() && y >= rect.y && y < rect.bottom() {
-            return scroll;
-        }
-    }
-    0
-}
-
-/// Restores tactile fiber specks on blank background cells after transparent widgets (`Paragraph`,
-/// `Block`, `List`) have emitted plain spaces over the parchment backdrop.
 pub fn restore_blank_paper_fibers(
     buf: &mut Buffer,
     area: Rect,
-    viewport: Rect,
+    vp: Rect,
     scroll_regions: &[(Rect, usize)],
     cursor_pos: Option<(u16, u16)>,
 ) {
-    let x_start = area.x.max(buf.area.x);
-    let y_start = area.y.max(buf.area.y);
-    let x_end = area.right().min(buf.area.right());
-    let y_end = area.bottom().min(buf.area.bottom());
-    if x_start >= x_end || y_start >= y_end {
+    let Some((xs, ys, xe, ye)) = clamp_bounds(area, buf.area) else {
         return;
-    }
-
-    let tile_lut = paper_tile_lut();
-    with_vignette_lut(viewport, |vig_lut| {
-        for y in y_start..y_end {
-            for x in x_start..x_end {
+    };
+    let tile = paper_tile_lut();
+    with_vignette_lut(vp, |vig| {
+        for y in ys..ye {
+            for x in xs..xe {
                 if cursor_pos == Some((x, y)) {
                     continue;
                 }
-                let scroll = scroll_for_point(x, y, scroll_regions);
-                let bg_rgb = sample_aged_paper_rgb_fast(x, y, viewport, scroll, vig_lut, tile_lut);
-                let expected_bg = Color::Rgb(bg_rgb.0, bg_rgb.1, bg_rgb.2);
+                let scroll = scroll_regions
+                    .iter()
+                    .find_map(|&(r, s)| {
+                        (x >= r.x && x < r.right() && y >= r.y && y < r.bottom()).then_some(s)
+                    })
+                    .unwrap_or(0);
+                let bg = sample_aged_paper_rgb_fast(x, y, vp, scroll, vig, tile);
+                let expected = Color::Rgb(bg.0, bg.1, bg.2);
                 if is_trailing_half_of_wide_char(buf, x, y) {
                     if buf[(x, y)].bg == Color::Reset {
-                        buf[(x, y)].set_bg(expected_bg);
+                        buf[(x, y)].set_bg(expected);
                     }
                     continue;
                 }
-                let left_is_space = x > x_start && buf[(x - 1, y)].symbol() == " ";
-                let right_is_space = x + 1 < x_end && buf[(x + 1, y)].symbol() == " ";
-                let cell = &buf[(x, y)];
-                if cell.symbol() != " " || cell.bg != expected_bg || !cell.modifier.is_empty() {
-                    continue;
-                }
-                // Only populate isolated interior blank margins so dots never crowd glyphs or borders.
-                if !left_is_space || !right_is_space {
-                    continue;
-                }
-                if let Some((glyph, fg)) = sample_fiber_speck(x, y, scroll, bg_rgb) {
-                    let mut_cell = &mut buf[(x, y)];
-                    mut_cell.set_symbol(glyph);
-                    mut_cell.set_fg(fg);
+                if x > xs
+                    && x + 1 < xe
+                    && buf[(x - 1, y)].symbol() == " "
+                    && buf[(x + 1, y)].symbol() == " "
+                    && buf[(x, y)].symbol() == " "
+                    && buf[(x, y)].bg == expected
+                    && buf[(x, y)].modifier.is_empty()
+                    && let Some((g, fg)) = sample_fiber_speck(x, y, scroll, bg)
+                {
+                    let c = &mut buf[(x, y)];
+                    c.set_symbol(g);
+                    c.set_fg(fg);
                 }
             }
         }
     });
 }
 
-/// Checks whether a frame contains the exact base theme metadata expected for `AgedParchment`.
 #[cfg(test)]
 pub fn aged_parchment_theme() -> Theme {
     crate::theme::ThemePreset::AgedParchment.theme()

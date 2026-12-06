@@ -1,6 +1,5 @@
 use super::*;
 
-/// Left column: Top = Global config (`规则` / `技能` / `About Me`), Middle = Workspace-grouped session tree (`会话(N)`), Bottom = `TODO │ 汇率 │ 定时任务`.
 pub(super) fn render_left_column(
     frame: &mut Frame,
     app: &mut App,
@@ -9,41 +8,28 @@ pub(super) fn render_left_column(
     paper: &mut PaperRenderContext,
 ) {
     if area.height < 18 {
-        render_sidebar(frame, app, area, paper);
-        return;
+        return render_sidebar(frame, app, area, paper);
     }
-
     if area.height < 24 {
-        let left_rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Min(8),           // Top: 会话(N) tree
-                Constraint::Length(bottom_h), // Bottom: TODO / 汇率 / 定时任务 Tabs
-            ])
-            .split(area);
-
-        render_sidebar(frame, app, left_rows[0], paper);
-        render_left_bottom_panel(frame, app, left_rows[1], paper);
-        return;
+        let rows = Layout::vertical([Constraint::Min(8), Constraint::Length(bottom_h)]).split(area);
+        render_sidebar(frame, app, rows[0], paper);
+        return render_left_bottom_panel(frame, app, rows[1], paper);
     }
-
     let top_h = 6u16.min(area.height.saturating_sub(bottom_h.saturating_add(6)));
-    let left_rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(top_h), // Top: 全局配置 (规则 / 技能 / MCP / About Me)
-            Constraint::Min(6),        // Middle: 会话(N) tree
-            Constraint::Length(bottom_h), // Bottom: TODO / 汇率 / 定时任务 Tabs
-        ])
-        .split(area);
-
-    render_top_config_panel(frame, app, left_rows[0]);
-    render_sidebar(frame, app, left_rows[1], paper);
-    render_left_bottom_panel(frame, app, left_rows[2], paper);
+    let rows = Layout::vertical([
+        Constraint::Length(top_h),
+        Constraint::Min(6),
+        Constraint::Length(bottom_h),
+    ])
+    .split(area);
+    render_top_config_panel(frame, app, rows[0]);
+    render_sidebar(frame, app, rows[1], paper);
+    render_left_bottom_panel(frame, app, rows[2], paper);
 }
 
 fn render_top_config_panel(frame: &mut Frame, app: &mut App, area: Rect) {
-    let outer = rounded_panel(app, "全局配置".to_string(), app.theme.bg_panel);
+    let t = app.theme;
+    let outer = rounded_panel(app, "全局配置".into(), t.bg_panel);
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
     if inner.width == 0 || inner.height == 0 {
@@ -51,67 +37,46 @@ fn render_top_config_panel(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 
     let w = inner.width as usize;
-    let skills_count = if !app.categorized_skills.is_empty() {
-        app.categorized_skills.len()
-    } else {
-        app.installed_skills.len()
-    };
-    let skills_hint = format!("{skills_count} 项");
-    let rows: [(&str, &str, Color); 4] = [
-        ("规则", "GEMINI.md", app.theme.accent_amber),
-        ("技能", skills_hint.as_str(), app.theme.accent_green),
-        ("MCP", "服务管理", app.theme.accent_soft),
-        ("About Me", "HUMAN.md", app.theme.accent_brand),
-    ];
-
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(4);
-    for (idx, (label, hint, dot_color)) in rows.iter().enumerate() {
-        if idx >= inner.height as usize {
-            break;
+    let s_hint = format!(
+        "{} 项",
+        if !app.categorized_skills.is_empty() {
+            app.categorized_skills.len()
+        } else {
+            app.installed_skills.len()
         }
-        let left_str = format!("· {label}");
-        let left_w = left_str.width();
-        let hint_w = hint.width();
-        let line = if w > left_w + hint_w + 1 {
-            let gap = w - left_w - hint_w;
+    );
+    #[rustfmt::skip]
+    let rows = [
+        ("规则", "GEMINI.md", t.accent_amber, TopConfigItem::Rules),
+        ("技能", s_hint.as_str(), t.accent_green, TopConfigItem::Skills),
+        ("MCP", "服务管理", t.accent_soft, TopConfigItem::Mcp),
+        ("About Me", "HUMAN.md", t.accent_brand, TopConfigItem::AboutMe),
+    ];
+    let mut lines = Vec::with_capacity(4);
+    for (idx, (label, hint, dot_fg, item)) in
+        rows.into_iter().take(inner.height as usize).enumerate()
+    {
+        let (lw, hw) = (2 + label.width(), hint.width());
+        let line = if w > lw + hw + 1 {
             Line::from(vec![
-                Span::styled("· ", Style::default().fg(*dot_color)),
-                Span::styled(
-                    (*label).to_string(),
-                    Style::default().fg(app.theme.fg_primary),
-                ),
-                Span::raw(" ".repeat(gap)),
-                Span::styled((*hint).to_string(), Style::default().fg(app.theme.fg_muted)),
+                sf("· ", dot_fg),
+                sf(label, t.fg_primary),
+                Span::raw(" ".repeat(w - lw - hw)),
+                sf(hint.to_string(), t.fg_muted),
             ])
         } else {
             clip_line_to_width(
-                &Line::from(vec![
-                    Span::styled("· ", Style::default().fg(*dot_color)),
-                    Span::styled(
-                        (*label).to_string(),
-                        Style::default().fg(app.theme.fg_primary),
-                    ),
-                ]),
+                &Line::from(vec![sf("· ", dot_fg), sf(label, t.fg_primary)]),
                 w,
             )
         };
         lines.push(line);
-
-        let hit_rect = Rect {
-            x: inner.x,
-            y: inner.y + idx as u16,
-            width: inner.width,
-            height: 1,
-        };
-        match idx {
-            0 => app.hits.top_config_rules_row = Some(hit_rect),
-            1 => app.hits.top_config_skills_row = Some(hit_rect),
-            2 => app.hits.top_config_mcp_row = Some(hit_rect),
-            3 => app.hits.top_config_about_me_row = Some(hit_rect),
-            _ => {}
-        }
+        app.hits.register(
+            HitLayer::Base,
+            Rect::new(inner.x, inner.y + idx as u16, inner.width, 1),
+            UiHitAction::TopConfig(item),
+        );
     }
-
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -119,15 +84,15 @@ fn render_schedules_tab_body(frame: &mut Frame, app: &App, inner: Rect) {
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let w = inner.width as usize;
+    let (w, t) = (inner.width as usize, app.theme);
     let lines = vec![
         Line::from(Span::styled(
             truncate_str("· 暂无定时任务", w),
-            Style::default().fg(app.theme.fg_secondary),
+            sty(t.fg_secondary),
         )),
         Line::from(Span::styled(
             truncate_str("  输入 /schedule 创建定时任务", w),
-            Style::default().fg(app.theme.fg_muted),
+            sty(t.fg_muted),
         )),
     ];
     frame.render_widget(Paragraph::new(lines), inner);
@@ -147,58 +112,46 @@ fn render_fx_tab_body(
         app.fx_scroll = 0;
         return;
     }
+    let t = app.theme;
+    let refresh_lbl = if app.fx_refresh_in_flight {
+        "[…]"
+    } else {
+        "[↻]"
+    };
+    let header_base = if app.fx_inverted { "100=¥" } else { "¥100" };
+    let (inv_w, ref_w, hdr_w) = ("[⇄ ]".width(), refresh_lbl.width(), header_base.width());
 
-    let visible_h = inner.height as usize;
     let build_fx_lines = |w: usize| -> Vec<Line<'static>> {
-        let invert_lbl = "[⇄ ]";
-        let invert_w = invert_lbl.width();
-        let refresh_lbl = if app.fx_refresh_in_flight {
-            "[…]"
+        let both = w > hdr_w + inv_w + 1 + ref_w;
+        let ref_only = !both && w > hdr_w + ref_w;
+        let h_st = sty_bold(t.accent_amber);
+        let inv_st = if app.fx_inverted {
+            sty_bold(t.accent_brand)
         } else {
-            "[↻]"
+            sty(t.fg_secondary)
         };
-        let refresh_w = refresh_lbl.width();
-        let header_base = if app.fx_inverted { "100=¥" } else { "¥100" };
-        let left_hdr_w = header_base.width();
-        let show_both_btns = w > left_hdr_w + invert_w + 1 + refresh_w;
-        let show_refresh_only = !show_both_btns && w > left_hdr_w + refresh_w;
-
-        let left_hdr_style = Style::default()
-            .fg(app.theme.accent_amber)
-            .add_modifier(Modifier::BOLD);
-        let invert_style = if app.fx_inverted {
-            Style::default()
-                .fg(app.theme.accent_brand)
-                .add_modifier(Modifier::BOLD)
+        let ref_st = if app.fx_refresh_in_flight {
+            sty_bold(t.accent_brand)
         } else {
-            Style::default().fg(app.theme.fg_secondary)
-        };
-        let refresh_style = if app.fx_refresh_in_flight {
-            Style::default()
-                .fg(app.theme.accent_brand)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(app.theme.fg_secondary)
+            sty(t.fg_secondary)
         };
 
-        let header_line = if show_both_btns {
-            let gap = w - left_hdr_w - invert_w - 1 - refresh_w;
+        let hdr_line = if both {
             Line::from(vec![
-                Span::styled(header_base, left_hdr_style),
-                Span::raw(" ".repeat(gap)),
-                Span::styled(invert_lbl, invert_style),
+                Span::styled(header_base, h_st),
+                Span::raw(" ".repeat(w - hdr_w - inv_w - 1 - ref_w)),
+                Span::styled("[⇄ ]", inv_st),
                 Span::raw(" "),
-                Span::styled(refresh_lbl, refresh_style),
+                Span::styled(refresh_lbl, ref_st),
             ])
-        } else if show_refresh_only {
-            let gap = w - left_hdr_w - refresh_w;
+        } else if ref_only {
             Line::from(vec![
-                Span::styled(header_base, left_hdr_style),
-                Span::raw(" ".repeat(gap)),
-                Span::styled(refresh_lbl, refresh_style),
+                Span::styled(header_base, h_st),
+                Span::raw(" ".repeat(w - hdr_w - ref_w)),
+                Span::styled(refresh_lbl, ref_st),
             ])
         } else {
-            clip_line_to_width(&Line::from(Span::styled(header_base, left_hdr_style)), w)
+            clip_line_to_width(&Line::from(Span::styled(header_base, h_st)), w)
         };
 
         let entries = [
@@ -208,372 +161,229 @@ fn render_fx_tab_body(
             ("TR ₺", app.fx_rates.try_rate),
             ("AR $", app.fx_rates.ars),
         ];
-
         let mut lines = Vec::with_capacity(entries.len() + 1);
-        lines.push(header_line);
+        lines.push(hdr_line);
         for (tag, rate) in entries {
-            let val_str = if app.fx_inverted {
+            let val = if app.fx_inverted {
                 format_foreign_100_to_cny(rate)
             } else {
                 format_cny_100_amount(rate)
             };
-            let max_tag_w = w.saturating_sub(val_str.width() + 1).max(2);
-            let label = truncate_str(tag, max_tag_w);
-            let gap = w.saturating_sub(label.width() + val_str.width()).max(1);
-            lines.push(clip_line_to_width(
-                &Line::from(vec![
-                    Span::styled(label, Style::default().fg(app.theme.fg_secondary)),
-                    Span::raw(" ".repeat(gap)),
-                    Span::styled(
-                        val_str,
-                        Style::default()
-                            .fg(app.theme.fg_primary)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]),
-                w,
-            ));
+            let lbl = truncate_str(tag, w.saturating_sub(val.width() + 1).max(2));
+            let gap = w.saturating_sub(lbl.width() + val.width()).max(1);
+            let row = Line::from(vec![
+                Span::styled(lbl, sty(t.fg_secondary)),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(val, sty_bold(t.fg_primary)),
+            ]);
+            lines.push(clip_line_to_width(&row, w));
         }
         lines
     };
 
-    let mut lines = build_fx_lines(inner.width as usize);
-    let has_scrollbar = lines.len() > visible_h && visible_h > 0 && area.width >= 10;
-    let content_w = if has_scrollbar {
-        inner.width.saturating_sub(1).max(6)
-    } else {
-        inner.width
-    };
-    if has_scrollbar {
-        lines = build_fx_lines(content_w as usize);
-    }
-
-    let max_s = lines.len().saturating_sub(visible_h) as u16;
-    app.fx_max_scroll = max_s;
-    app.fx_scroll = app.fx_scroll.min(max_s);
-    apply_aged_paper_scroll_pane(frame, area, paper, app.fx_scroll as usize);
-
-    let start = app.fx_scroll as usize;
-    let end = (start + visible_h).min(lines.len());
-    let content_rect = Rect {
-        x: inner.x,
-        y: inner.y,
-        width: content_w,
-        height: inner.height,
-    };
-
-    let w = content_w as usize;
-    let invert_w = "[⇄ ]".width();
-    let refresh_w = if app.fx_refresh_in_flight {
-        "[…]"
-    } else {
-        "[↻]"
-    }
-    .width();
-    let left_hdr_w = if app.fx_inverted { "100=¥" } else { "¥100" }.width();
-    let show_both_btns = w > left_hdr_w + invert_w + 1 + refresh_w;
-    let show_refresh_only = !show_both_btns && w > left_hdr_w + refresh_w;
-    if start == 0 && (show_both_btns || show_refresh_only) {
-        let rw = refresh_w as u16;
-        let refresh_x = content_rect.right().saturating_sub(rw);
-        app.hits.fx_refresh_btn = Some(Rect {
-            x: refresh_x,
-            y: content_rect.y,
-            width: rw,
-            height: 1,
+    let (max_s, start, cw, sb) =
+        render_scrollable_pane(frame, t, area, inner, paper, app.fx_scroll as usize, |w| {
+            build_fx_lines(w as usize)
         });
-        if show_both_btns {
-            let iw = invert_w as u16;
-            app.hits.fx_invert_btn = Some(Rect {
-                x: refresh_x.saturating_sub(1 + iw),
-                y: content_rect.y,
-                width: iw,
-                height: 1,
-            });
-        }
+    if let Some(r) = sb {
+        app.hits.set_panel(PanelZone::TodoScrollbar, r);
     }
+    app.fx_max_scroll = max_s as u16;
+    app.fx_scroll = start as u16;
 
-    frame.render_widget(Paragraph::new(lines[start..end].to_vec()), content_rect);
-
-    if has_scrollbar {
-        let sb_area = render_panel_scrollbar(
-            frame,
-            app,
-            area,
-            inner,
-            max_s as usize,
-            app.fx_scroll as usize,
+    let content_r = Rect::new(inner.x, inner.y, cw, inner.height);
+    let both = (cw as usize) > hdr_w + inv_w + 1 + ref_w;
+    let ref_only = !both && (cw as usize) > hdr_w + ref_w;
+    if start == 0 && (both || ref_only) {
+        let rw = ref_w as u16;
+        let rx = content_r.right().saturating_sub(rw);
+        app.hits.register(
+            HitLayer::Base,
+            Rect::new(rx, content_r.y, rw, 1),
+            UiHitAction::FxRefresh,
         );
-        app.hits.todo_scrollbar = Some(sb_area);
+        if both {
+            let iw = inv_w as u16;
+            app.hits.register(
+                HitLayer::Base,
+                Rect::new(rx.saturating_sub(1 + iw), content_r.y, iw, 1),
+                UiHitAction::FxInvert,
+            );
+        }
     }
 }
 
-/// Left column middle: Workspace-grouped collapsible session tree (`会话(N)`).
-fn render_sidebar(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut PaperRenderContext) {
-    let title = format!("会话({})", app.sessions.len());
-    let outer = rounded_panel(app, title, app.theme.bg_panel);
+fn collapsible_header_line(
+    indent: &str,
+    label: &str,
+    label_fg: Color,
+    count: usize,
+    collapsed: bool,
+    contains_active: bool,
+    t: Theme,
+) -> Line<'static> {
+    let mut spans = Vec::with_capacity(5);
+    if !indent.is_empty() {
+        spans.push(Span::raw(indent.to_string()));
+    }
+    spans.push(Span::styled(
+        if collapsed { "▸ " } else { "▾ " },
+        sty_bold(t.accent_brand),
+    ));
+    spans.push(Span::styled(label.to_string(), sty_bold(label_fg)));
+    spans.push(Span::styled(format!(" ({count})"), sty(t.fg_muted)));
+    if collapsed && contains_active {
+        spans.push(Span::styled(" ●", sty_bold(t.accent_brand)));
+    }
+    Line::from(spans)
+}
 
+fn render_sidebar_top_pills(frame: &mut Frame, app: &mut App, area: Rect, textured: bool) {
+    if area.width < 30 {
+        return;
+    }
+    let t = app.theme;
+    let obg = |st| opt_bg(st, t.bg_panel, textured);
+    let search_on = app.sidebar_search_active || !app.sidebar_search_query.text.is_empty();
+    let filter_on = app.sidebar_filter != SidebarSessionFilter::All
+        || matches!(&app.modal, ModalState::PopupMenu(p) if matches!(p.kind, PopupMenuKind::SidebarFilter));
+    let on_st = |on| {
+        if on {
+            sty_bg_bold(t.bg_base, t.accent_brand)
+        } else {
+            obg(sty(t.fg_secondary))
+        }
+    };
+    #[rustfmt::skip]
+    let pills = [
+        ("[🔍]", on_st(search_on), UiHitAction::ToggleSidebarSearch),
+        ("[+]", obg(sty_bold(t.accent_green)), UiHitAction::OpenAddWorkspace),
+        ("[\u{F0232}]", on_st(filter_on), UiHitAction::OpenSidebarFilterMenu),
+        ("[\u{F0236}]", obg(if app.sidebar_filter == SidebarSessionFilter::All { sty_bold(t.accent_amber) } else { sty(t.fg_muted) }), UiHitAction::ToggleAllWorkspaces),
+    ];
+    let total_w: u16 = pills.iter().map(|(l, _, _)| l.width() as u16).sum::<u16>() + 3;
+    let mut rx = area.right().saturating_sub(2);
+    if rx < area.x + 11 + total_w {
+        return;
+    }
+    for (idx, (lbl, st, act)) in pills.into_iter().enumerate().rev() {
+        let w = lbl.width() as u16;
+        rx -= w;
+        let r = Rect::new(rx, area.y, w, 1);
+        frame.render_widget(Paragraph::new(Span::styled(lbl, st)), r);
+        app.hits.register(HitLayer::Base, r, act);
+        if idx > 0 {
+            rx = rx.saturating_sub(1);
+        }
+    }
+}
+
+fn render_sidebar(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut PaperRenderContext) {
+    let t = app.theme;
+    let outer = rounded_panel(app, format!("会话({})", app.sessions.len()), t.bg_panel);
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
+    render_sidebar_top_pills(frame, app, area, paper.textured);
 
-    // Top-right clickable icon pills on sidebar top border: `[🔍]` `[+]` `[󰈲]` `[󰈶]`
-    if area.width >= 30 {
-        let fold_lbl = "[\u{F0236}]";
-        let filter_lbl = "[\u{F0232}]";
-        let add_lbl = "[+]";
-        let search_lbl = "[🔍]";
-        let fold_w = fold_lbl.width() as u16;
-        let filter_w = filter_lbl.width() as u16;
-        let add_w = add_lbl.width() as u16;
-        let search_w = search_lbl.width() as u16;
-        let total_btns_w = search_w + 1 + add_w + 1 + filter_w + 1 + fold_w;
-        let right_edge = area.right().saturating_sub(2);
-        if right_edge >= area.x + 11 + total_btns_w {
-            let fold_x = right_edge - fold_w;
-            let filter_x = fold_x.saturating_sub(1 + filter_w);
-            let add_x = filter_x.saturating_sub(1 + add_w);
-            let search_x = add_x.saturating_sub(1 + search_w);
-            let search_rect = Rect {
-                x: search_x,
-                y: area.y,
-                width: search_w,
-                height: 1,
-            };
-            let add_rect = Rect {
-                x: add_x,
-                y: area.y,
-                width: add_w,
-                height: 1,
-            };
-            let filter_rect = Rect {
-                x: filter_x,
-                y: area.y,
-                width: filter_w,
-                height: 1,
-            };
-            let fold_rect = Rect {
-                x: fold_x,
-                y: area.y,
-                width: fold_w,
-                height: 1,
-            };
-            let search_st =
-                if app.sidebar_search_active || !app.sidebar_search_query.text.is_empty() {
-                    Style::default()
-                        .fg(app.theme.bg_base)
-                        .bg(app.theme.accent_brand)
-                        .add_modifier(Modifier::BOLD)
-                } else if paper.textured {
-                    Style::default().fg(app.theme.fg_secondary)
-                } else {
-                    Style::default()
-                        .fg(app.theme.fg_secondary)
-                        .bg(app.theme.bg_panel)
-                };
-            let mut add_st = Style::default()
-                .fg(app.theme.accent_green)
-                .add_modifier(Modifier::BOLD);
-            let filter_active = app.sidebar_filter != SidebarSessionFilter::All
-                || matches!(
-                    app.modal,
-                    ModalState::PopupMenu(PopupMenuState {
-                        kind: PopupMenuKind::SidebarFilter,
-                        ..
-                    })
-                );
-            let filter_st = if filter_active {
-                Style::default()
-                    .fg(app.theme.bg_base)
-                    .bg(app.theme.accent_brand)
-                    .add_modifier(Modifier::BOLD)
-            } else if paper.textured {
-                Style::default().fg(app.theme.fg_secondary)
-            } else {
-                Style::default()
-                    .fg(app.theme.fg_secondary)
-                    .bg(app.theme.bg_panel)
-            };
-            let mut fold_st = if app.sidebar_filter == SidebarSessionFilter::All {
-                Style::default()
-                    .fg(app.theme.accent_amber)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(app.theme.fg_muted)
-            };
-            if !paper.textured {
-                add_st = add_st.bg(app.theme.bg_panel);
-                fold_st = fold_st.bg(app.theme.bg_panel);
-            }
-            frame.render_widget(
-                Paragraph::new(Span::styled(search_lbl, search_st)),
-                search_rect,
-            );
-            frame.render_widget(Paragraph::new(Span::styled(add_lbl, add_st)), add_rect);
-            frame.render_widget(
-                Paragraph::new(Span::styled(filter_lbl, filter_st)),
-                filter_rect,
-            );
-            frame.render_widget(Paragraph::new(Span::styled(fold_lbl, fold_st)), fold_rect);
-            app.hits.sidebar_search_btn = Some(search_rect);
-            app.hits.add_workspace_btn = Some(add_rect);
-            app.hits.sidebar_filter_btn = Some(filter_rect);
-            app.hits.toggle_all_workspaces_btn = Some(fold_rect);
+    let mut cur_area = inner;
+    let pop_top_row = |r: &mut Rect| {
+        let top = Rect::new(r.x, r.y, r.width, 1);
+        *r = Rect::new(r.x, r.y + 1, r.width, r.height - 1);
+        top
+    };
+    if (app.sidebar_search_active || !app.sidebar_search_query.text.is_empty())
+        && cur_area.height >= 2
+    {
+        let sr = pop_top_row(&mut cur_area);
+        let q_disp = truncate_str(
+            &app.sidebar_search_query.text,
+            (sr.width as usize).saturating_sub(8),
+        );
+        let q_w = q_disp.width();
+        let mut s_spans = vec![sfb("过滤: ", t.accent_brand), sf(q_disp, t.fg_primary)];
+        if app.sidebar_search_active && app.cursor_blink_visible() {
+            s_spans.push(sfb("▁", t.accent_brand));
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(s_spans)).style(Style::new().bg(t.bg_surface)),
+            sr,
+        );
+        let pfx_w = "过滤: ".width();
+        if app.sidebar_search_active
+            && matches!(app.modal, ModalState::None)
+            && sr.width > pfx_w as u16
+        {
+            let off = (pfx_w + app.sidebar_search_query.cursor_display_width().min(q_w)) as u16;
+            let pos = (sr.x.saturating_add(off).min(sr.right() - 1), sr.y);
+            frame.set_cursor_position(pos);
+            paper.cursor_pos = Some(pos);
         }
     }
 
-    let show_search_row = app.sidebar_search_active || !app.sidebar_search_query.text.is_empty();
-    let after_search_area = if show_search_row && inner.height >= 2 {
-        let split = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Min(1)])
-            .split(inner);
-        let search_row = split[0];
-        let mut s_spans = vec![Span::styled(
-            "过滤: ",
-            Style::default()
-                .fg(app.theme.accent_brand)
-                .add_modifier(Modifier::BOLD),
-        )];
-        let q_max = (search_row.width as usize).saturating_sub(8);
-        let q_display = truncate_str(&app.sidebar_search_query.text, q_max);
-        let q_disp_w = q_display.width();
-        s_spans.push(Span::styled(
-            q_display,
-            Style::default().fg(app.theme.fg_primary),
-        ));
-        if app.sidebar_search_active && app.cursor_blink_visible() {
-            s_spans.push(Span::styled(
-                "▁",
-                Style::default()
-                    .fg(app.theme.accent_brand)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-        frame.render_widget(
-            Paragraph::new(Line::from(s_spans)).style(Style::default().bg(app.theme.bg_surface)),
-            search_row,
+    if app.sidebar_filter != SidebarSessionFilter::All && cur_area.height >= 2 {
+        let fr = pop_top_row(&mut cur_area);
+        let (cw, pfx) = ("[×]".width(), "筛选: ");
+        let mode = format!(
+            "{} ({})",
+            app.sidebar_filter.label(),
+            app.sidebar_tree_rows.len()
         );
-        let prefix_w = "过滤: ".width();
-        if app.sidebar_search_active
-            && matches!(app.modal, ModalState::None)
-            && search_row.width > prefix_w as u16
-            && search_row.height >= 1
-        {
-            let cx = search_row
-                .x
-                .saturating_add(
-                    (prefix_w
-                        + app
-                            .sidebar_search_query
-                            .cursor_display_width()
-                            .min(q_disp_w)) as u16,
-                )
-                .min(search_row.right().saturating_sub(1));
-            frame.set_cursor_position((cx, search_row.y));
-            paper.cursor_pos = Some((cx, search_row.y));
-        }
-        split[1]
-    } else {
-        inner
-    };
-
-    let show_filter_row = app.sidebar_filter != SidebarSessionFilter::All;
-    let list_area = if show_filter_row && after_search_area.height >= 2 {
-        let split = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Min(1)])
-            .split(after_search_area);
-        let filter_row = split[0];
-        let clear_lbl = "[×]";
-        let clear_w = clear_lbl.width();
-        let row_w = filter_row.width as usize;
-        let count = app.sidebar_tree_rows.len();
-        let prefix_lbl = "筛选: ";
-        let mode_lbl = format!("{} ({count})", app.sidebar_filter.label());
-        let max_mode_w = row_w.saturating_sub(prefix_lbl.width() + clear_w + 1);
-        let mode_shown = truncate_str(&mode_lbl, max_mode_w);
-        let gap = row_w
-            .saturating_sub(prefix_lbl.width() + mode_shown.width() + clear_w)
+        let shown = truncate_str(
+            &mode,
+            (fr.width as usize).saturating_sub(pfx.width() + cw + 1),
+        );
+        let gap = (fr.width as usize)
+            .saturating_sub(pfx.width() + shown.width() + cw)
             .max(1);
-        let f_spans = vec![
-            Span::styled(
-                prefix_lbl,
-                Style::default()
-                    .fg(app.theme.accent_brand)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                mode_shown,
-                Style::default()
-                    .fg(app.theme.fg_primary)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" ".repeat(gap)),
-            Span::styled(
-                clear_lbl,
-                Style::default()
-                    .fg(app.theme.fg_secondary)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ];
         frame.render_widget(
-            Paragraph::new(Line::from(f_spans)).style(Style::default().bg(app.theme.bg_surface)),
-            filter_row,
+            Paragraph::new(Line::from(vec![
+                sfb(pfx, t.accent_brand),
+                sfb(shown, t.fg_primary),
+                Span::raw(" ".repeat(gap)),
+                sfb("[×]", t.fg_secondary),
+            ]))
+            .style(Style::new().bg(t.bg_surface)),
+            fr,
         );
-        if filter_row.width >= clear_w as u16 {
-            app.hits.sidebar_filter_clear_btn = Some(Rect {
-                x: filter_row.right().saturating_sub(clear_w as u16),
-                y: filter_row.y,
-                width: clear_w as u16,
-                height: 1,
-            });
+        if fr.width >= cw as u16 {
+            app.hits.register(
+                HitLayer::Base,
+                Rect::new(fr.right() - cw as u16, fr.y, cw as u16, 1),
+                UiHitAction::ClearSidebarFilter,
+            );
         }
-        split[1]
-    } else {
-        after_search_area
-    };
+    }
 
     let searching = !app.sidebar_search_query.text.trim().is_empty();
     let archive_expanded =
         !app.archive_collapsed || (searching && !app.archive_tree_rows.is_empty());
-    let archive_count = app.archived_tree_indices.len();
     let archive_row_count = app.archive_tree_rows.len();
-    let archive_contains_active = app
-        .active_session()
-        .is_some_and(|s| app.is_session_archived(&s.id));
-
-    let (active_tree_area, archive_dock_area) = if list_area.height >= 2 {
-        let has_divider = list_area.height >= 4;
-        let archive_body_h: u16 = if !archive_expanded {
+    let (tree_area, dock_area) = if cur_area.height >= 2 {
+        let has_div = cur_area.height >= 4;
+        let body_h = if !archive_expanded {
             0
         } else if archive_row_count == 0 {
             1
         } else {
-            let max_body = ((list_area
-                .height
-                .saturating_sub(if has_divider { 3 } else { 2 }))
-                / 2)
-            .max(2);
-            (archive_row_count as u16).min(max_body)
+            (archive_row_count as u16)
+                .min((cur_area.height.saturating_sub(if has_div { 3 } else { 2 }) / 2).max(2))
         };
-        let archive_total_h = ((if has_divider { 1 } else { 0 }) + 1 + archive_body_h)
-            .min(list_area.height.saturating_sub(1));
-        let split = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(1), Constraint::Length(archive_total_h)])
-            .split(list_area);
-        (split[0], Some(split[1]))
+        let total_h = (u16::from(has_div) + 1 + body_h).min(cur_area.height - 1);
+        let s = Layout::vertical([Constraint::Min(1), Constraint::Length(total_h)]).split(cur_area);
+        (s[0], Some(s[1]))
     } else {
-        (list_area, None)
+        (cur_area, None)
     };
 
-    // Cover the full interior width between left/right borders so clicking anywhere on a row works
-    app.hits.sidebar_inner = Some(Rect {
-        x: area.x.saturating_add(1),
-        y: active_tree_area.y,
-        width: area.width.saturating_sub(2),
-        height: active_tree_area.height,
-    });
+    app.hits.set_panel(
+        PanelZone::SidebarInner,
+        Rect::new(
+            area.x + 1,
+            tree_area.y,
+            area.width.saturating_sub(2),
+            tree_area.height,
+        ),
+    );
 
     if app.sidebar_tree_rows.is_empty()
         && !searching
@@ -583,67 +393,46 @@ fn render_sidebar(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut Pape
         )
     {
         app.sidebar_scroll_offset = 0;
-        let mid_y = active_tree_area.y + active_tree_area.height.saturating_sub(2) / 2;
-        let empty_msg = match app.sidebar_filter {
-            SidebarSessionFilter::Resident => "暂无常驻内存的会话",
-            _ => "暂无正在工作的会话",
+        let mid_y = tree_area.y + tree_area.height.saturating_sub(2) / 2;
+        let msg = if app.sidebar_filter == SidebarSessionFilter::Resident {
+            "暂无常驻内存的会话"
+        } else {
+            "暂无正在工作的会话"
         };
-        let msg_w = empty_msg.width() as u16;
-        let msg_x = active_tree_area.x + active_tree_area.width.saturating_sub(msg_w) / 2;
-        let msg_rect = Rect {
-            x: msg_x,
-            y: mid_y,
-            width: msg_w.min(active_tree_area.width),
-            height: 1,
+        let center_r = |txt: &str, y: u16| {
+            let w = (txt.width() as u16).min(tree_area.width);
+            Rect::new(tree_area.x + tree_area.width.saturating_sub(w) / 2, y, w, 1)
         };
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                empty_msg,
-                Style::default().fg(app.theme.fg_muted),
-            ))),
-            msg_rect,
+            Paragraph::new(Line::from(sf(msg, t.fg_muted))),
+            center_r(msg, mid_y),
         );
-        if active_tree_area.height >= 2 && mid_y + 1 < active_tree_area.bottom() {
-            let btn_lbl = "[显示全部]";
-            let btn_w = btn_lbl.width() as u16;
-            let btn_x = active_tree_area.x + active_tree_area.width.saturating_sub(btn_w) / 2;
-            let btn_rect = Rect {
-                x: btn_x,
-                y: mid_y + 1,
-                width: btn_w.min(active_tree_area.width),
-                height: 1,
-            };
+        if tree_area.height >= 2 && mid_y + 1 < tree_area.bottom() {
+            let br = center_r("[显示全部]", mid_y + 1);
             frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    btn_lbl,
-                    Style::default()
-                        .fg(app.theme.accent_brand)
-                        .add_modifier(Modifier::BOLD),
-                ))),
-                btn_rect,
+                Paragraph::new(Line::from(sfb("[显示全部]", t.accent_brand))),
+                br,
             );
-            app.hits.sidebar_filter_show_all_btn = Some(btn_rect);
+            app.hits
+                .register(HitLayer::Base, br, UiHitAction::ClearSidebarFilter);
         }
-    } else if app.sidebar_tree_rows.is_empty() && searching {
+    } else if app.sidebar_tree_rows.is_empty() && (searching || !app.sessions.is_empty()) {
         app.sidebar_scroll_offset = 0;
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "  无匹配会话",
-                Style::default().fg(app.theme.fg_muted),
-            ))),
-            active_tree_area,
-        );
-    } else if app.sidebar_tree_rows.is_empty() && !app.sessions.is_empty() && !searching {
-        app.sidebar_scroll_offset = 0;
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "  所有会话已归档",
-                Style::default().fg(app.theme.fg_muted),
-            ))),
-            active_tree_area,
-        );
+        let msg = if searching {
+            "  无匹配会话"
+        } else {
+            "  所有会话已归档"
+        };
+        frame.render_widget(Paragraph::new(Line::from(sf(msg, t.fg_muted))), tree_area);
     } else {
-        let row_w = active_tree_area.width as usize;
+        let row_w = tree_area.width as usize;
+        let hl = |it: ListItem<'static>, on: bool| {
+            if on {
+                it.style(Style::new().bg(t.bg_highlight))
+            } else {
+                it
+            }
+        };
         let items: Vec<ListItem> = app
             .sidebar_tree_rows
             .iter()
@@ -654,445 +443,271 @@ fn render_sidebar(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut Pape
                     collapsed,
                     contains_active,
                     ..
-                } => {
-                    let arrow = if *collapsed { "▸ " } else { "▾ " };
-                    let mut spans = vec![
-                        Span::styled(
-                            arrow,
-                            Style::default()
-                                .fg(app.theme.accent_brand)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            label.clone(),
-                            Style::default()
-                                .fg(app.theme.accent_amber)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!(" ({count})"),
-                            Style::default().fg(app.theme.fg_muted),
-                        ),
-                    ];
-                    if *collapsed && *contains_active {
-                        spans.push(Span::styled(
-                            " ●",
-                            Style::default()
-                                .fg(app.theme.accent_brand)
-                                .add_modifier(Modifier::BOLD),
-                        ));
-                    }
-                    let item = ListItem::new(Line::from(spans));
-                    if *collapsed && *contains_active {
-                        item.style(Style::default().bg(app.theme.bg_highlight))
-                    } else {
-                        item
-                    }
-                }
+                } => hl(
+                    ListItem::new(collapsible_header_line(
+                        "",
+                        label,
+                        t.accent_amber,
+                        *count,
+                        *collapsed,
+                        *contains_active,
+                        t,
+                    )),
+                    *collapsed && *contains_active,
+                ),
                 SidebarTreeRow::SessionLeaf {
                     session_idx,
                     is_last_in_group,
-                } => {
-                    let item = ListItem::new(build_sidebar_session_leaf_line(
+                } => hl(
+                    ListItem::new(build_sidebar_session_line(
                         app,
                         *session_idx,
-                        *is_last_in_group,
-                    ));
-                    if *session_idx == app.selected_session {
-                        item.style(Style::default().bg(app.theme.bg_highlight))
-                    } else {
-                        item
-                    }
-                }
+                        Some(if *is_last_in_group {
+                            "  └─ "
+                        } else {
+                            "  ├─ "
+                        }),
+                        None,
+                    )),
+                    *session_idx == app.selected_session,
+                ),
                 SidebarTreeRow::FlatSession {
                     session_idx,
                     workspace_badge,
-                } => {
-                    let item = ListItem::new(build_sidebar_flat_session_line(
+                } => hl(
+                    ListItem::new(build_sidebar_session_line(
                         app,
                         *session_idx,
-                        workspace_badge,
-                        row_w,
-                    ));
-                    if *session_idx == app.selected_session {
-                        item.style(Style::default().bg(app.theme.bg_highlight))
-                    } else {
-                        item
-                    }
-                }
+                        None,
+                        Some((workspace_badge, row_w)),
+                    )),
+                    *session_idx == app.selected_session,
+                ),
             })
             .collect();
-
-        let tree_list =
-            List::new(items).highlight_style(Style::default().bg(app.theme.bg_highlight));
-        frame.render_stateful_widget(tree_list, active_tree_area, &mut app.session_list_state);
+        frame.render_stateful_widget(
+            List::new(items).highlight_style(Style::new().bg(t.bg_highlight)),
+            tree_area,
+            &mut app.session_list_state,
+        );
         app.sidebar_scroll_offset = app.session_list_state.offset();
     }
 
-    if let Some(dock) = archive_dock_area {
-        let show_divider = dock.height >= 2 && list_area.height >= 4;
-        if show_divider {
-            let div_rect = Rect {
-                x: dock.x,
-                y: dock.y,
-                width: dock.width,
-                height: 1,
-            };
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    "─".repeat(dock.width as usize),
-                    Style::default().fg(app.theme.border_dim),
-                ))),
-                div_rect,
-            );
-        }
+    if let Some(dock) = dock_area {
+        render_archive_dock(
+            frame,
+            app,
+            area,
+            dock,
+            cur_area.height >= 4,
+            archive_expanded,
+            paper.textured,
+        );
+    }
+}
 
-        let header_y = dock.y + u16::from(show_divider);
-        let add_lbl = "[+]";
-        let add_w = add_lbl.width() as u16;
-        let header_rect = Rect {
-            x: dock.x,
-            y: header_y,
-            width: dock
-                .width
-                .saturating_sub(if dock.width >= 14 { add_w + 1 } else { 0 }),
-            height: 1,
+fn render_archive_dock(
+    frame: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    dock: Rect,
+    allow_div: bool,
+    archive_expanded: bool,
+    textured: bool,
+) {
+    let t = app.theme;
+    let show_div = dock.height >= 2 && allow_div;
+    if show_div {
+        let div = Line::from(Span::styled(
+            "─".repeat(dock.width as usize),
+            sty(t.border_dim),
+        ));
+        frame.render_widget(
+            Paragraph::new(div),
+            Rect::new(dock.x, dock.y, dock.width, 1),
+        );
+    }
+    let header_y = dock.y + u16::from(show_div);
+    let add_w = "[+]".width() as u16;
+    let hdr_w = dock
+        .width
+        .saturating_sub(if dock.width >= 14 { add_w + 1 } else { 0 });
+    app.hits.set_panel(
+        PanelZone::SidebarArchiveHeader,
+        Rect::new(area.x + 1, header_y, area.width.saturating_sub(2), 1),
+    );
+    let contains_active = app
+        .active_session()
+        .is_some_and(|s| app.is_session_archived(&s.id));
+    let hdr_line = collapsible_header_line(
+        "",
+        "归档",
+        t.accent_soft,
+        app.archived_tree_indices.len(),
+        !archive_expanded,
+        contains_active,
+        t,
+    );
+    frame.render_widget(
+        Paragraph::new(hdr_line),
+        Rect::new(dock.x, header_y, hdr_w, 1),
+    );
+
+    if dock.width >= 14 {
+        let ar = Rect::new(dock.right() - add_w, header_y, add_w, 1);
+        let st = if textured {
+            sty_bold(t.accent_green)
+        } else {
+            sty_bg_bold(t.accent_green, t.bg_panel)
         };
-        app.hits.sidebar_archive_header = Some(Rect {
-            x: area.x.saturating_add(1),
-            y: header_y,
-            width: area.width.saturating_sub(2),
-            height: 1,
-        });
-        let arrow = if archive_expanded { "▾ " } else { "▸ " };
-        let mut hdr_spans = vec![
-            Span::styled(
-                arrow,
-                Style::default()
-                    .fg(app.theme.accent_brand)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                "归档",
-                Style::default()
-                    .fg(app.theme.accent_soft)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(" ({archive_count})"),
-                Style::default().fg(app.theme.fg_muted),
-            ),
-        ];
-        if !archive_expanded && archive_contains_active {
-            hdr_spans.push(Span::styled(
-                " ●",
-                Style::default()
-                    .fg(app.theme.accent_brand)
-                    .add_modifier(Modifier::BOLD),
+        frame.render_widget(Paragraph::new(Span::styled("[+]", st)), ar);
+        app.hits
+            .register(HitLayer::Base, ar, UiHitAction::ArchiveAddFolder);
+    }
+
+    let body_y = header_y + 1;
+    let body_h = dock.bottom().saturating_sub(body_y);
+    if !archive_expanded || body_h == 0 {
+        return;
+    }
+    app.hits.set_panel(
+        PanelZone::SidebarArchiveList,
+        Rect::new(area.x + 1, body_y, area.width.saturating_sub(2), body_h),
+    );
+    if app.archive_tree_rows.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled("  暂无归档会话", sty(t.fg_muted)))),
+            Rect::new(dock.x, body_y, dock.width, 1),
+        );
+        return;
+    }
+    let total = app.archive_tree_rows.len();
+    app.archive_scroll_offset = app
+        .archive_scroll_offset
+        .min(total.saturating_sub(body_h as usize));
+    let start = app.archive_scroll_offset;
+    let end = (start + body_h as usize).min(total);
+    for (off, row_item) in app.archive_tree_rows[start..end].iter().enumerate() {
+        let rr = Rect::new(dock.x, body_y + off as u16, dock.width, 1);
+        match row_item {
+            ArchiveTreeRow::FolderHeader {
+                folder_name,
+                count,
+                collapsed,
+                contains_active,
+            } => {
+                let line = collapsible_header_line(
+                    "  ",
+                    folder_name,
+                    t.accent_amber,
+                    *count,
+                    *collapsed,
+                    *contains_active,
+                    t,
+                );
+                frame.render_widget(Paragraph::new(line), rr);
+            }
+            ArchiveTreeRow::SessionLeaf {
+                session_idx,
+                folder_name,
+                is_last_in_group,
+            } => {
+                let pfx = match (folder_name.is_some(), *is_last_in_group) {
+                    (true, true) => "    └─ ",
+                    (true, false) => "    ├─ ",
+                    (false, true) => "  └─ ",
+                    (false, false) => "  ├─ ",
+                };
+                let line = build_sidebar_session_line(app, *session_idx, Some(pfx), None);
+                let mut p = Paragraph::new(line);
+                if *session_idx == app.selected_session {
+                    p = p.style(Style::new().bg(t.bg_highlight));
+                }
+                frame.render_widget(p, rr);
+            }
+        }
+    }
+}
+
+fn build_sidebar_session_line(
+    app: &App,
+    session_idx: usize,
+    tree_prefix: Option<&str>,
+    flat_badge: Option<(&str, usize)>,
+) -> Line<'static> {
+    let t = app.theme;
+    let is_active = session_idx == app.selected_session;
+    let sess = app.sessions.get(session_idx);
+    let is_pinned = sess.is_some_and(|s| app.is_session_pinned(&s.id));
+    let is_running = sess.is_some_and(|s| app.is_session_running_turn(&s.id));
+    let has_q = sess.is_some_and(|s| app.has_pending_question_for_session(&s.id));
+    let in_pool = sess.is_some_and(|s| app.is_session_in_memory_pool(&s.id));
+    let title = sess
+        .map(|s| app.display_session_title(s))
+        .unwrap_or_default();
+
+    let mut spans = Vec::with_capacity(9);
+    if let Some(conn) = tree_prefix {
+        spans.push(Span::styled(conn.to_string(), sty(t.border_dim)));
+    }
+    spans.push(if is_active {
+        Span::styled("▸ ", sty_bold(t.accent_brand))
+    } else {
+        Span::raw("  ")
+    });
+    if is_pinned {
+        spans.push(Span::styled("📌 ", sty(t.accent_amber)));
+    }
+    if is_running {
+        let spin = SPINNER[app.global_spinner_frame() % SPINNER.len()];
+        spans.push(Span::styled(format!("{spin} "), sty_bold(t.accent_green)));
+    }
+    if has_q {
+        spans.push(Span::styled("[?] ", sty_bold(t.accent_amber)));
+    }
+    if !is_running && !has_q && in_pool {
+        spans.push(Span::styled("\u{F035B} ", sty(t.accent_soft)));
+    }
+    let title_st = if is_active {
+        sty_bold(t.accent_brand)
+    } else {
+        sty(t.fg_primary)
+    };
+
+    if let Some((ws_badge, row_w)) = flat_badge {
+        let pfx_w: usize = spans.iter().map(|s| s.content.width()).sum();
+        let cap = 11.min(row_w.saturating_sub(pfx_w + 8));
+        let badge = if cap >= 2 && !ws_badge.is_empty() {
+            truncate_str(ws_badge, cap)
+        } else {
+            String::new()
+        };
+        if !badge.is_empty() {
+            let bw = badge.width();
+            let shown = truncate_str(&title, row_w.saturating_sub(pfx_w + 1 + bw));
+            let gap = row_w.saturating_sub(pfx_w + shown.width() + bw).max(1);
+            spans.push(Span::styled(shown, title_st));
+            spans.push(Span::raw(" ".repeat(gap)));
+            spans.push(Span::styled(badge, sty(t.fg_muted)));
+        } else {
+            spans.push(Span::styled(
+                truncate_str(&title, row_w.saturating_sub(pfx_w)),
+                title_st,
             ));
         }
-        frame.render_widget(Paragraph::new(Line::from(hdr_spans)), header_rect);
-
-        if dock.width >= 14 {
-            let add_rect = Rect {
-                x: dock.right().saturating_sub(add_w),
-                y: header_y,
-                width: add_w,
-                height: 1,
-            };
-            let mut add_st = Style::default()
-                .fg(app.theme.accent_green)
-                .add_modifier(Modifier::BOLD);
-            if !paper.textured {
-                add_st = add_st.bg(app.theme.bg_panel);
-            }
-            frame.render_widget(Paragraph::new(Span::styled(add_lbl, add_st)), add_rect);
-            app.hits.sidebar_archive_add_folder_btn = Some(add_rect);
-        }
-
-        let body_y = header_y.saturating_add(1);
-        let actual_body_h = dock.bottom().saturating_sub(body_y);
-        if archive_expanded && actual_body_h > 0 {
-            app.hits.sidebar_archive_list = Some(Rect {
-                x: area.x.saturating_add(1),
-                y: body_y,
-                width: area.width.saturating_sub(2),
-                height: actual_body_h,
-            });
-            if app.archive_tree_rows.is_empty() {
-                let empty_rect = Rect {
-                    x: dock.x,
-                    y: body_y,
-                    width: dock.width,
-                    height: 1,
-                };
-                frame.render_widget(
-                    Paragraph::new(Line::from(Span::styled(
-                        "  暂无归档会话",
-                        Style::default().fg(app.theme.fg_muted),
-                    ))),
-                    empty_rect,
-                );
-            } else {
-                let max_scroll = archive_row_count.saturating_sub(actual_body_h as usize);
-                app.archive_scroll_offset = app.archive_scroll_offset.min(max_scroll);
-                let start = app.archive_scroll_offset;
-                let end = (start + actual_body_h as usize).min(archive_row_count);
-                for (row_offset, row_item) in app.archive_tree_rows[start..end].iter().enumerate() {
-                    let row_rect = Rect {
-                        x: dock.x,
-                        y: body_y + row_offset as u16,
-                        width: dock.width,
-                        height: 1,
-                    };
-                    match row_item {
-                        ArchiveTreeRow::FolderHeader {
-                            folder_name,
-                            count,
-                            collapsed,
-                            contains_active,
-                        } => {
-                            let f_arrow = if *collapsed { "▸ " } else { "▾ " };
-                            let mut f_spans = vec![
-                                Span::raw("  "),
-                                Span::styled(
-                                    f_arrow,
-                                    Style::default()
-                                        .fg(app.theme.accent_brand)
-                                        .add_modifier(Modifier::BOLD),
-                                ),
-                                Span::styled(
-                                    folder_name.clone(),
-                                    Style::default()
-                                        .fg(app.theme.accent_amber)
-                                        .add_modifier(Modifier::BOLD),
-                                ),
-                                Span::styled(
-                                    format!(" ({count})"),
-                                    Style::default().fg(app.theme.fg_muted),
-                                ),
-                            ];
-                            if *collapsed && *contains_active {
-                                f_spans.push(Span::styled(
-                                    " ●",
-                                    Style::default()
-                                        .fg(app.theme.accent_brand)
-                                        .add_modifier(Modifier::BOLD),
-                                ));
-                            }
-                            frame.render_widget(Paragraph::new(Line::from(f_spans)), row_rect);
-                        }
-                        ArchiveTreeRow::SessionLeaf {
-                            session_idx,
-                            folder_name,
-                            is_last_in_group,
-                        } => {
-                            let line = build_sidebar_session_leaf_line_nested(
-                                app,
-                                *session_idx,
-                                *is_last_in_group,
-                                folder_name.is_some(),
-                            );
-                            let mut p = Paragraph::new(line);
-                            if *session_idx == app.selected_session {
-                                p = p.style(Style::default().bg(app.theme.bg_highlight));
-                            }
-                            frame.render_widget(p, row_rect);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn build_sidebar_session_leaf_line(
-    app: &App,
-    session_idx: usize,
-    is_last_in_group: bool,
-) -> Line<'static> {
-    build_sidebar_session_leaf_line_nested(app, session_idx, is_last_in_group, false)
-}
-
-fn build_sidebar_session_leaf_line_nested(
-    app: &App,
-    session_idx: usize,
-    is_last_in_group: bool,
-    nested: bool,
-) -> Line<'static> {
-    let connector = match (nested, is_last_in_group) {
-        (true, true) => "    └─ ",
-        (true, false) => "    ├─ ",
-        (false, true) => "  └─ ",
-        (false, false) => "  ├─ ",
-    };
-    let is_active = session_idx == app.selected_session;
-    let session_opt = app.sessions.get(session_idx);
-    let is_pinned = session_opt.is_some_and(|s| app.is_session_pinned(&s.id));
-    let is_running = session_opt.is_some_and(|s| app.is_session_running_turn(&s.id));
-    let has_question = session_opt.is_some_and(|s| app.has_pending_question_for_session(&s.id));
-    let in_pool = session_opt.is_some_and(|s| app.is_session_in_memory_pool(&s.id));
-    let clean_title: String = session_opt
-        .map(|s| app.display_session_title(s))
-        .unwrap_or_default();
-
-    let mut spans = vec![Span::styled(
-        connector,
-        Style::default().fg(app.theme.border_dim),
-    )];
-    if is_active {
-        spans.push(Span::styled(
-            "▸ ",
-            Style::default()
-                .fg(app.theme.accent_brand)
-                .add_modifier(Modifier::BOLD),
-        ));
     } else {
-        spans.push(Span::raw("  "));
-    }
-    if is_pinned {
-        spans.push(Span::styled(
-            "📌 ",
-            Style::default().fg(app.theme.accent_amber),
-        ));
-    }
-    if is_running {
-        let spin = SIDEBAR_SPINNER[app.global_spinner_frame() % SIDEBAR_SPINNER.len()];
-        spans.push(Span::styled(
-            format!("{spin} "),
-            Style::default()
-                .fg(app.theme.accent_green)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-    if has_question {
-        spans.push(Span::styled(
-            "[?] ",
-            Style::default()
-                .fg(app.theme.accent_amber)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-    if !is_running && !has_question && in_pool {
-        spans.push(Span::styled(
-            "\u{F035B} ",
-            Style::default().fg(app.theme.accent_soft),
-        ));
-    }
-    let title_style = if is_active {
-        Style::default()
-            .fg(app.theme.accent_brand)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(app.theme.fg_primary)
-    };
-    spans.push(Span::styled(clean_title, title_style));
-    Line::from(spans)
-}
-
-fn build_sidebar_flat_session_line(
-    app: &App,
-    session_idx: usize,
-    workspace_badge: &str,
-    row_width: usize,
-) -> Line<'static> {
-    let is_active = session_idx == app.selected_session;
-    let session_opt = app.sessions.get(session_idx);
-    let is_pinned = session_opt.is_some_and(|s| app.is_session_pinned(&s.id));
-    let is_running = session_opt.is_some_and(|s| app.is_session_running_turn(&s.id));
-    let has_question = session_opt.is_some_and(|s| app.has_pending_question_for_session(&s.id));
-    let in_pool = session_opt.is_some_and(|s| app.is_session_in_memory_pool(&s.id));
-    let clean_title: String = session_opt
-        .map(|s| app.display_session_title(s))
-        .unwrap_or_default();
-
-    let mut spans: Vec<Span<'static>> = Vec::with_capacity(8);
-    if is_active {
-        spans.push(Span::styled(
-            "▸ ",
-            Style::default()
-                .fg(app.theme.accent_brand)
-                .add_modifier(Modifier::BOLD),
-        ));
-    } else {
-        spans.push(Span::raw("  "));
-    }
-    if is_pinned {
-        spans.push(Span::styled(
-            "📌 ",
-            Style::default().fg(app.theme.accent_amber),
-        ));
-    }
-    if is_running {
-        let spin = SIDEBAR_SPINNER[app.global_spinner_frame() % SIDEBAR_SPINNER.len()];
-        spans.push(Span::styled(
-            format!("{spin} "),
-            Style::default()
-                .fg(app.theme.accent_green)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-    if has_question {
-        spans.push(Span::styled(
-            "[?] ",
-            Style::default()
-                .fg(app.theme.accent_amber)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-    if !is_running && !has_question && in_pool {
-        spans.push(Span::styled(
-            "\u{F035B} ",
-            Style::default().fg(app.theme.accent_soft),
-        ));
-    }
-
-    let prefix_w: usize = spans.iter().map(|s| s.content.width()).sum();
-    let badge_cap = 11.min(row_width.saturating_sub(prefix_w + 8));
-    let badge_shown = if badge_cap >= 2 && !workspace_badge.is_empty() {
-        truncate_str(workspace_badge, badge_cap)
-    } else {
-        String::new()
-    };
-    let badge_w = badge_shown.width();
-
-    let title_style = if is_active {
-        Style::default()
-            .fg(app.theme.accent_brand)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(app.theme.fg_primary)
-    };
-
-    if badge_w > 0 {
-        let max_title_w = row_width.saturating_sub(prefix_w + 1 + badge_w);
-        let title_shown = truncate_str(&clean_title, max_title_w);
-        let title_w = title_shown.width();
-        let gap = row_width
-            .saturating_sub(prefix_w + title_w + badge_w)
-            .max(1);
-        spans.push(Span::styled(title_shown, title_style));
-        spans.push(Span::raw(" ".repeat(gap)));
-        spans.push(Span::styled(
-            badge_shown,
-            Style::default().fg(app.theme.fg_muted),
-        ));
-    } else {
-        let title_shown = truncate_str(&clean_title, row_width.saturating_sub(prefix_w));
-        spans.push(Span::styled(title_shown, title_style));
+        spans.push(Span::styled(title, title_st));
     }
     Line::from(spans)
 }
 
-/// Left-bottom panel with browser-style `Tabs` (`TODO` / `汇率`), clicked via mouse
-/// without hijacking keyboard `Tab` navigation.
 fn render_left_bottom_panel(
     frame: &mut Frame,
     app: &mut App,
     area: Rect,
     paper: &mut PaperRenderContext,
 ) {
-    app.hits.todo_panel_rect = Some(area);
+    app.hits.set_panel(PanelZone::TodoPanel, area);
     let outer = base_rounded_block(app, app.theme.bg_panel);
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
@@ -1105,10 +720,14 @@ fn render_left_bottom_panel(
         app,
         paper.textured,
     );
-    app.hits.left_bottom_todo_tab = tabs_hits.first().copied();
-    app.hits.left_bottom_fx_tab = tabs_hits.get(1).copied();
-    app.hits.left_bottom_schedules_tab = tabs_hits.get(2).copied();
-
+    for (r, tab) in tabs_hits.into_iter().zip([
+        LeftBottomTab::Todo,
+        LeftBottomTab::FxRates,
+        LeftBottomTab::Schedules,
+    ]) {
+        app.hits
+            .register(HitLayer::Base, r, UiHitAction::LeftBottomTab(tab));
+    }
     match app.left_bottom_tab {
         LeftBottomTab::Todo => render_todo_tab_body(frame, app, area, inner, paper),
         LeftBottomTab::FxRates => render_fx_tab_body(frame, app, area, inner, paper),
@@ -1128,179 +747,112 @@ fn render_todo_tab_body(
         app.todo_scroll = 0;
         return;
     }
-
-    let visible_h = inner.height as usize;
+    let t = app.theme;
+    let vis_h = inner.height as usize;
     if app.todos.is_empty() {
         app.todo_max_scroll = 0;
         app.todo_scroll = 0;
-        app.hits.todo_list_inner = Some(inner);
-        let hint_lines = vec![
+        app.hits.set_panel(PanelZone::TodoListInner, inner);
+        let hint = vec![
             Line::from(Span::styled(
                 truncate_str("暂无今日待办", inner.width as usize),
-                Style::default().fg(app.theme.fg_muted),
+                sty(t.fg_muted),
             )),
             Line::from(Span::styled(
                 truncate_str("中间输入 /todo 内容 添加", inner.width as usize),
-                Style::default().fg(app.theme.fg_muted),
+                sty(t.fg_muted),
             )),
         ];
-        frame.render_widget(Paragraph::new(hint_lines), inner);
+        frame.render_widget(Paragraph::new(hint), inner);
         return;
     }
 
-    struct VisualTodoRow {
-        line: Line<'static>,
-        todo_id: u64,
-        has_checkbox: bool,
-        cb_width: u16,
-    }
-
-    let build_visual_rows = |content_w: usize| -> Vec<VisualTodoRow> {
-        let cb_w = 3usize; // "[ ]" or "[✓]"
-        let lead_w = 2usize; // "· " or "  "
-        let text_col_w = content_w.saturating_sub(lead_w + 1 + cb_w).max(2);
+    let build_rows = |cw: usize| -> Vec<(Line<'static>, u64, u16)> {
+        let text_w = cw.saturating_sub(6).max(2);
         let mut out = Vec::new();
         for item in &app.todos {
-            let text_style = if item.done {
-                Style::default()
-                    .fg(app.theme.fg_muted)
-                    .add_modifier(Modifier::CROSSED_OUT)
+            let txt_st = if item.done {
+                sty(t.fg_muted).add_modifier(Modifier::CROSSED_OUT)
             } else {
-                Style::default().fg(app.theme.fg_primary)
+                sty(t.fg_primary)
             };
-            let cb_str = if item.done { "[✓]" } else { "[ ]" };
-            let cb_style = if item.done {
-                Style::default()
-                    .fg(app.theme.accent_green)
-                    .add_modifier(Modifier::BOLD)
+            let cb_st = if item.done {
+                sty_bold(t.accent_green)
             } else {
-                Style::default().fg(app.theme.accent_brand)
+                sty(t.accent_brand)
             };
-            let lead_style = Style::default().fg(if item.done {
-                app.theme.accent_green
+            let ld_st = sty(if item.done {
+                t.accent_green
             } else {
-                app.theme.accent_amber
+                t.accent_amber
             });
-
-            let chunks = wrap_plain_width(&item.text, text_col_w);
-            for (idx, chunk) in chunks.into_iter().enumerate() {
-                if idx == 0 {
-                    let pad = content_w
-                        .saturating_sub(lead_w + chunk.width() + cb_w)
-                        .max(1);
-                    out.push(VisualTodoRow {
-                        line: Line::from(vec![
-                            Span::styled("· ", lead_style),
-                            Span::styled(chunk, text_style),
-                            Span::raw(" ".repeat(pad)),
-                            Span::styled(cb_str, cb_style),
-                        ]),
-                        todo_id: item.id,
-                        has_checkbox: true,
-                        cb_width: cb_w as u16,
-                    });
+            for (i, chunk) in wrap_plain_width(&item.text, text_w).into_iter().enumerate() {
+                if i == 0 {
+                    let pad = cw.saturating_sub(5 + chunk.width()).max(1);
+                    let line = Line::from(vec![
+                        Span::styled("· ", ld_st),
+                        Span::styled(chunk, txt_st),
+                        Span::raw(" ".repeat(pad)),
+                        Span::styled(if item.done { "[✓]" } else { "[ ]" }, cb_st),
+                    ]);
+                    out.push((line, item.id, 3));
                 } else {
-                    out.push(VisualTodoRow {
-                        line: Line::from(vec![Span::raw("  "), Span::styled(chunk, text_style)]),
-                        todo_id: item.id,
-                        has_checkbox: false,
-                        cb_width: 0,
-                    });
+                    out.push((
+                        Line::from(vec![Span::raw("  "), Span::styled(chunk, txt_st)]),
+                        item.id,
+                        0,
+                    ));
                 }
             }
         }
         out
     };
 
-    let mut rows = build_visual_rows(inner.width as usize);
-    let has_scrollbar = rows.len() > visible_h && visible_h > 0 && area.width >= 10;
-    let content_w = if has_scrollbar {
+    let mut rows = build_rows(inner.width as usize);
+    let has_sb = rows.len() > vis_h && vis_h > 0 && area.width >= 10;
+    let cw = if has_sb {
         inner.width.saturating_sub(1).max(6)
     } else {
         inner.width
     };
-    if has_scrollbar {
-        rows = build_visual_rows(content_w as usize);
+    if has_sb {
+        rows = build_rows(cw as usize);
     }
 
-    let content_rect = Rect {
-        x: inner.x,
-        y: inner.y,
-        width: content_w,
-        height: inner.height,
-    };
-    app.hits.todo_list_inner = Some(content_rect);
-
-    let total_rows = rows.len();
-    app.todo_max_scroll = total_rows.saturating_sub(visible_h);
+    let content_r = Rect::new(inner.x, inner.y, cw, inner.height);
+    app.hits.set_panel(PanelZone::TodoListInner, content_r);
+    app.todo_max_scroll = rows.len().saturating_sub(vis_h);
     app.todo_scroll = app.todo_scroll.min(app.todo_max_scroll);
-    let todo_scroll_u16 = app.todo_scroll.min(u16::MAX as usize) as u16;
-    if paper.textured && todo_scroll_u16 > 0 {
-        let border_inner = Rect {
-            x: area.x.saturating_add(1),
-            y: area.y.saturating_add(1),
-            width: area.width.saturating_sub(2),
-            height: area.height.saturating_sub(2),
-        };
-        if border_inner.width > 0 && border_inner.height > 0 {
-            aged_paper::render_aged_paper_pane_scroll(
-                frame.buffer_mut(),
-                border_inner,
-                paper.viewport,
-                todo_scroll_u16 as usize,
-            );
-            paper
-                .scroll_regions
-                .push((border_inner, todo_scroll_u16 as usize));
-        }
-    }
+    apply_aged_paper_scroll_pane(frame, area, paper, app.todo_scroll.min(u16::MAX as usize));
 
-    let mut visible_lines = Vec::with_capacity(visible_h);
-    for (slot, vr) in rows
+    let mut visible = Vec::with_capacity(vis_h);
+    for (slot, (line, todo_id, cb_w)) in rows
         .into_iter()
         .skip(app.todo_scroll)
-        .take(visible_h)
+        .take(vis_h)
         .enumerate()
     {
-        let y = content_rect.y + slot as u16;
-        let row_rect = Rect {
-            x: content_rect.x,
-            y,
-            width: content_rect.width,
-            height: 1,
-        };
-        let checkbox_rect = vr.has_checkbox.then(|| Rect {
-            x: content_rect.right().saturating_sub(vr.cb_width),
-            y,
-            width: vr.cb_width,
-            height: 1,
-        });
+        let y = content_r.y + slot as u16;
+        let row_rect = Rect::new(content_r.x, y, content_r.width, 1);
+        let checkbox_rect =
+            (cb_w > 0).then(|| Rect::new(content_r.right().saturating_sub(cb_w), y, cb_w, 1));
         app.hits.todo_row_hits.push(TodoVisualRowHit {
             row_rect,
             checkbox_rect,
-            todo_id: vr.todo_id,
+            todo_id,
         });
-        visible_lines.push(vr.line);
+        visible.push(line);
     }
-
-    frame.render_widget(Paragraph::new(visible_lines), content_rect);
-
-    if has_scrollbar {
-        let sb_area = Rect {
-            x: area.right().saturating_sub(2),
-            y: inner.y,
-            width: 1,
-            height: inner.height,
-        };
-        app.hits.todo_scrollbar = Some(sb_area);
-        let mut sb_state = ScrollbarState::new(app.todo_max_scroll + 1).position(app.todo_scroll);
-        let sb = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            .begin_symbol(None)
-            .end_symbol(None)
-            .track_symbol(Some("│"))
-            .track_style(Style::default().fg(app.theme.border_dim))
-            .thumb_symbol("┃")
-            .thumb_style(Style::default().fg(app.theme.accent_brand));
-        frame.render_stateful_widget(sb, sb_area, &mut sb_state);
+    frame.render_widget(Paragraph::new(visible), content_r);
+    if has_sb {
+        let sb = render_panel_scrollbar(
+            frame,
+            app,
+            area,
+            inner,
+            app.todo_max_scroll,
+            app.todo_scroll,
+        );
+        app.hits.set_panel(PanelZone::TodoScrollbar, sb);
     }
 }

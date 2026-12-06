@@ -86,7 +86,6 @@ impl AskQuestionBridgeServer {
 
     pub fn start_in_dir(dir: &Path) -> io::Result<(Self, Receiver<IncomingAgentQuestion>)> {
         use std::os::unix::net::UnixListener;
-
         fs::create_dir_all(dir)?;
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -94,7 +93,6 @@ impl AskQuestionBridgeServer {
             .unwrap_or(0);
         let sock_path = dir.join(format!("ask_{:x}_{:x}.sock", std::process::id(), nonce));
         let _ = fs::remove_file(&sock_path);
-
         let listener = UnixListener::bind(&sock_path)?;
         listener.set_nonblocking(true)?;
         #[cfg(unix)]
@@ -105,8 +103,7 @@ impl AskQuestionBridgeServer {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
-        let (tx, rx) = mpsc::channel::<IncomingAgentQuestion>();
-
+        let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             while !stop_clone.load(Ordering::Acquire) {
                 match listener.accept() {
@@ -116,16 +113,17 @@ impl AskQuestionBridgeServer {
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-                            let mut reader = BufReader::new(&stream);
                             let mut line = String::new();
-                            if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                            if BufReader::new(&stream).read_line(&mut line).is_err()
+                                || line.trim().is_empty()
+                            {
                                 return;
                             }
                             let Ok(req) = serde_json::from_str::<AskBridgeRequest>(line.trim())
                             else {
                                 return;
                             };
-                            let (reply_tx, reply_rx) = mpsc::channel::<AskBridgeResponse>();
+                            let (reply_tx, reply_rx) = mpsc::channel();
                             if tx_client
                                 .send(IncomingAgentQuestion {
                                     request: req,
@@ -149,13 +147,12 @@ impl AskQuestionBridgeServer {
                         });
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(25));
+                        thread::sleep(Duration::from_millis(25))
                     }
                     Err(_) => break,
                 }
             }
         });
-
         Ok((
             Self {
                 sock_path,
@@ -174,13 +171,11 @@ impl AskQuestionBridgeServer {
 impl Drop for AskQuestionBridgeServer {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
-        {
-            let mut slot = active_ask_sock_slot()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if slot.as_ref() == Some(&self.sock_path) {
-                *slot = None;
-            }
+        let mut slot = active_ask_sock_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref() == Some(&self.sock_path) {
+            *slot = None;
         }
         let _ = fs::remove_file(&self.sock_path);
     }
@@ -190,8 +185,6 @@ pub fn global_hooks_json_path() -> Option<PathBuf> {
     antigravity_config_dir().map(|d| d.join("hooks.json"))
 }
 
-/// Quotes a filesystem path for POSIX shells using single quotes when it contains spaces
-/// or shell metacharacters, while keeping plain safe paths unquoted.
 pub fn shell_quote_posix_path(path: &Path) -> String {
     let s = path.to_string_lossy();
     if !s.is_empty()
@@ -199,22 +192,22 @@ pub fn shell_quote_posix_path(path: &Path) -> String {
             c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ':' | '@')
         })
     {
-        return s.into_owned();
+        s.into_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
     }
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 pub(crate) fn resolve_hook_target_exe(
     current_exe: &Path,
     prod_exe: Option<&Path>,
 ) -> Option<PathBuf> {
-    let normalized = current_exe.to_string_lossy().replace('\\', "/");
-    if normalized.contains("/target/debug/deps/") || normalized.contains("/target/release/deps/") {
+    let norm = current_exe.to_string_lossy().replace('\\', "/");
+    if norm.contains("/target/debug/deps/") || norm.contains("/target/release/deps/") {
         return None;
     }
-    if (normalized.contains("/target/debug/") || normalized.contains("/target/release/"))
-        && let Some(prod) = prod_exe
-        && prod.is_file()
+    if (norm.contains("/target/debug/") || norm.contains("/target/release/"))
+        && let Some(prod) = prod_exe.filter(|p| p.is_file())
     {
         return Some(prod.to_path_buf());
     }
@@ -222,60 +215,43 @@ pub(crate) fn resolve_hook_target_exe(
 }
 
 pub fn ensure_ask_question_hook_in_path(hooks_path: &Path, exe_path: &Path) -> io::Result<()> {
-    let (mut root_map, had_bom) = match fs::read_to_string(hooks_path) {
+    let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
+    let (mut root, had_bom) = match fs::read_to_string(hooks_path) {
         Ok(raw) => {
-            let has_bom = raw.starts_with('\u{FEFF}');
-            let trimmed = raw.trim_start_matches('\u{FEFF}').trim();
-            if trimmed.is_empty() {
-                (serde_json::Map::new(), has_bom)
+            let bom = raw.starts_with('\u{FEFF}');
+            let t = raw.trim_start_matches('\u{FEFF}').trim();
+            if t.is_empty() {
+                (serde_json::Map::new(), bom)
             } else {
-                match serde_json::from_str::<serde_json::Value>(trimmed) {
-                    Ok(serde_json::Value::Object(map)) => (map, has_bom),
+                match serde_json::from_str::<serde_json::Value>(t) {
+                    Ok(serde_json::Value::Object(m)) => (m, bom),
                     Ok(_) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "{} 根节点不是 JSON Object，拒绝覆盖以保护用户配置",
-                                hooks_path.display()
-                            ),
-                        ));
+                        return Err(invalid(format!(
+                            "{} 根节点不是 JSON Object，拒绝覆盖以保护用户配置",
+                            hooks_path.display()
+                        )));
                     }
-                    Err(err) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "解析 {} 失败（{err}），拒绝覆盖以保护用户配置",
-                                hooks_path.display()
-                            ),
-                        ));
+                    Err(e) => {
+                        return Err(invalid(format!(
+                            "解析 {} 失败（{e}），拒绝覆盖以保护用户配置",
+                            hooks_path.display()
+                        )));
                     }
                 }
             }
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => (serde_json::Map::new(), false),
-        Err(err) => return Err(err),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (serde_json::Map::new(), false),
+        Err(e) => return Err(e),
     };
-    let command_str = format!("{} --ask-hook-bridge", shell_quote_posix_path(exe_path));
-    let desired_entry = serde_json::json!({
-        "PreToolUse": [
-            {
-                "matcher": "ask_question",
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": command_str,
-                        "timeout": 300
-                    }
-                ]
-            }
-        ]
+    let desired = serde_json::json!({
+        "PreToolUse": [{ "matcher": "ask_question", "hooks": [{ "type": "command", "command": format!("{} --ask-hook-bridge", shell_quote_posix_path(exe_path)), "timeout": 300 }] }]
     });
     const HOOK_KEY: &str = "ratatui-anticli-ask-question";
-    if !had_bom && root_map.get(HOOK_KEY) == Some(&desired_entry) {
+    if !had_bom && root.get(HOOK_KEY) == Some(&desired) {
         return Ok(());
     }
-    root_map.insert(HOOK_KEY.to_string(), desired_entry);
-    save_json_atomic(hooks_path, &serde_json::Value::Object(root_map))
+    root.insert(HOOK_KEY.into(), desired);
+    save_json_atomic(hooks_path, &serde_json::Value::Object(root))
 }
 
 pub fn ensure_ask_question_hook_registered() -> io::Result<()> {
@@ -285,13 +261,12 @@ pub fn ensure_ask_question_hook_registered() -> io::Result<()> {
     let Some(hooks_path) = global_hooks_json_path() else {
         return Ok(());
     };
-    let exe_path = std::env::current_exe()?;
-    let prod_exe = std::env::var_os("HOME")
+    let prod = std::env::var_os("HOME")
         .map(|h| PathBuf::from(h).join(".local/share/ratatui-anticli/ratatui-anticli"));
-    let Some(target_exe) = resolve_hook_target_exe(&exe_path, prod_exe.as_deref()) else {
-        return Ok(());
-    };
-    ensure_ask_question_hook_in_path(&hooks_path, &target_exe)
+    if let Some(target) = resolve_hook_target_exe(&std::env::current_exe()?, prod.as_deref()) {
+        ensure_ask_question_hook_in_path(&hooks_path, &target)?;
+    }
+    Ok(())
 }
 
 pub fn parse_ask_question_hook_stdin(
@@ -300,11 +275,10 @@ pub fn parse_ask_question_hook_stdin(
 ) -> Option<AskBridgeRequest> {
     let val = serde_json::from_str::<serde_json::Value>(raw.trim()).ok()?;
     let tc = val.get("toolCall")?;
-    let name = tc.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
-    if name != "ask_question" {
+    if tc.get("name").and_then(|v| v.as_str()).unwrap_or("").trim() != "ask_question" {
         return None;
     }
-    let conversation_id = val
+    let cid = val
         .get("conversationId")
         .or_else(|| val.get("conversation_id"))
         .and_then(|v| v.as_str())
@@ -316,21 +290,19 @@ pub fn parse_ask_question_hook_stdin(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
+        .map(str::to_owned)
         .unwrap_or_else(generate_session_uuid);
     let session_id = env_session_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| conversation_id.clone());
-
-    let raw_questions = tc.get("args").and_then(|a| a.get("questions"))?;
-    let parsed_questions: Vec<AgentQuestionItem> = match raw_questions {
-        serde_json::Value::Array(_) => serde_json::from_value(raw_questions.clone()).ok()?,
+        .map(str::to_owned)
+        .unwrap_or_else(|| cid.clone());
+    let parsed: Vec<AgentQuestionItem> = match tc.get("args")?.get("questions")? {
+        v @ serde_json::Value::Array(_) => serde_json::from_value(v.clone()).ok()?,
         serde_json::Value::String(s) => serde_json::from_str(s).ok()?,
         _ => return None,
     };
-    let questions: Vec<AgentQuestionItem> = parsed_questions
+    let questions: Vec<_> = parsed
         .into_iter()
         .map(|mut q| {
             q.question = q.question.trim().to_string();
@@ -344,43 +316,34 @@ pub fn parse_ask_question_hook_stdin(
         })
         .filter(|q| !q.question.is_empty())
         .collect();
-    if questions.is_empty() {
-        return None;
-    }
-    Some(AskBridgeRequest {
+    (!questions.is_empty()).then_some(AskBridgeRequest {
         request_id,
         session_id,
-        conversation_id,
+        conversation_id: cid,
         questions,
     })
 }
 
 pub fn format_ask_hook_decision_json(resp: &AskBridgeResponse) -> String {
-    if resp.cancelled {
-        return serde_json::json!({
-            "decision": "deny",
-            "reason": format!(
-                "{RATATUI_ASK_ANSWER_PREFIX}: User dismissed/cancelled the question dialog without choosing an option. Please proceed with your best judgment or ask in plain text."
-            )
-        })
-        .to_string();
-    }
-    let mut lines = vec![format!(
-        "{RATATUI_ASK_ANSWER_PREFIX} (do not re-call ask_question for these questions):"
-    )];
-    for (idx, ans) in resp.answers.iter().enumerate() {
-        let joined = if ans.selected.is_empty() {
-            "(skipped)".to_string()
-        } else {
-            ans.selected.join(", ")
-        };
-        lines.push(format!("Q{} ({}): {}", idx + 1, ans.question, joined));
-    }
-    serde_json::json!({
-        "decision": "deny",
-        "reason": lines.join("\n"),
-    })
-    .to_string()
+    let reason = if resp.cancelled {
+        format!(
+            "{RATATUI_ASK_ANSWER_PREFIX}: User dismissed/cancelled the question dialog without choosing an option. Please proceed with your best judgment or ask in plain text."
+        )
+    } else {
+        let mut lines = vec![format!(
+            "{RATATUI_ASK_ANSWER_PREFIX} (do not re-call ask_question for these questions):"
+        )];
+        for (i, a) in resp.answers.iter().enumerate() {
+            let joined = if a.selected.is_empty() {
+                "(skipped)".to_string()
+            } else {
+                a.selected.join(", ")
+            };
+            lines.push(format!("Q{} ({}): {}", i + 1, a.question, joined));
+        }
+        lines.join("\n")
+    };
+    serde_json::json!({ "decision": "deny", "reason": reason }).to_string()
 }
 
 pub fn run_ask_hook_bridge_with_sock(
@@ -388,45 +351,42 @@ pub fn run_ask_hook_bridge_with_sock(
     sock_path: Option<&Path>,
     env_session_id: Option<&str>,
 ) -> String {
-    let allow_json = "{\"decision\":\"allow\"}".to_string();
-    let Some(sock) = sock_path else {
-        return allow_json;
-    };
-    let Some(req) = parse_ask_question_hook_stdin(stdin_raw, env_session_id) else {
-        return allow_json;
+    let allow = "{\"decision\":\"allow\"}".to_string();
+    let (Some(sock), Some(req)) = (
+        sock_path,
+        parse_ask_question_hook_stdin(stdin_raw, env_session_id),
+    ) else {
+        return allow;
     };
     let Ok(stream) = std::os::unix::net::UnixStream::connect(sock) else {
-        return allow_json;
+        return allow;
     };
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_read_timeout(Some(Duration::from_secs(295)));
     let Ok(payload) = serde_json::to_string(&req) else {
-        return allow_json;
+        return allow;
     };
-    let mut writer = &stream;
-    if writer.write_all(format!("{payload}\n").as_bytes()).is_err() || writer.flush().is_err() {
-        return allow_json;
+    let mut w = &stream;
+    if w.write_all(format!("{payload}\n").as_bytes()).is_err() || w.flush().is_err() {
+        return allow;
     }
-    let mut reader = BufReader::new(&stream);
-    let mut resp_line = String::new();
-    if reader.read_line(&mut resp_line).is_err() || resp_line.trim().is_empty() {
-        return allow_json;
+    let mut line = String::new();
+    if BufReader::new(&stream).read_line(&mut line).is_err() || line.trim().is_empty() {
+        return allow;
     }
-    let Ok(resp) = serde_json::from_str::<AskBridgeResponse>(resp_line.trim()) else {
-        return allow_json;
-    };
-    format_ask_hook_decision_json(&resp)
+    serde_json::from_str::<AskBridgeResponse>(line.trim())
+        .map(|r| format_ask_hook_decision_json(&r))
+        .unwrap_or(allow)
 }
 
 pub fn run_ask_hook_bridge_stdio() -> io::Result<()> {
     let mut stdin_raw = String::new();
     io::stdin().read_to_string(&mut stdin_raw)?;
-    let sock_path = std::env::var_os("RATATUI_ANTICLI_ASK_SOCK")
+    let sock = std::env::var_os("RATATUI_ANTICLI_ASK_SOCK")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let env_session_id = std::env::var("RATATUI_ANTICLI_SESSION_ID").ok();
-    let out =
-        run_ask_hook_bridge_with_sock(&stdin_raw, sock_path.as_deref(), env_session_id.as_deref());
+    let sid = std::env::var("RATATUI_ANTICLI_SESSION_ID").ok();
+    let out = run_ask_hook_bridge_with_sock(&stdin_raw, sock.as_deref(), sid.as_deref());
     let mut stdout = io::stdout();
     writeln!(stdout, "{out}")?;
     stdout.flush()

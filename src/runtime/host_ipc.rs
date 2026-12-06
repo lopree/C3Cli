@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(dead_code))]
+
 use crate::domain::{
     CpuTickSample, MemUsageSnapshot, UiSettings, WindowDimensions, parse_proc_meminfo,
     parse_proc_stat_cpu,
@@ -7,12 +9,10 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-/// Bidirectional newline-delimited JSON Unix socket client for the rounded GTK3/VTE host shell
-/// (`src/macos_shell.py`), eliminating periodic file polling on both sides.
 #[derive(Clone, Default)]
 pub struct HostIpcClient {
     #[cfg(unix)]
@@ -30,17 +30,12 @@ impl HostIpcClient {
         thread::Builder::new()
             .name("anticli-host-ipc-rx".into())
             .spawn(move || {
-                let reader = BufReader::new(reader_stream);
-                for line in reader.lines().map_while(Result::ok) {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+                for line in BufReader::new(reader_stream).lines().map_while(Result::ok) {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim())
                         && val.get("type").and_then(|v| v.as_str()) == Some("window_state")
-                        && let Some(maximized) = val.get("maximized").and_then(|v| v.as_bool())
+                        && let Some(max) = val.get("maximized").and_then(|v| v.as_bool())
                     {
-                        on_window_state(maximized);
+                        on_window_state(max);
                     }
                 }
             })?;
@@ -72,14 +67,12 @@ impl HostIpcClient {
                 return false;
             };
             line.push('\n');
-            let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(stream) = guard.as_mut() else {
-                return false;
-            };
-            if stream.write_all(line.as_bytes()).is_ok() && stream.flush().is_ok() {
+            let mut g = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(s) = g.as_mut() else { return false };
+            if s.write_all(line.as_bytes()).is_ok() && s.flush().is_ok() {
                 return true;
             }
-            *guard = None;
+            *g = None;
             false
         }
         #[cfg(not(unix))]
@@ -90,18 +83,13 @@ impl HostIpcClient {
     }
 
     pub fn send_window_action(&self, seq: u64, action: &str) -> bool {
-        self.send_json_value(&serde_json::json!({
-            "type": "window_action",
-            "seq": seq,
-            "action": action,
-        }))
+        self.send_json_value(
+            &serde_json::json!({ "type": "window_action", "seq": seq, "action": action }),
+        )
     }
 
     pub fn send_ui_settings(&self, settings: &UiSettings) -> bool {
-        self.send_json_value(&serde_json::json!({
-            "type": "ui_settings",
-            "settings": ui_settings_payload_json(settings),
-        }))
+        self.send_json_value(&serde_json::json!({ "type": "ui_settings", "settings": ui_settings_payload_json(settings) }))
     }
 
     pub fn send_modal_overlay_json(&self, modal_payload: &serde_json::Value) -> bool {
@@ -111,171 +99,155 @@ impl HostIpcClient {
     }
 }
 
-#[derive(Default)]
-struct ResizeQueueState {
-    pending: Option<WindowDimensions>,
-    worker_spawned: bool,
-}
+type QueueSlot<S> = OnceLock<Arc<(Mutex<(S, bool)>, Condvar)>>;
 
-static RESIZE_QUEUE: OnceLock<Arc<(Mutex<ResizeQueueState>, std::sync::Condvar)>> = OnceLock::new();
-
-/// Queues a non-blocking host terminal window resize on a serialized background worker.
-pub fn enqueue_host_window_resize(target: WindowDimensions) {
-    let clamped = WindowDimensions::clamped(target.columns, target.lines);
-    let queue = RESIZE_QUEUE.get_or_init(|| {
-        Arc::new((
-            Mutex::new(ResizeQueueState::default()),
-            std::sync::Condvar::new(),
-        ))
-    });
-
-    let mut guard = queue.0.lock().unwrap_or_else(|e| e.into_inner());
-    guard.pending = Some(clamped);
-    let need_spawn = !guard.worker_spawned;
-    if need_spawn {
-        guard.worker_spawned = true;
+fn enqueue_coalesced<S: Default + Send + 'static, T: Send + 'static>(
+    slot: &'static QueueSlot<S>,
+    thread_name: &str,
+    pause_ms: u64,
+    push: impl FnOnce(&mut S),
+    take: impl Fn(&mut S) -> Option<T> + Send + 'static,
+    run: impl Fn(T) + Send + 'static,
+) {
+    let q = slot.get_or_init(|| Arc::new((Mutex::new((S::default(), false)), Condvar::new())));
+    let mut g = q.0.lock().unwrap_or_else(|e| e.into_inner());
+    push(&mut g.0);
+    let spawn = !g.1;
+    if spawn {
+        g.1 = true;
     }
-    queue.1.notify_one();
-    drop(guard);
-
-    if need_spawn {
-        let q = Arc::clone(queue);
+    q.1.notify_one();
+    drop(g);
+    if spawn {
+        let qc = Arc::clone(q);
         let _ = thread::Builder::new()
-            .name("anticli-win-resize".into())
+            .name(thread_name.into())
             .spawn(move || {
                 loop {
-                    let next_target = {
-                        let mut state = q.0.lock().unwrap_or_else(|e| e.into_inner());
-                        while state.pending.is_none() {
-                            state = q.1.wait(state).unwrap_or_else(|e| e.into_inner());
+                    let item = {
+                        let mut st = qc.0.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(v) = take(&mut st.0) {
+                                break v;
+                            }
+                            st = qc.1.wait(st).unwrap_or_else(|e| e.into_inner());
                         }
-                        state.pending.take()
                     };
-                    if let Some(target) = next_target {
-                        apply_host_window_resize(target);
-                        thread::sleep(Duration::from_millis(25));
-                    }
+                    run(item);
+                    thread::sleep(Duration::from_millis(pause_ms));
                 }
             });
     }
 }
 
-fn apply_host_window_resize(target: WindowDimensions) {
-    // 1. Query current TTY columns/rows as live grid baseline.
-    let (cur_cols, cur_rows) = match ratatui::crossterm::terminal::size() {
-        Ok((c, r)) if c > 0 && r > 0 => (c, r),
-        _ => return,
-    };
+static RESIZE_QUEUE: QueueSlot<Option<WindowDimensions>> = OnceLock::new();
+static MOVE_QUEUE: QueueSlot<(i32, i32)> = OnceLock::new();
 
-    if cur_cols == target.columns && cur_rows == target.lines {
+pub fn enqueue_host_window_resize(target: WindowDimensions) {
+    let clamped = WindowDimensions::clamped(target.columns, target.lines);
+    enqueue_coalesced(
+        &RESIZE_QUEUE,
+        "anticli-win-resize",
+        25,
+        |s| *s = Some(clamped),
+        Option::take,
+        apply_host_window_resize,
+    );
+}
+
+pub fn enqueue_host_window_move(dx_px: i32, dy_px: i32) {
+    if dx_px == 0 && dy_px == 0 {
         return;
     }
+    enqueue_coalesced(
+        &MOVE_QUEUE,
+        "anticli-win-move",
+        20,
+        |(x, y)| {
+            *x = x.saturating_add(dx_px);
+            *y = y.saturating_add(dy_px);
+        },
+        |(x, y)| (*x != 0 || *y != 0).then(|| (std::mem::take(x), std::mem::take(y))),
+        |(dx, dy)| {
+            let _ = try_kwin_move_by(dx, dy);
+        },
+    );
+}
 
-    // 2. Emit dtterm CSI 8 resize sequence (honored by xterm/kitty/wezterm/some VTE terminals).
-    let esc = format!("\x1b[8;{};{}t", target.lines, target.columns);
-    if let Ok(mut tty) = fs::OpenOptions::new().write(true).open("/dev/tty") {
-        let _ = io::Write::write_all(&mut tty, esc.as_bytes());
-        let _ = io::Write::flush(&mut tty);
+fn apply_host_window_resize(target: WindowDimensions) {
+    let Ok((cur_cols, cur_rows)) = ratatui::crossterm::terminal::size() else {
+        return;
+    };
+    if cur_cols == 0 || cur_rows == 0 || (cur_cols == target.columns && cur_rows == target.lines) {
+        return;
     }
-
-    // 3. On KDE Plasma Wayland (Alacritty ignores CSI 8), resize via KWin 6 script using logical geometry.
+    if let Ok(mut tty) = fs::OpenOptions::new().write(true).open("/dev/tty") {
+        let _ = tty.write_all(format!("\x1b[8;{};{}t", target.lines, target.columns).as_bytes());
+        let _ = tty.flush();
+    }
     let _ = try_kwin_resize_to_grid(cur_cols, cur_rows, target.columns, target.lines);
 }
 
-const KWIN_TARGET_WINDOW_PREAMBLE: &str = r#"
-const isTarget = function(c) {
-    if (!c) return false;
-    const cls = String(c.resourceClass || "");
-    const name = String(c.resourceName || "");
-    const cap = String(c.caption || "");
-    return cls.indexOf("RatatuiAntiCli") !== -1
-        || name.indexOf("RatatuiAntiCli") !== -1
-        || cap.indexOf("RatatuiAntiCli") !== -1;
-};
-let w = isTarget(workspace.activeWindow) ? workspace.activeWindow : null;
-if (!w && workspace.windowList) {
-    const list = workspace.windowList();
-    for (let i = 0; i < list.length; i++) {
-        if (isTarget(list[i])) {
-            w = list[i];
-            break;
-        }
-    }
+const KWIN_PREAMBLE: &str = "const isTarget=c=>c&&(String(c.resourceClass||'').indexOf('RatatuiAntiCli')!==-1||String(c.resourceName||'').indexOf('RatatuiAntiCli')!==-1||String(c.caption||'').indexOf('RatatuiAntiCli')!==-1);let w=isTarget(workspace.activeWindow)?workspace.activeWindow:null;if(!w&&workspace.windowList){for(const x of workspace.windowList()){if(isTarget(x)){w=x;break;}}}if(!w)w=workspace.activeWindow;if(!w)return;try{if(w.fullScreen)w.fullScreen=false;if(w.setMaximize)w.setMaximize(false,false);if(w.quickTileMode!==undefined&&w.quickTileMode!==0)w.quickTileMode=0;}catch(e){}";
+
+fn qdbus_quiet(bin: &str, args: &[&str]) -> bool {
+    Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
-if (!w) w = workspace.activeWindow;
-if (!w) return;
-try {
-    if (w.fullScreen) w.fullScreen = false;
-    if (w.setMaximize) w.setMaximize(false, false);
-    if (w.quickTileMode !== undefined && w.quickTileMode !== 0) w.quickTileMode = 0;
-} catch (e) {}
-"#;
 
 fn run_kwin_temp_script(tag: &str, js_code: &str) -> bool {
-    let qdbus_bin = ["qdbus6", "qdbus"].into_iter().find(|bin| {
-        Command::new(bin)
+    let Some(qdbus) = ["qdbus6", "qdbus"].into_iter().find(|b| {
+        Command::new(b)
             .arg("--help")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .is_ok()
-    });
-    let Some(qdbus) = qdbus_bin else {
+    }) else {
         return false;
     };
-
-    let plugin_name = format!("ratatui_anticli_{tag}_{}", std::process::id());
-    let script_path = std::env::temp_dir().join(format!("{plugin_name}.js"));
-    if atomic_write_bytes(&script_path, js_code.as_bytes()).is_err() {
+    let plugin = format!("ratatui_anticli_{tag}_{}", std::process::id());
+    let path = std::env::temp_dir().join(format!("{plugin}.js"));
+    if atomic_write_bytes(&path, js_code.as_bytes()).is_err() {
         return false;
     }
-
-    let _ = Command::new(qdbus)
-        .args([
-            "org.kde.KWin",
-            "/Scripting",
-            "org.kde.kwin.Scripting.unloadScript",
-            &plugin_name,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-
-    let load_out = Command::new(qdbus)
+    let unload = [
+        "org.kde.KWin",
+        "/Scripting",
+        "org.kde.kwin.Scripting.unloadScript",
+        &plugin,
+    ];
+    let _ = qdbus_quiet(qdbus, &unload);
+    let mut applied = false;
+    if let Ok(out) = Command::new(qdbus)
         .args([
             "org.kde.KWin",
             "/Scripting",
             "org.kde.kwin.Scripting.loadScript",
-            &script_path.to_string_lossy(),
-            &plugin_name,
+            &path.to_string_lossy(),
+            &plugin,
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output();
-
-    let mut applied = false;
-    if let Ok(out) = load_out
+        .output()
         && out.status.success()
     {
         let raw_id = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if !raw_id.is_empty() && raw_id != "-1" {
-            let candidates: Vec<String> = if raw_id.starts_with('/') {
+            let cands = if raw_id.starts_with('/') {
                 vec![raw_id]
             } else {
                 vec![format!("/Scripting/Script{raw_id}"), format!("/{raw_id}")]
             };
-            for obj_path in candidates {
-                let run_ok = Command::new(qdbus)
-                    .args(["org.kde.KWin", &obj_path, "org.kde.kwin.Script.run"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .is_ok_and(|s| s.success());
-                if run_ok {
+            for obj in cands {
+                if qdbus_quiet(qdbus, &["org.kde.KWin", &obj, "org.kde.kwin.Script.run"]) {
                     applied = true;
                     thread::sleep(Duration::from_millis(20));
                     break;
@@ -283,19 +255,8 @@ fn run_kwin_temp_script(tag: &str, js_code: &str) -> bool {
             }
         }
     }
-
-    let _ = Command::new(qdbus)
-        .args([
-            "org.kde.KWin",
-            "/Scripting",
-            "org.kde.kwin.Scripting.unloadScript",
-            &plugin_name,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = fs::remove_file(&script_path);
+    let _ = qdbus_quiet(qdbus, &unload);
+    let _ = fs::remove_file(&path);
     applied
 }
 
@@ -305,117 +266,28 @@ fn try_kwin_resize_to_grid(
     target_cols: u16,
     target_lines: u16,
 ) -> bool {
-    let bezel_px = if std::env::var_os("RATATUI_ANTICLI_ROUNDED_HOST").is_some() {
+    let bezel = if std::env::var_os("RATATUI_ANTICLI_ROUNDED_HOST").is_some() {
         16
     } else {
         0
     };
-    let js_code = format!(
-        "(function() {{\n\
-            {KWIN_TARGET_WINDOW_PREAMBLE}\n\
-            const g = w.frameGeometry;\n\
-            const cg = w.clientGeometry || g;\n\
-            const decoW = Math.max(0, g.width - cg.width) + {bezel_px};\n\
-            const decoH = Math.max(0, g.height - cg.height) + {bezel_px};\n\
-            const cellW = Math.max(4.0, (cg.width - {bezel_px}) / {cur_cols});\n\
-            const cellH = Math.max(8.0, (cg.height - {bezel_px}) / {cur_rows});\n\
-            const maxArea = workspace.clientArea(KWin.MaximizeArea, w);\n\
-            const nw = Math.max(480, Math.min(Math.round(decoW + ({target_cols}) * cellW), Math.floor(maxArea.width)));\n\
-            const nh = Math.max(280, Math.min(Math.round(decoH + ({target_lines}) * cellH), Math.floor(maxArea.height)));\n\
-            let nx = g.x;\n\
-            let ny = g.y;\n\
-            if (nx + nw > maxArea.x + maxArea.width) {{\n\
-                nx = Math.max(maxArea.x, maxArea.x + maxArea.width - nw);\n\
-            }}\n\
-            if (ny + nh > maxArea.y + maxArea.height) {{\n\
-                ny = Math.max(maxArea.y, maxArea.y + maxArea.height - nh);\n\
-            }}\n\
-            w.frameGeometry = {{ x: nx, y: ny, width: nw, height: nh }};\n\
-        }})();\n"
+    let js = format!(
+        "(function(){{{KWIN_PREAMBLE}const g=w.frameGeometry,cg=w.clientGeometry||g,decoW=Math.max(0,g.width-cg.width)+{bezel},decoH=Math.max(0,g.height-cg.height)+{bezel},cellW=Math.max(4.0,(cg.width-{bezel})/{cur_cols}),cellH=Math.max(8.0,(cg.height-{bezel})/{cur_rows}),m=workspace.clientArea(KWin.MaximizeArea,w),nw=Math.max(480,Math.min(Math.round(decoW+({target_cols})*cellW),Math.floor(m.width))),nh=Math.max(280,Math.min(Math.round(decoH+({target_lines})*cellH),Math.floor(m.height)));let nx=g.x,ny=g.y;if(nx+nw>m.x+m.width)nx=Math.max(m.x,m.x+m.width-nw);if(ny+nh>m.y+m.height)ny=Math.max(m.y,m.y+m.height-nh);w.frameGeometry={{x:nx,y:ny,width:nw,height:nh}};}})();\n"
     );
-    run_kwin_temp_script("resize", &js_code)
-}
-
-#[derive(Default)]
-struct MoveQueueState {
-    pending_dx: i32,
-    pending_dy: i32,
-    worker_spawned: bool,
-}
-
-static MOVE_QUEUE: OnceLock<Arc<(Mutex<MoveQueueState>, std::sync::Condvar)>> = OnceLock::new();
-
-/// Queues non-blocking whole-window translation (`Ctrl+Alt+方向键`) on a serialized worker,
-/// accumulating rapid deltas so consecutive key presses move smoothly without drops.
-pub fn enqueue_host_window_move(dx_px: i32, dy_px: i32) {
-    if dx_px == 0 && dy_px == 0 {
-        return;
-    }
-    let queue = MOVE_QUEUE.get_or_init(|| {
-        Arc::new((
-            Mutex::new(MoveQueueState::default()),
-            std::sync::Condvar::new(),
-        ))
-    });
-
-    let mut guard = queue.0.lock().unwrap_or_else(|e| e.into_inner());
-    guard.pending_dx = guard.pending_dx.saturating_add(dx_px);
-    guard.pending_dy = guard.pending_dy.saturating_add(dy_px);
-    let need_spawn = !guard.worker_spawned;
-    if need_spawn {
-        guard.worker_spawned = true;
-    }
-    queue.1.notify_one();
-    drop(guard);
-
-    if need_spawn {
-        let q = Arc::clone(queue);
-        let _ = thread::Builder::new()
-            .name("anticli-win-move".into())
-            .spawn(move || {
-                loop {
-                    let (dx, dy) = {
-                        let mut state = q.0.lock().unwrap_or_else(|e| e.into_inner());
-                        while state.pending_dx == 0 && state.pending_dy == 0 {
-                            state = q.1.wait(state).unwrap_or_else(|e| e.into_inner());
-                        }
-                        let dx = std::mem::take(&mut state.pending_dx);
-                        let dy = std::mem::take(&mut state.pending_dy);
-                        (dx, dy)
-                    };
-                    if dx != 0 || dy != 0 {
-                        let _ = try_kwin_move_by(dx, dy);
-                        thread::sleep(Duration::from_millis(20));
-                    }
-                }
-            });
-    }
+    run_kwin_temp_script("resize", &js)
 }
 
 fn try_kwin_move_by(dx_px: i32, dy_px: i32) -> bool {
-    let js_code = format!(
-        "(function() {{\n\
-            {KWIN_TARGET_WINDOW_PREAMBLE}\n\
-            const g = w.frameGeometry;\n\
-            const maxArea = workspace.clientArea(KWin.MaximizeArea, w);\n\
-            const minX = maxArea.x;\n\
-            const maxX = Math.max(minX, maxArea.x + maxArea.width - g.width);\n\
-            const minY = maxArea.y;\n\
-            const maxY = Math.max(minY, maxArea.y + maxArea.height - g.height);\n\
-            const nx = Math.round(Math.max(minX, Math.min(g.x + ({dx_px}), maxX)));\n\
-            const ny = Math.round(Math.max(minY, Math.min(g.y + ({dy_px}), maxY)));\n\
-            w.frameGeometry = {{ x: nx, y: ny, width: g.width, height: g.height }};\n\
-        }})();\n"
+    let js = format!(
+        "(function(){{{KWIN_PREAMBLE}const g=w.frameGeometry,m=workspace.clientArea(KWin.MaximizeArea,w),nx=Math.round(Math.max(m.x,Math.min(g.x+({dx_px}),Math.max(m.x,m.x+m.width-g.width)))),ny=Math.round(Math.max(m.y,Math.min(g.y+({dy_px}),Math.max(m.y,m.y+m.height-g.height))));w.frameGeometry={{x:nx,y:ny,width:g.width,height:g.height}};}})();\n"
     );
-    run_kwin_temp_script("move", &js_code)
+    run_kwin_temp_script("move", &js)
 }
 
 pub fn read_proc_stat_cpu() -> Option<CpuTickSample> {
-    let raw = fs::read_to_string("/proc/stat").ok()?;
-    parse_proc_stat_cpu(&raw)
+    parse_proc_stat_cpu(&fs::read_to_string("/proc/stat").ok()?)
 }
 
 pub fn read_proc_meminfo() -> Option<MemUsageSnapshot> {
-    let raw = fs::read_to_string("/proc/meminfo").ok()?;
-    parse_proc_meminfo(&raw)
+    parse_proc_meminfo(&fs::read_to_string("/proc/meminfo").ok()?)
 }

@@ -44,15 +44,12 @@ fn install_termination_signal_handlers() {
     unsafe extern "C" {
         fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
     }
-    const SIGHUP: i32 = 1;
-    const SIGINT: i32 = 2;
-    const SIGTERM: i32 = 15;
     TERMINATE_REQUESTED.store(false, Ordering::Relaxed);
-    // SAFETY: `handle_termination_signal` only stores to an `AtomicBool`, which is async-signal-safe.
-    unsafe {
-        let _ = signal(SIGHUP, handle_termination_signal);
-        let _ = signal(SIGINT, handle_termination_signal);
-        let _ = signal(SIGTERM, handle_termination_signal);
+    for sig in [1, 2, 15] {
+        // SAFETY: `handle_termination_signal` only stores to an `AtomicBool`.
+        unsafe {
+            let _ = signal(sig, handle_termination_signal);
+        }
     }
 }
 
@@ -63,27 +60,21 @@ fn install_termination_signal_handlers() {
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // Default to `false` (`window.decorations="Full"` when --alacritty is used):
-    // without flags in a Wayland desktop session, launches the frameless Apple squircle shell.
-    let mut window_borderless = false;
-    let mut smoke_test = false;
-    let mut no_respawn = false;
-    let mut inline_tty = false;
-    let mut force_alacritty = false;
-
-    for arg in &args {
-        if arg == "--ask-hook-bridge" {
-            return sessions::run_ask_hook_bridge_stdio();
-        }
+    if args.iter().any(|a| a == "--ask-hook-bridge") {
+        return sessions::run_ask_hook_bridge_stdio();
     }
-
+    let (
+        mut window_borderless,
+        mut smoke_test,
+        mut no_respawn,
+        mut inline_tty,
+        mut force_alacritty,
+    ) = (false, false, false, false, false);
     for arg in &args {
         match arg.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "ratatui-anticli v0.1.6\n\
-                     用法: ratatui-anticli [选项]\n\n\
-                     选项:\n\
+                    "ratatui-anticli v0.1.6\n用法: ratatui-anticli [选项]\n\n选项:\n\
                        --inline            直接在当前终端运行，不弹出独立圆角窗口\n\
                        --alacritty         强制使用 Alacritty 宿主窗口运行\n\
                        --window-borderless (Alacritty) 完全禁用窗口装饰\n\
@@ -109,182 +100,141 @@ fn main() -> io::Result<()> {
     }
 
     avatars::ensure_default_avatars();
-
     if smoke_test {
         return run_smoke_test();
     }
 
     let in_rounded_host = std::env::var_os("RATATUI_ANTICLI_ROUNDED_HOST").is_some();
-    if !no_respawn && !inline_tty && !in_rounded_host && has_graphical_session() {
+    let has_gui =
+        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
+    if !no_respawn && !inline_tty && !in_rounded_host && has_gui {
         if !force_alacritty && spawn_in_rounded_shell(&args)? {
             return Ok(());
         }
-        if (!io::stdin().is_terminal() || !io::stdout().is_terminal() || force_alacritty)
-            && spawn_in_terminal(&args, window_borderless)?
-        {
+        if (!is_tty || force_alacritty) && spawn_in_terminal(&args, window_borderless)? {
             return Ok(());
         }
     }
-
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+    if !is_tty {
         eprintln!(
             "错误：当前未检测到交互式终端 (TTY)，且无法自动打开终端窗口。请在终端中运行此程序。"
         );
         std::process::exit(1);
     }
 
+    #[cfg(not(test))]
     let mut app = App::new();
+    #[cfg(test)]
+    let mut app = App::new_hermetic();
     app.request_live_quota_refresh();
     run_tui(&mut app)
 }
 
-fn has_graphical_session() -> bool {
-    std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
+fn spawn_detached(cmd: &mut Command) -> bool {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
 }
 
 fn spawn_in_rounded_shell(original_args: &[String]) -> io::Result<bool> {
     let exe = std::env::current_exe()?;
-    let dims = sessions::load_window_dimensions_or_default();
-    let script_path = match std::env::var_os("HOME").map(std::path::PathBuf::from) {
-        Some(home) => home
-            .join(".gemini")
-            .join("antigravity-cli")
-            .join("ratatui_macos_shell.py"),
-        None => std::env::temp_dir().join("ratatui_anticli_macos_shell.py"),
-    };
-    if let Some(parent) = script_path.parent() {
-        std::fs::create_dir_all(parent)?;
+    let dims = sessions::WINDOW_SIZE_STORE.load().unwrap_or_default();
+    let script_path = std::env::var_os("HOME")
+        .map(|h| std::path::PathBuf::from(h).join(".gemini/antigravity-cli/ratatui_macos_shell.py"))
+        .unwrap_or_else(|| std::env::temp_dir().join("ratatui_anticli_macos_shell.py"));
+    if let Some(p) = script_path.parent() {
+        std::fs::create_dir_all(p)?;
     }
-    let existing = std::fs::read_to_string(&script_path).ok();
-    if existing.as_deref() != Some(MACOS_SHELL_PY) {
+    if std::fs::read_to_string(&script_path).ok().as_deref() != Some(MACOS_SHELL_PY) {
         sessions::atomic_write_bytes(&script_path, MACOS_SHELL_PY.as_bytes())?;
     }
-
-    let mut cmd = Command::new("python3");
-    cmd.env("GTK_MODULES", "")
-        .env("GDK_BACKEND", "wayland,x11")
-        .arg(&script_path)
-        .args([
-            "--cols",
-            &dims.columns.to_string(),
-            "--rows",
-            &dims.lines.to_string(),
-            "--",
-            &exe.to_string_lossy(),
-            "--no-respawn",
-        ])
-        .args(original_args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    Ok(cmd.spawn().is_ok())
+    Ok(spawn_detached(
+        Command::new("python3")
+            .env("GTK_MODULES", "")
+            .env("GDK_BACKEND", "wayland,x11")
+            .arg(&script_path)
+            .args([
+                "--cols",
+                &dims.columns.to_string(),
+                "--rows",
+                &dims.lines.to_string(),
+                "--",
+                &exe.to_string_lossy(),
+                "--no-respawn",
+            ])
+            .args(original_args),
+    ))
 }
 
 fn spawn_in_terminal(original_args: &[String], window_borderless: bool) -> io::Result<bool> {
     let exe = std::env::current_exe()?;
     let mut child_args = vec![exe.to_string_lossy().into_owned(), "--no-respawn".into()];
-    child_args.extend(original_args.iter().cloned());
+    child_args.extend_from_slice(original_args);
 
-    let dims = sessions::load_window_dimensions_or_default();
-    let ui_cfg = sessions::load_ui_settings();
-    let theme = ui_cfg.theme_preset.theme();
-    let cols_opt = format!("window.dimensions.columns={}", dims.columns);
-    let lines_opt = format!("window.dimensions.lines={}", dims.lines);
-    let decorations = if window_borderless { "None" } else { "Full" };
-    let dec_opt = format!("window.decorations=\"{decorations}\"");
-    let variant_opt = format!(
-        "window.decorations_theme_variant=\"{}\"",
-        if theme.is_light { "Light" } else { "Dark" }
-    );
-    let bg_opt = format!("colors.primary.background=\"{}\"", theme.bg_hex());
-    let fg_opt = format!("colors.primary.foreground=\"{}\"", theme.fg_hex());
-    let font_fam = &ui_cfg.font_family;
-    let font_norm_opt = format!("font.normal={{family=\"{font_fam}\"}}");
-    let font_bold_opt = format!("font.bold={{family=\"{font_fam}\"}}");
-    let font_ital_opt = format!("font.italic={{family=\"{font_fam}\"}}");
-    let font_bital_opt = format!("font.bold_italic={{family=\"{font_fam}\"}}");
-    let font_size_opt = format!("font.size={}.0", ui_cfg.font_size);
-    let mut alacritty_cmd = Command::new("alacritty");
-    alacritty_cmd
-        .args([
-            "--class",
-            "RatatuiAntiCli,RatatuiAntiCli",
-            "-T",
-            "AntiGravity",
-            "-o",
-            &dec_opt,
-            "-o",
-            &variant_opt,
-            "-o",
-            &cols_opt,
-            "-o",
-            &lines_opt,
-            "-o",
-            &bg_opt,
-            "-o",
-            &fg_opt,
-            "-o",
-            "cursor.style={shape=\"Underline\",blinking=\"Off\"}",
-            "-o",
-            "cursor.thickness=0.22",
-            "-o",
-            &font_norm_opt,
-            "-o",
-            &font_bold_opt,
-            "-o",
-            &font_ital_opt,
-            "-o",
-            &font_bital_opt,
-            "-o",
-            &font_size_opt,
-            "-e",
-        ])
-        .args(&child_args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    if alacritty_cmd.spawn().is_ok() {
+    let dims = sessions::WINDOW_SIZE_STORE.load().unwrap_or_default();
+    let cfg = sessions::UI_SETTINGS_STORE.load();
+    let theme = cfg.theme_preset.theme();
+    let ff = &cfg.font_family;
+    let opts = [
+        format!(
+            "window.decorations=\"{}\"",
+            if window_borderless { "None" } else { "Full" }
+        ),
+        format!(
+            "window.decorations_theme_variant=\"{}\"",
+            if theme.is_light { "Light" } else { "Dark" }
+        ),
+        format!("window.dimensions.columns={}", dims.columns),
+        format!("window.dimensions.lines={}", dims.lines),
+        format!("colors.primary.background=\"{}\"", theme.bg_hex()),
+        format!("colors.primary.foreground=\"{}\"", theme.fg_hex()),
+        "cursor.style={shape=\"Underline\",blinking=\"Off\"}".into(),
+        "cursor.thickness=0.22".into(),
+        format!("font.normal={{family=\"{ff}\"}}"),
+        format!("font.bold={{family=\"{ff}\"}}"),
+        format!("font.italic={{family=\"{ff}\"}}"),
+        format!("font.bold_italic={{family=\"{ff}\"}}"),
+        format!("font.size={}.0", cfg.font_size),
+    ];
+    let mut alac = Command::new("alacritty");
+    alac.args([
+        "--class",
+        "RatatuiAntiCli,RatatuiAntiCli",
+        "-T",
+        "AntiGravity",
+    ]);
+    opts.iter().for_each(|o| {
+        alac.args(["-o", o]);
+    });
+    if spawn_detached(alac.arg("-e").args(&child_args)) {
         return Ok(true);
     }
 
-    let geom_val = format!("{}x{}", dims.columns, dims.lines);
-    let gnome_geom = format!("--geometry={geom_val}");
-    let fallbacks: Vec<(&str, Vec<&str>)> = vec![
-        ("konsole", vec!["--hide-menubar", "--hide-tabbar", "-e"]),
-        ("kitty", vec!["-e"]),
-        ("wezterm", vec!["start", "--"]),
-        ("gnome-terminal", vec![gnome_geom.as_str(), "--"]),
-        ("xterm", vec!["-geometry", geom_val.as_str(), "-e"]),
+    let geom = format!("{}x{}", dims.columns, dims.lines);
+    let gnome_geom = format!("--geometry={geom}");
+    #[rustfmt::skip]
+    let fallbacks: [(&str, &[&str]); 5] = [
+        ("konsole", &["--hide-menubar", "--hide-tabbar", "-e"]), ("kitty", &["-e"]),
+        ("wezterm", &["start", "--"]), ("gnome-terminal", &[gnome_geom.as_str(), "--"]),
+        ("xterm", &["-geometry", geom.as_str(), "-e"]),
     ];
-
-    for (term, prefix_args) in fallbacks {
-        let mut cmd = Command::new(term);
-        cmd.args(&prefix_args)
-            .args(&child_args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if cmd.spawn().is_ok() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(fallbacks
+        .into_iter()
+        .any(|(term, pfx)| spawn_detached(Command::new(term).args(pfx).args(&child_args))))
 }
 
 fn run_smoke_test() -> io::Result<()> {
-    let backend = TestBackend::new(160, 42);
-    let Ok(mut terminal) = Terminal::new(backend);
-    let mut app = App::new();
-
+    let Ok(mut terminal) = Terminal::new(TestBackend::new(160, 42));
+    let mut app = App::new_hermetic();
     let Ok(_) = terminal.draw(|frame| ui::render(frame, &mut app));
-
-    let buffer = terminal.backend().buffer();
+    let a = terminal.backend().buffer().area;
     println!(
         "Smoke test OK: rendered {}x{} frame in [Claude Code CLI] theme with {} sessions ({} tree rows), model [{}].",
-        buffer.area.width,
-        buffer.area.height,
+        a.width,
+        a.height,
         app.sessions.len(),
         app.sidebar_tree_rows.len(),
         app.model_name
@@ -293,7 +243,6 @@ fn run_smoke_test() -> io::Result<()> {
 }
 
 struct TerminalGuard;
-
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = execute!(
@@ -318,7 +267,7 @@ fn run_tui(app: &mut App) -> io::Result<()> {
 
     let cur_size = terminal.size().ok();
     let in_rounded_host = std::env::var_os("RATATUI_ANTICLI_ROUNDED_HOST").is_some();
-    if let Some(saved) = sessions::load_window_dimensions() {
+    if let Some(saved) = sessions::WINDOW_SIZE_STORE.load() {
         app.window_dims = saved;
         if !in_rounded_host
             && cur_size.is_some_and(|s| (s.width, s.height) != (saved.columns, saved.lines))
@@ -329,109 +278,93 @@ fn run_tui(app: &mut App) -> io::Result<()> {
         app.window_dims = sessions::WindowDimensions::clamped(s.width, s.height);
     }
 
-    app.persist_active_session_if(true);
-    let _ = sessions::save_ui_settings(&app.ui_settings);
-    let _ask_bridge_server = match sessions::AskQuestionBridgeServer::start_default() {
-        Ok((srv, rx)) => {
-            app.attach_ask_question_rx(rx);
-            let _ = sessions::ensure_ask_question_hook_registered();
-            Some(srv)
-        }
-        Err(_) => None,
-    };
-
+    app.persist_active_session();
+    let _ = sessions::UI_SETTINGS_STORE.save(&app.ui_settings);
+    let _ask_bridge_server =
+        sessions::AskQuestionBridgeServer::start_default()
+            .ok()
+            .map(|(srv, rx)| {
+                app.attach_ask_question_rx(rx);
+                let _ = sessions::ensure_ask_question_hook_registered();
+                srv
+            });
     install_termination_signal_handlers();
 
     let loop_result: io::Result<()> = (|| {
-        let mut dirty = true;
-        let mut last_blink = app.cursor_blink_visible();
-        let mut last_anim_draw = std::time::Instant::now();
+        let (mut dirty, mut last_blink, mut last_anim_draw) =
+            (true, app.cursor_blink_visible(), std::time::Instant::now());
         while !app.should_quit {
             if TERMINATE_REQUESTED.load(Ordering::Relaxed) {
                 app.should_quit = true;
                 break;
             }
-            if app.on_tick() {
-                dirty = true;
-            }
+            dirty |= app.on_tick();
             let anim_running = app.has_any_running_animation();
-            if anim_running && last_anim_draw.elapsed() >= Duration::from_millis(80) {
-                dirty = true;
-            }
+            dirty |= anim_running && last_anim_draw.elapsed() >= Duration::from_millis(80);
             let cur_blink = app.cursor_blink_visible();
             if app.has_blinking_cursor() && cur_blink != last_blink {
-                last_blink = cur_blink;
-                dirty = true;
+                (last_blink, dirty) = (cur_blink, true);
             }
             if dirty {
                 terminal.draw(|frame| ui::render(frame, app))?;
-                dirty = false;
-                last_anim_draw = std::time::Instant::now();
-                last_blink = app.cursor_blink_visible();
+                (dirty, last_anim_draw, last_blink) =
+                    (false, std::time::Instant::now(), app.cursor_blink_visible());
             }
-
             if app.take_bg_wakeup() {
                 dirty = true;
                 continue;
             }
-
-            let timeout = if anim_running {
-                Duration::from_millis(80)
+            let timeout = Duration::from_millis(if anim_running {
+                80
             } else if app.has_blinking_cursor() {
-                Duration::from_millis(120)
+                120
             } else {
-                Duration::from_millis(250)
-            };
-
-            let has_event = match event::poll(timeout) {
-                Ok(ready) => ready,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(err),
-            };
-            if has_event {
-                loop {
-                    if TERMINATE_REQUESTED.load(Ordering::Relaxed) {
-                        app.should_quit = true;
-                        break;
+                250
+            });
+            match event::poll(timeout) {
+                Ok(false) => continue,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+                Ok(true) => {}
+            }
+            loop {
+                if TERMINATE_REQUESTED.load(Ordering::Relaxed) {
+                    app.should_quit = true;
+                    break;
+                }
+                let ev = match event::read() {
+                    Ok(ev) => ev,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
+                    Err(e) => return Err(e),
+                };
+                match ev {
+                    Event::Key(k) if k.kind == KeyEventKind::Press => {
+                        handle_key(app, k);
+                        dirty = true;
                     }
-                    let ev = match event::read() {
-                        Ok(ev) => ev,
-                        Err(err) if err.kind() == io::ErrorKind::Interrupted => break,
-                        Err(err) => return Err(err),
-                    };
-                    match ev {
-                        Event::Key(key) if key.kind == KeyEventKind::Press => {
-                            handle_key(app, key);
-                            dirty = true;
-                        }
-                        Event::Mouse(mouse) => {
-                            if !matches!(mouse.kind, MouseEventKind::Moved) {
-                                handle_mouse(app, mouse);
-                                dirty = true;
-                            }
-                        }
-                        Event::Paste(pasted) => {
-                            handle_paste(app, &pasted);
-                            dirty = true;
-                        }
-                        Event::Resize(cols, rows) => {
-                            app.on_terminal_resized(cols, rows, true);
-                            dirty = true;
-                        }
-                        Event::FocusGained | Event::FocusLost => {
-                            dirty = true;
-                        }
-                        _ => {}
+                    Event::Mouse(m) if !matches!(m.kind, MouseEventKind::Moved) => {
+                        handle_mouse(app, m);
+                        dirty = true;
                     }
-                    if app.should_quit {
-                        break;
+                    Event::Paste(p) => {
+                        handle_paste(app, &p);
+                        dirty = true;
                     }
-                    match event::poll(Duration::ZERO) {
-                        Ok(true) => continue,
-                        Ok(false) => break,
-                        Err(err) if err.kind() == io::ErrorKind::Interrupted => break,
-                        Err(err) => return Err(err),
+                    Event::Resize(c, r) => {
+                        app.on_terminal_resized(c, r);
+                        dirty = true;
                     }
+                    Event::FocusGained | Event::FocusLost => dirty = true,
+                    _ => {}
+                }
+                if app.should_quit {
+                    break;
+                }
+                match event::poll(Duration::ZERO) {
+                    Ok(true) => continue,
+                    Ok(false) => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
+                    Err(e) => return Err(e),
                 }
             }
         }
@@ -439,50 +372,202 @@ fn run_tui(app: &mut App) -> io::Result<()> {
     })();
 
     app.cancel_all_active_turns();
-
     if let Ok(s) = terminal.size() {
-        app.on_terminal_resized(s.width, s.height, true);
+        app.on_terminal_resized(s.width, s.height);
     }
-    let _ = sessions::save_window_dimensions(app.window_dims);
-    app.persist_active_session_if(true);
+    let _ = sessions::WINDOW_SIZE_STORE.save(&app.window_dims);
+    app.persist_active_session();
     if TERMINATE_REQUESTED.load(Ordering::Relaxed) {
-        return Ok(());
+        Ok(())
+    } else {
+        loop_result
     }
-    loop_result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::app::{
-        ConfirmKind, HitLayer, InputBuffer, LeftBottomTab, ModalState, PopupMenuKind,
-        PopupMenuState, PromptKind, PromptModalState, RightSidebarTab, SettingsTab,
-        SidebarSessionFilter, SidebarTreeRow, SkillsFilterTab, UiHitAction,
-        handle_key_with_persistence, handle_mouse_with_persistence,
+        ChatMessage, ConfirmKind, HitLayer, InputBuffer, LeftBottomTab, MessageRole, ModalState,
+        PanelZone, PopupMenuKind, PopupMenuState, PromptKind, PromptModalState, RightSidebarTab,
+        SettingsTab, SidebarSessionFilter, SidebarTreeRow, SkillsFilterTab, TopConfigItem,
+        UiHitAction,
     };
     use crate::sessions::{SessionItem, group_sessions_by_workspace};
     use ratatui::crossterm::event::{
         KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
     use ratatui::layout::Rect;
+    use std::ops::{Deref, DerefMut};
 
-    /// Compact hermetic UI test rig wrapping a 160x42 `TestBackend` terminal and `App`.
+    fn test_term(w: u16, h: u16) -> Terminal<TestBackend> {
+        Terminal::new(TestBackend::new(w, h)).expect("test terminal")
+    }
+
+    fn draw_ui(term: &mut Terminal<TestBackend>, app: &mut App) {
+        term.draw(|f| ui::render(f, app)).expect("draw ui");
+    }
+
+    fn sess_item(id: &str, title: &str, preview: &str, ws: &str, updated: &str) -> SessionItem {
+        SessionItem {
+            id: id.into(),
+            title: title.into(),
+            preview: preview.into(),
+            workspace: ws.into(),
+            updated_at: updated.into(),
+        }
+    }
+
+    fn test_msg(role: MessageRole, ts: &str, thinking: Option<&str>, content: &str) -> ChatMessage {
+        ChatMessage {
+            role,
+            timestamp: ts.into(),
+            thinking: thinking.map(Into::into),
+            content: content.into(),
+        }
+    }
+
+    fn hit_rect(app: &App, action: UiHitAction) -> Rect {
+        app.hits
+            .rect_for(action)
+            .unwrap_or_else(|| panic!("missing hit rect {action:?}"))
+    }
+
+    fn hit_panel(app: &App, zone: PanelZone) -> Rect {
+        app.hits
+            .panel(zone)
+            .unwrap_or_else(|| panic!("missing panel {zone:?}"))
+    }
+
+    fn mouse_ev(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn lclick(app: &mut App, col: u16, row: u16) {
+        handle_mouse(
+            app,
+            mouse_ev(MouseEventKind::Down(MouseButton::Left), col, row),
+        );
+    }
+
+    fn rclick(app: &mut App, col: u16, row: u16) {
+        handle_mouse(
+            app,
+            mouse_ev(MouseEventKind::Down(MouseButton::Right), col, row),
+        );
+    }
+
+    fn mdrag(app: &mut App, col: u16, row: u16) {
+        handle_mouse(
+            app,
+            mouse_ev(MouseEventKind::Drag(MouseButton::Left), col, row),
+        );
+    }
+
+    fn mup(app: &mut App, col: u16, row: u16) {
+        handle_mouse(
+            app,
+            mouse_ev(MouseEventKind::Up(MouseButton::Left), col, row),
+        );
+    }
+
+    fn mscroll(app: &mut App, up: bool, col: u16, row: u16) {
+        let k = if up {
+            MouseEventKind::ScrollUp
+        } else {
+            MouseEventKind::ScrollDown
+        };
+        handle_mouse(app, mouse_ev(k, col, row));
+    }
+
+    fn press_key(app: &mut App, code: KeyCode) {
+        handle_key(app, KeyEvent::from(code));
+    }
+
+    fn press_mod(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+        handle_key(app, KeyEvent::new(code, mods));
+    }
+
+    fn press_ctrl(app: &mut App, ch: char) {
+        press_mod(app, KeyCode::Char(ch), KeyModifiers::CONTROL);
+    }
+
+    fn type_chars(app: &mut App, text: &str) {
+        for ch in text.chars() {
+            press_key(app, KeyCode::Char(ch));
+        }
+    }
+
+    fn row_slice(buf: &ratatui::buffer::Buffer, x0: u16, x1: u16, y: u16) -> String {
+        let mut s = String::new();
+        let mut skip = false;
+        for x in x0..x1.min(buf.area.width) {
+            if skip {
+                skip = false;
+                continue;
+            }
+            let sym = buf[(x, y)].symbol();
+            s.push_str(sym);
+            if unicode_width::UnicodeWidthStr::width(sym) > 1 {
+                skip = true;
+            }
+        }
+        s
+    }
+
+    fn row_line(buf: &ratatui::buffer::Buffer, y: u16, x_end: u16) -> String {
+        row_slice(buf, 0, x_end, y)
+    }
+
+    fn rect_str(buf: &ratatui::buffer::Buffer, r: Rect) -> String {
+        (r.y..r.bottom())
+            .map(|y| row_slice(buf, r.x, r.right(), y))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn screen_str(buf: &ratatui::buffer::Buffer) -> String {
+        rect_str(buf, buf.area)
+    }
+
+    /// Compact hermetic UI test rig wrapping a `TestBackend` terminal and `App`.
     struct UiTestRig {
         app: App,
         terminal: Terminal<TestBackend>,
     }
 
+    impl Deref for UiTestRig {
+        type Target = App;
+        fn deref(&self) -> &App {
+            &self.app
+        }
+    }
+
+    impl DerefMut for UiTestRig {
+        fn deref_mut(&mut self) -> &mut App {
+            &mut self.app
+        }
+    }
+
+    #[allow(dead_code)]
     impl UiTestRig {
         fn new() -> Self {
-            let backend = TestBackend::new(160, 42);
-            let terminal = Terminal::new(backend).expect("test terminal");
-            let mut app = App::new();
-            app.demo_anim = false;
-            app.transcript_pending = false;
-            Self { app, terminal }
+            Self::sized(160, 42)
         }
 
-        fn with_sessions(mut self, sessions: Vec<SessionItem>) -> Self {
+        fn sized(w: u16, h: u16) -> Self {
+            Self {
+                app: App::new_hermetic(),
+                terminal: test_term(w, h),
+            }
+        }
+
+        fn with_session_items(mut self, sessions: Vec<SessionItem>) -> Self {
             self.app.sessions = group_sessions_by_workspace(sessions);
             self.app.selected_session = 0;
             self.app.rebuild_sidebar_tree();
@@ -490,555 +575,538 @@ mod tests {
             self
         }
 
+        fn with_raw_sessions(mut self, sessions: Vec<SessionItem>) -> Self {
+            self.app.archived_ids.clear();
+            self.app.archive_folders.clear();
+            self.app.archived_session_folders.clear();
+            self.app.collapsed_workspaces.clear();
+            self.app.private_workspaces.clear();
+            self.app.private_session_ids.clear();
+            self.app.resident_pool_session_ids.clear();
+            self.app.sessions = sessions;
+            self.app.selected_session = 0;
+            self.app.rebuild_sidebar_tree();
+            self.app.sync_active_session();
+            self
+        }
+
+        fn with_sessions(self, specs: &[(&str, &str, &str)]) -> Self {
+            let items = specs
+                .iter()
+                .map(|(id, title, ws)| sess_item(id, title, "", ws, "2026-12-01 12:00:00"))
+                .collect();
+            self.with_session_items(items)
+        }
+
+        fn resize(&mut self, w: u16, h: u16) {
+            self.terminal = test_term(w, h);
+        }
+
         fn draw(&mut self) {
-            let app = &mut self.app;
-            self.terminal
-                .draw(|frame| ui::render(frame, app))
-                .expect("ui test rig draw");
+            draw_ui(&mut self.terminal, &mut self.app);
+        }
+
+        fn buf(&self) -> &ratatui::buffer::Buffer {
+            self.terminal.backend().buffer()
+        }
+
+        fn row_text(&self, y: u16) -> String {
+            row_slice(self.buf(), 0, self.buf().area.width, y)
         }
 
         fn row(&self, y: u16) -> String {
-            let buf = self.terminal.backend().buffer();
-            row_line(buf, y, buf.area.width)
+            self.row_text(y)
+        }
+
+        fn row_slice(&self, x0: u16, x1: u16, y: u16) -> String {
+            row_slice(self.buf(), x0, x1, y)
+        }
+
+        fn rect_text(&self, r: Rect) -> String {
+            rect_str(self.buf(), r)
         }
 
         fn screen_text(&self) -> String {
-            let h = self.terminal.backend().buffer().area.height;
-            (0..h).map(|y| self.row(y)).collect::<Vec<_>>().join("\n")
+            screen_str(self.buf())
         }
 
-        fn click(&mut self, column: u16, row: u16) {
-            handle_mouse_with_persistence(
-                &mut self.app,
-                MouseEvent {
-                    kind: MouseEventKind::Down(MouseButton::Left),
-                    column,
-                    row,
-                    modifiers: KeyModifiers::NONE,
-                },
-                false,
-            );
+        fn assert_contains(&self, needle: &str) {
+            let txt = self.screen_text();
+            assert!(txt.contains(needle), "missing {needle:?} in screen");
+        }
+
+        fn assert_not_contains(&self, needle: &str) {
+            let txt = self.screen_text();
+            assert!(!txt.contains(needle), "unexpected {needle:?} in screen");
+        }
+
+        fn panel_text(&self, zone: PanelZone) -> String {
+            self.rect_text(self.panel(zone))
+        }
+
+        fn panel_body_text(&self, zone: PanelZone) -> String {
+            let r = self.panel(zone);
+            (r.y + 1..r.bottom().saturating_sub(1))
+                .map(|y| self.row_slice(r.x, r.right(), y))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        fn submit_cmd(&mut self, cmd: &str) {
+            self.app.input = InputBuffer::from_text(cmd);
+            self.app.submit_input();
+        }
+
+        fn mod_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+            press_mod(&mut self.app, code, mods);
+        }
+
+        fn sidebar_leaf_y(&self, target_idx: usize) -> u16 {
+            let sb = self.panel(PanelZone::SidebarInner);
+            let pos = self
+                .app
+                .sidebar_tree_rows
+                .iter()
+                .position(|r| {
+                    matches!(
+                        r,
+                        SidebarTreeRow::SessionLeaf { session_idx, .. }
+                            | SidebarTreeRow::FlatSession { session_idx, .. }
+                            if *session_idx == target_idx
+                    )
+                })
+                .expect("sidebar leaf row");
+            sb.y + (pos - self.app.sidebar_scroll_offset) as u16
+        }
+
+        fn archive_leaf_y(&self, target_idx: usize) -> u16 {
+            let arch = self.panel(PanelZone::SidebarArchiveList);
+            let pos = self
+                .app
+                .archive_tree_rows
+                .iter()
+                .position(|r| matches!(r, app::ArchiveTreeRow::SessionLeaf { session_idx, .. } if *session_idx == target_idx))
+                .expect("archive leaf row");
+            arch.y + pos as u16
+        }
+
+        fn archive_folder_y(&self, target_name: &str) -> u16 {
+            let arch = self.panel(PanelZone::SidebarArchiveList);
+            let pos = self
+                .app
+                .archive_tree_rows
+                .iter()
+                .position(|r| matches!(r, app::ArchiveTreeRow::FolderHeader { folder_name, .. } if folder_name == target_name))
+                .expect("archive folder row");
+            arch.y + pos as u16
+        }
+
+        fn click_popup_row(&mut self, idx: usize) {
+            self.draw();
+            let m = self.panel(PanelZone::ContextMenuItemsInner);
+            self.click_at(m.x + 2, m.y + idx as u16);
+        }
+
+        fn click_session_menu(&mut self, action: app::SessionMenuAction) {
+            let idx = match &self.app.modal {
+                ModalState::PopupMenu(PopupMenuState {
+                    kind: PopupMenuKind::Session { items, .. },
+                    ..
+                }) => items
+                    .iter()
+                    .position(|it| *it == action)
+                    .expect("session menu action"),
+                other => panic!("expected SessionContextMenu, got {other:?}"),
+            };
+            self.click_popup_row(idx);
+        }
+
+        fn click_workspace_menu(&mut self, action: app::WorkspaceMenuAction) {
+            let idx = match &self.app.modal {
+                ModalState::PopupMenu(PopupMenuState {
+                    kind: PopupMenuKind::Workspace { items, .. },
+                    ..
+                }) => items
+                    .iter()
+                    .position(|it| *it == action)
+                    .expect("workspace menu action"),
+                other => panic!("expected WorkspaceContextMenu, got {other:?}"),
+            };
+            self.click_popup_row(idx);
+        }
+
+        fn click_move_archive_menu(&mut self, target: app::ArchiveMoveTarget) {
+            let idx = match &self.app.modal {
+                ModalState::PopupMenu(PopupMenuState {
+                    kind: PopupMenuKind::MoveArchiveSession { items, .. },
+                    ..
+                }) => items
+                    .iter()
+                    .position(|it| *it == target)
+                    .expect("archive move target"),
+                other => panic!("expected MoveArchiveSessionMenu, got {other:?}"),
+            };
+            self.click_popup_row(idx);
+        }
+
+        fn click_archive_folder_menu(&mut self, action: app::ArchiveFolderMenuAction) {
+            let idx = match &self.app.modal {
+                ModalState::PopupMenu(PopupMenuState {
+                    kind: PopupMenuKind::ArchiveFolder { items, .. },
+                    ..
+                }) => items
+                    .iter()
+                    .position(|it| *it == action)
+                    .expect("archive folder action"),
+                other => panic!("expected ArchiveFolderContextMenu, got {other:?}"),
+            };
+            self.click_popup_row(idx);
+        }
+
+        fn rect_for(&self, action: UiHitAction) -> Rect {
+            hit_rect(&self.app, action)
+        }
+
+        fn panel(&self, zone: PanelZone) -> Rect {
+            hit_panel(&self.app, zone)
+        }
+
+        fn click_at(&mut self, col: u16, row: u16) {
+            lclick(&mut self.app, col, row);
+        }
+
+        fn click(&mut self, col: u16, row: u16) {
+            self.click_at(col, row);
+        }
+
+        fn right_click_at(&mut self, col: u16, row: u16) {
+            rclick(&mut self.app, col, row);
+        }
+
+        fn drag_at(&mut self, col: u16, row: u16) {
+            mdrag(&mut self.app, col, row);
+        }
+
+        fn up_at(&mut self, col: u16, row: u16) {
+            mup(&mut self.app, col, row);
+        }
+
+        fn scroll_at(&mut self, up: bool, col: u16, row: u16) {
+            mscroll(&mut self.app, up, col, row);
         }
 
         fn click_rect(&mut self, rect: Rect) {
-            self.click(rect.x + rect.width / 2, rect.y + rect.height / 2);
+            self.click_at(rect.x + rect.width / 2, rect.y + rect.height / 2);
         }
 
         fn right_click_rect(&mut self, rect: Rect) {
-            handle_mouse_with_persistence(
-                &mut self.app,
-                MouseEvent {
-                    kind: MouseEventKind::Down(MouseButton::Right),
-                    column: rect.x + rect.width / 2,
-                    row: rect.y + rect.height / 2,
-                    modifiers: KeyModifiers::NONE,
-                },
-                false,
-            );
+            self.right_click_at(rect.x + rect.width / 2, rect.y + rect.height / 2);
+        }
+
+        fn click_action(&mut self, action: UiHitAction) {
+            let r = self.rect_for(action);
+            self.click_at(r.x + (r.width / 2).min(1), r.y + r.height / 2);
+        }
+
+        fn press_key(&mut self, code: KeyCode) {
+            press_key(&mut self.app, code);
         }
 
         fn key(&mut self, code: KeyCode) {
-            handle_key_with_persistence(&mut self.app, KeyEvent::from(code), false);
+            self.press_key(code);
         }
 
         fn ctrl(&mut self, ch: char) {
-            handle_key_with_persistence(
-                &mut self.app,
-                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL),
-                false,
-            );
+            press_ctrl(&mut self.app, ch);
+        }
+
+        fn type_text(&mut self, text: &str) {
+            type_chars(&mut self.app, text);
         }
 
         fn type_str(&mut self, text: &str) {
-            for ch in text.chars() {
-                self.key(KeyCode::Char(ch));
-            }
+            self.type_text(text);
+        }
+    }
+
+    fn enqueue_question(
+        tx: &std::sync::mpsc::Sender<sessions::IncomingAgentQuestion>,
+        req_id: &str,
+        sid: &str,
+        qs: &[(&str, &[&str], bool)],
+    ) -> std::sync::mpsc::Receiver<sessions::AskBridgeResponse> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        tx.send(sessions::IncomingAgentQuestion {
+            request: sessions::AskBridgeRequest {
+                request_id: req_id.into(),
+                session_id: sid.into(),
+                conversation_id: sid.into(),
+                questions: qs
+                    .iter()
+                    .map(|(q, opts, multi)| sessions::AgentQuestionItem {
+                        question: (*q).into(),
+                        options: opts.iter().map(|s| (*s).into()).collect(),
+                        is_multi_select: *multi,
+                    })
+                    .collect(),
+            },
+            reply_tx,
+        })
+        .unwrap();
+        reply_rx
+    }
+
+    fn tok_bucket(
+        input_tokens: u64,
+        cache_read_tokens: u64,
+        output_tokens: u64,
+        step_count: u64,
+    ) -> sessions::TokenBucketTotals {
+        sessions::TokenBucketTotals {
+            input_tokens,
+            cache_read_tokens,
+            output_tokens,
+            step_count,
+            ..Default::default()
         }
     }
 
     #[test]
     fn mouse_click_on_sidebar_session_switches_center_chat_and_details() {
-        let mut rig = UiTestRig::new().with_sessions(vec![
-            SessionItem {
-                id: "sess-a".into(),
-                title: "第一个会话".into(),
-                preview: "第一个会话的内容预览".into(),
-                workspace: "/mnt/mydata/Antigravity".into(),
-                updated_at: "2026-11-13 19:00:00".into(),
-            },
-            SessionItem {
-                id: "sess-b".into(),
-                title: "第二个被点击的会话".into(),
-                preview: "第二个会话的专属内容".into(),
-                workspace: "/workspace/图形引擎".into(),
-                updated_at: "2026-11-13 20:00:00".into(),
-            },
+        let mut rig = UiTestRig::new().with_session_items(vec![
+            sess_item(
+                "sess-a",
+                "第一个会话",
+                "第一个会话的内容预览",
+                "/mnt/mydata/Antigravity",
+                "2026-11-13 19:00:00",
+            ),
+            sess_item(
+                "sess-b",
+                "第二个被点击的会话",
+                "第二个会话的专属内容",
+                "/workspace/图形引擎",
+                "2026-11-13 20:00:00",
+            ),
         ]);
-
         rig.draw();
-
-        // Tree rows:
-        // row 0: WorkspaceHeader ("Antigravity")
-        // row 1: SessionLeaf (session_idx = 0, "第一个会话")
-        // row 2: WorkspaceHeader ("图形引擎")
-        // row 3: SessionLeaf (session_idx = 1, "第二个被点击的会话")
-        let sb = rig.app.hits.sidebar_inner.expect("sidebar hit rect");
+        let sb = rig.panel(PanelZone::SidebarInner);
         rig.click(sb.x + 2, sb.y + 3);
 
-        assert_eq!(rig.app.selected_session, 1);
-        assert_eq!(rig.app.active_session_title(), "第二个被点击的会话");
-        assert_eq!(rig.app.workspace_path, "/workspace/图形引擎");
+        assert_eq!(rig.selected_session, 1);
+        assert_eq!(rig.active_session_title(), "第二个被点击的会话");
+        assert_eq!(rig.workspace_path, "/workspace/图形引擎");
         assert!(
-            rig.app
-                .messages
+            rig.messages
                 .iter()
                 .any(|m| m.content.contains("第二个会话的专属内容"))
         );
-
         rig.draw();
     }
 
     #[test]
     fn right_click_workspace_header_opens_menu_and_creates_new_session() {
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-
-        app.sessions = group_sessions_by_workspace(vec![
-            SessionItem {
-                id: "sess-a".into(),
-                title: "已有会话A".into(),
-                preview: "A".into(),
-                workspace: "/mnt/mydata/Antigravity".into(),
-                updated_at: "2026-11-13 19:00:00".into(),
-            },
-            SessionItem {
-                id: "sess-b".into(),
-                title: "已有会话B".into(),
-                preview: "B".into(),
-                workspace: "/workspace/图形引擎".into(),
-                updated_at: "2026-11-13 20:00:00".into(),
-            },
+        let mut rig = UiTestRig::new().with_sessions(&[
+            ("sess-a", "已有会话A", "/mnt/mydata/Antigravity"),
+            ("sess-b", "已有会话B", "/workspace/图形引擎"),
         ]);
-        app.selected_session = 0;
-        app.rebuild_sidebar_tree();
-        app.sync_active_session();
+        rig.draw();
 
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("initial draw");
-
-        // Row 2 in tree is WorkspaceHeader("图形引擎")
-        let sb = app.hits.sidebar_inner.expect("sidebar rect");
-        let right_click = MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Right),
-            column: sb.x + 4,
-            row: sb.y + 2,
-            modifiers: KeyModifiers::NONE,
-        };
-        handle_mouse_with_persistence(&mut app, right_click, false);
+        let sb = rig.panel(PanelZone::SidebarInner);
+        rig.right_click_at(sb.x + 4, sb.y + 2);
         assert!(matches!(
-            app.modal,
+            rig.modal,
             ModalState::PopupMenu(PopupMenuState {
                 kind: PopupMenuKind::Workspace { .. },
                 ..
             })
         ));
+        rig.click_popup_row(0);
 
-        // Draw menu so hit zones are populated, then left-click "＋ 新增会话"
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("context menu draw");
-        let menu_inner = app.hits.context_menu_items_inner.expect("menu items rect");
-        let click_new = MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: menu_inner.x + 2,
-            row: menu_inner.y,
-            modifiers: KeyModifiers::NONE,
-        };
-        handle_mouse_with_persistence(&mut app, click_new, false);
-
-        assert!(matches!(app.modal, ModalState::None));
-        assert_eq!(app.sessions.len(), 3);
-        assert_eq!(app.active_session_title(), "新会话");
-        assert_eq!(app.workspace_path, "/workspace/图形引擎");
+        assert!(matches!(rig.modal, ModalState::None));
+        assert_eq!(rig.sessions.len(), 3);
+        assert_eq!(rig.active_session_title(), "新会话");
+        assert_eq!(rig.workspace_path, "/workspace/图形引擎");
     }
 
     #[test]
     fn model_picker_one_click_tier_pill_selects_model_and_tier() {
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
+        let mut rig = UiTestRig::new();
 
-        app.apply_model("Gemini 4 Carbon (Medium)".into(), false);
-        app.open_model_picker();
+        rig.apply_model("Gemini 4 Carbon (Medium)".into());
+        rig.open_model_picker();
 
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("model picker draw");
+        rig.draw();
 
         // Find the pill for family "Gemini 4 Hydrogen" (f_idx = 0) and tier "XHigh" (t_idx = 3)
-        let (pill_rect, _, _) = app
-            .hits
-            .model_tier_pills
-            .iter()
-            .copied()
-            .find(|(_, f_idx, t_idx)| *f_idx == 0 && *t_idx == 3)
-            .expect("Hydrogen XHigh pill must exist");
+        rig.click_action(UiHitAction::ModelTierPill(0, 3));
 
-        let click_pill = MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: pill_rect.x + 1,
-            row: pill_rect.y,
-            modifiers: KeyModifiers::NONE,
-        };
-        handle_mouse_with_persistence(&mut app, click_pill, false);
-
-        assert!(matches!(app.modal, ModalState::None));
-        assert_eq!(app.model_name, "Gemini 4 Hydrogen (XHigh)");
+        assert!(matches!(rig.modal, ModalState::None));
+        assert_eq!(rig.model_name, "Gemini 4 Hydrogen (XHigh)");
 
         // Selecting Orchestrator exposes Planner & Executor effort tiers (Low/Medium/High/XHigh)
-        app.apply_model("Orchestrator (Neon)".into(), false);
-        app.open_model_picker();
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("orchestrator model picker draw");
+        rig.apply_model("Orchestrator (Neon)".into());
+        rig.open_model_picker();
+        rig.draw();
 
-        assert!(
-            app.hits
-                .orch_planner_tier_pills
-                .iter()
-                .any(|(_, m)| m == "Gemini 4 Neon (XHigh)"),
-            "expected XHigh planner tier pill: {:?}",
-            app.hits.orch_planner_tier_pills
-        );
-        let (xhigh_rect, _) = app
+        let xhigh_rect = rig
             .hits
-            .orch_planner_tier_pills
-            .iter()
-            .find(|(_, m)| m == "Gemini 4 Neon (XHigh)")
-            .cloned()
-            .unwrap();
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: xhigh_rect.x + 1,
-                row: xhigh_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.orchestrator_config.planner, "Gemini 4 Neon (XHigh)");
-        assert_eq!(app.model_name, "Orchestrator (Neon)");
-        assert!(matches!(app.modal, ModalState::Settings { .. }));
+            .orch_tier_rect(true, |m| m == "Gemini 4 Neon (XHigh)")
+            .expect("expected XHigh planner tier pill");
+        rig.click_at(xhigh_rect.x + 1, xhigh_rect.y);
+        assert_eq!(rig.orchestrator_config.planner, "Gemini 4 Neon (XHigh)");
+        assert_eq!(rig.model_name, "Orchestrator (Neon)");
+        assert!(matches!(rig.modal, ModalState::Settings { .. }));
 
-        let (exec_med_rect, _) = app
+        let exec_med_rect = rig
             .hits
-            .orch_executor_tier_pills
-            .iter()
-            .find(|(_, m)| m.ends_with("(Medium)"))
-            .cloned()
+            .orch_tier_rect(false, |m| m.ends_with("(Medium)"))
             .expect("expected Medium executor tier pill");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: exec_med_rect.x + 1,
-                row: exec_med_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(app.orchestrator_config.executor.ends_with("(Medium)"));
+        rig.click_at(exec_med_rect.x + 1, exec_med_rect.y);
+        assert!(rig.orchestrator_config.executor.ends_with("(Medium)"));
 
         // `/effort medium` in Orchestrator updates planner effort cleanly
-        app.close_modal();
-        app.input = crate::app::InputBuffer::from_text("/effort medium");
-        app.submit_input_with_persistence(false);
-        assert_eq!(app.orchestrator_config.planner, "Gemini 4 Neon (Medium)");
+        rig.close_modal();
+        rig.input = crate::app::InputBuffer::from_text("/effort medium");
+        rig.submit_input();
+        assert_eq!(rig.orchestrator_config.planner, "Gemini 4 Neon (Medium)");
     }
 
     #[test]
     fn right_click_session_opens_rename_delete_menu_and_chat_drag_selects_text() {
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
+        let mut rig = UiTestRig::new().with_session_items(vec![sess_item(
+            "sess-1",
+            "右键测试会话",
+            "可复制的中间会话内容测试",
+            "/mnt/mydata/Antigravity",
+            "2026-11-13 20:30:00",
+        )]);
+        rig.draw();
 
-        app.sessions = group_sessions_by_workspace(vec![SessionItem {
-            id: "sess-1".into(),
-            title: "右键测试会话".into(),
-            preview: "可复制的中间会话内容测试".into(),
-            workspace: "/mnt/mydata/Antigravity".into(),
-            updated_at: "2026-11-13 20:30:00".into(),
-        }]);
-        app.selected_session = 0;
-        app.rebuild_sidebar_tree();
-        app.sync_active_session();
-
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("initial draw");
-
-        // 1. Right-click on SessionLeaf (tree row 1) -> opens SessionContextMenu with Rename & Delete
-        let sb = app.hits.sidebar_inner.expect("sidebar rect");
-        let right_click_session = MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Right),
-            column: sb.x + 5,
-            row: sb.y + 1,
-            modifiers: KeyModifiers::NONE,
-        };
-        handle_mouse_with_persistence(&mut app, right_click_session, false);
+        let sb = rig.panel(PanelZone::SidebarInner);
+        rig.right_click_at(sb.x + 5, sb.y + 1);
         assert!(matches!(
-            app.modal,
+            rig.modal,
             ModalState::PopupMenu(PopupMenuState {
                 kind: PopupMenuKind::Session { .. },
                 ..
             })
         ));
-
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("session menu draw");
-        let menu_inner = app.hits.context_menu_items_inner.expect("menu items");
-        // Click row 0 ("重命名会话") -> transitions to RenameSession modal
-        let click_rename = MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: menu_inner.x + 2,
-            row: menu_inner.y,
-            modifiers: KeyModifiers::NONE,
-        };
-        handle_mouse_with_persistence(&mut app, click_rename, false);
+        rig.click_popup_row(0);
         assert!(matches!(
-            app.modal,
+            rig.modal,
             ModalState::Prompt(PromptModalState {
                 kind: PromptKind::RenameSession { .. },
                 ..
             })
         ));
-        app.close_modal();
+        rig.close_modal();
 
-        // 2. Drag-select text inside center chat panel -> extracts selected text & shows copy toast
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("chat draw");
-        let chat_rect = app.hits.chat_inner.expect("chat inner rect");
-        let target_row = app
+        rig.draw();
+        let chat_rect = rig.panel(PanelZone::ChatInner);
+        let target_row = rig
             .iter_rendered_chat_lines()
             .position(|l| l.to_string().contains("可复制的中间会话内容测试"))
             .expect("preview line") as u16;
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: chat_rect.x + 2,
-                row: chat_rect.y + target_row,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
+        rig.click_at(chat_rect.x + 2, chat_rect.y + target_row);
+        rig.drag_at(chat_rect.x + 36, chat_rect.y + target_row);
+        rig.up_at(chat_rect.x + 36, chat_rect.y + target_row);
+        assert!(
+            rig.extract_selected_chat_text()
+                .unwrap()
+                .contains("可复制的中间会话内容测试")
         );
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Drag(MouseButton::Left),
-                column: chat_rect.x + 36,
-                row: chat_rect.y + target_row,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Up(MouseButton::Left),
-                column: chat_rect.x + 36,
-                row: chat_rect.y + target_row,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        let copied = app.extract_selected_chat_text().expect("selected text");
-        assert!(copied.contains("可复制的中间会话内容测试"), "got: {copied}");
-        assert!(app.active_copy_toast().is_some());
+        assert!(rig.active_copy_toast().is_some());
     }
 
     #[test]
     fn model_picker_blocks_underlying_ui_and_workspace_menu_opens_directory() {
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-
-        let existing_ws = env!("CARGO_MANIFEST_DIR").to_string();
-        app.sessions = group_sessions_by_workspace(vec![
-            SessionItem {
-                id: "sess-1".into(),
-                title: "会话一".into(),
-                preview: "内容一".into(),
-                workspace: existing_ws.clone(),
-                updated_at: "2026-11-13 21:00:00".into(),
-            },
-            SessionItem {
-                id: "sess-2".into(),
-                title: "会话二".into(),
-                preview: "内容二".into(),
-                workspace: existing_ws.clone(),
-                updated_at: "2026-11-13 21:05:00".into(),
-            },
+        let existing_ws = env!("CARGO_MANIFEST_DIR");
+        let mut rig = UiTestRig::new().with_sessions(&[
+            ("sess-1", "会话一", existing_ws),
+            ("sess-2", "会话二", existing_ws),
         ]);
-        app.selected_session = 0;
-        app.rebuild_sidebar_tree();
-        app.sync_active_session();
 
-        // 1. Open centered ModelPicker and verify underlying sidebar & chat cannot be interacted with
-        app.open_model_picker();
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw with model picker");
+        rig.open_model_picker();
+        rig.draw();
 
-        let sb = app.hits.sidebar_inner.expect("sidebar rect");
-        // Left-clicking session 2 in left tree while ModelPicker is open MUST NOT switch session or close modal
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: sb.x + 4,
-                row: sb.y + 2,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+        let sb = rig.panel(PanelZone::SidebarInner);
+        rig.click_at(sb.x + 4, sb.y + 2);
         assert!(matches!(
-            app.modal,
+            rig.modal,
             ModalState::Settings {
                 tab: SettingsTab::Model,
                 ..
             }
         ));
-        assert_eq!(app.selected_session, 0);
+        assert_eq!(rig.selected_session, 0);
 
-        // Right-clicking left tree while Settings -> Model is open MUST NOT open context menu
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Right),
-                column: sb.x + 4,
-                row: sb.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+        rig.right_click_at(sb.x + 4, sb.y);
         assert!(matches!(
-            app.modal,
+            rig.modal,
             ModalState::Settings {
                 tab: SettingsTab::Model,
                 ..
             }
         ));
 
-        // Clicking `[Esc 关闭]` button closes ModelPicker cleanly
-        let cancel_btn = app.hits.modal_cancel_btn.expect("Esc close button");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: cancel_btn.x + 1,
-                row: cancel_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(matches!(app.modal, ModalState::None));
+        rig.click_action(UiHitAction::ModalCancel);
+        assert!(matches!(rig.modal, ModalState::None));
 
-        // 2. Right-click WorkspaceHeader (row 0) and click item 1 ("↗ 打开对应目录")
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw normal");
-        let sb = app.hits.sidebar_inner.expect("sidebar rect");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Right),
-                column: sb.x + 3,
-                row: sb.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+        rig.draw();
+        let sb = rig.panel(PanelZone::SidebarInner);
+        rig.right_click_at(sb.x + 3, sb.y);
         assert!(matches!(
-            app.modal,
+            rig.modal,
             ModalState::PopupMenu(PopupMenuState {
                 kind: PopupMenuKind::Workspace { .. },
                 ..
             })
         ));
-
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw workspace menu");
-        let menu_inner = app.hits.context_menu_items_inner.expect("menu items");
-        assert!(menu_inner.height >= 2);
-        // Click row 1 (`↗ 打开对应目录`)
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: menu_inner.x + 2,
-                row: menu_inner.y + 1,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(matches!(app.modal, ModalState::None));
+        rig.click_popup_row(1);
+        assert!(matches!(rig.modal, ModalState::None));
         assert!(
-            app.active_copy_toast()
-                .is_some_and(|msg| msg.contains("已打开目录")),
-            "expected directory open toast, got {:?}",
-            app.active_copy_toast()
+            rig.active_copy_toast()
+                .is_some_and(|msg| msg.contains("已打开目录"))
         );
     }
 
     #[test]
     fn outline_click_jumps_chat_scroll_and_files_panel_renders() {
-        use crate::app::{ChatMessage, MessageRole};
         use crate::sessions::{RightFileKind, parse_git_porcelain_output};
         use std::collections::HashSet;
 
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.live_backend = false;
-        app.demo_anim = false;
-        app.transcript_pending = false;
+        let mut rig = UiTestRig::new();
 
         let long_body = "第一段测试回复内容用于填充足够的垂直高度，确保对话窗口产生滚动条，大纲跳转可真实改变 chat_scroll。\n\n"
             .repeat(12);
-        app.messages = vec![
-            ChatMessage {
-                role: MessageRole::User,
-                timestamp: "2026-11-14 09:01:00".into(),
-                thinking: None,
-                content: "第一轮提问：概览".into(),
-            },
-            ChatMessage {
-                role: MessageRole::Assistant,
-                timestamp: "2026-11-14 09:01:10".into(),
-                thinking: None,
-                content: long_body.clone(),
-            },
-            ChatMessage {
-                role: MessageRole::User,
-                timestamp: "2026-11-14 09:05:00".into(),
-                thinking: None,
-                content: "第二轮提问：深入细节".into(),
-            },
-            ChatMessage {
-                role: MessageRole::Assistant,
-                timestamp: "2026-11-14 09:05:20".into(),
-                thinking: None,
-                content: long_body,
-            },
+        rig.messages = vec![
+            test_msg(
+                MessageRole::User,
+                "2026-11-14 09:01:00",
+                None,
+                "第一轮提问：概览",
+            ),
+            test_msg(
+                MessageRole::Assistant,
+                "2026-11-14 09:01:10",
+                None,
+                &(long_body.clone()),
+            ),
+            test_msg(
+                MessageRole::User,
+                "2026-11-14 09:05:00",
+                None,
+                "第二轮提问：深入细节",
+            ),
+            test_msg(
+                MessageRole::Assistant,
+                "2026-11-14 09:05:20",
+                None,
+                &(long_body),
+            ),
         ];
-        app.chat_cache.key = None;
+        rig.chat_cache.key = None;
 
         let mut seen = HashSet::new();
         let mut parsed_files = Vec::new();
@@ -1052,142 +1120,72 @@ mod tests {
         assert_eq!(parsed_files.len(), 2);
         assert_eq!(parsed_files[0].kind, RightFileKind::GitModified);
         assert_eq!(parsed_files[1].kind, RightFileKind::GitUntracked);
-        app.right_files = parsed_files;
+        rig.right_files = parsed_files;
 
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw with outline and files");
+        rig.draw();
 
-        assert_eq!(app.chat_cache.outline.len(), 2);
-        assert!(app.chat_max_scroll > 5);
-        assert_eq!(app.chat_scroll, app.chat_max_scroll);
+        assert_eq!(rig.chat_cache.outline.len(), 2);
+        assert!(rig.chat_max_scroll > 5);
+        assert_eq!(rig.chat_scroll, rig.chat_max_scroll);
 
         // Buffer shows both right-panel headers and badges
-        let buf = terminal.backend().buffer();
-        let mut screen_txt = String::new();
-        for y in 0..42 {
-            let mut skip_next = false;
-            for x in 0..160 {
-                if skip_next {
-                    skip_next = false;
-                    continue;
-                }
-                let sym = buf[(x, y)].symbol();
-                screen_txt.push_str(sym);
-                if unicode_width::UnicodeWidthStr::width(sym) > 1 {
-                    skip_next = true;
-                }
-            }
-        }
+        let buf = rig.buf();
+        let screen_txt = screen_str(buf);
         assert!(screen_txt.contains("对话大纲"));
         assert!(!screen_txt.contains("对话大纲("));
         assert!(screen_txt.contains("改动与产物(2)"));
 
         // Click row 0 in 对话大纲 -> jumps chat_scroll cleanly to turn 1 (offset 0)
-        let outline_rect = app.hits.outline_inner.expect("outline hit rect");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: outline_rect.x + 2,
-                row: outline_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(!app.auto_follow_chat);
-        assert_eq!(app.chat_scroll, 0);
+        let outline_rect = rig.panel(PanelZone::OutlineInner);
+        rig.click_at(outline_rect.x + 2, outline_rect.y);
+        assert!(!rig.auto_follow_chat);
+        assert_eq!(rig.chat_scroll, 0);
 
         // Switch right-sidebar tab to `改动与产物(2)` -> renders `[变更]` & `[新增]`
-        let files_tab = app.hits.right_files_tab.expect("right_files_tab rect");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: files_tab.x + 2,
-                row: files_tab.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.right_sidebar_tab, RightSidebarTab::Files);
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw files tab");
-        let files_buf = terminal.backend().buffer();
-        let files_panel = app.hits.right_panel_rect.expect("right_panel_rect");
-        let mut files_txt = String::new();
-        for y in files_panel.y..files_panel.bottom() {
-            let mut skip = false;
-            for x in files_panel.x..files_panel.right() {
-                if skip {
-                    skip = false;
-                    continue;
-                }
-                let sym = files_buf[(x, y)].symbol();
-                files_txt.push_str(sym);
-                if unicode_width::UnicodeWidthStr::width(sym) > 1 {
-                    skip = true;
-                }
-            }
-        }
+        rig.click_action(UiHitAction::RightSidebarTab(RightSidebarTab::Files));
+        assert_eq!(rig.right_sidebar_tab, RightSidebarTab::Files);
+        rig.draw();
+        let files_buf = rig.buf();
+        let files_panel = rig.panel(PanelZone::RightPanel);
+        let files_txt = rect_str(files_buf, files_panel);
         assert!(files_txt.contains("[变更]") && files_txt.contains("[新增]"));
     }
 
     #[test]
     fn one_click_copy_code_block_and_full_reply_extracts_pure_text() {
-        use crate::app::{ChatMessage, MessageRole};
-
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.live_backend = false;
-        app.demo_anim = false;
-        app.transcript_pending = false;
+        let mut rig = UiTestRig::new();
 
         let user_prompt = "请帮我写一个 Rust 示例";
         let raw_md = "## 示例代码\n\n```rust\nfn pure_demo() {\n    println!(\"ok\");\n}\n```";
-        app.messages = vec![
-            ChatMessage {
-                role: MessageRole::User,
-                timestamp: "2026-11-14 09:09:50".into(),
-                thinking: None,
-                content: user_prompt.into(),
-            },
-            ChatMessage {
-                role: MessageRole::Assistant,
-                timestamp: "2026-11-14 09:10:00".into(),
-                thinking: None,
-                content: raw_md.into(),
-            },
+        rig.messages = vec![
+            test_msg(MessageRole::User, "2026-11-14 09:09:50", None, user_prompt),
+            test_msg(MessageRole::Assistant, "2026-11-14 09:10:00", None, raw_md),
         ];
-        app.chat_cache.key = None;
+        rig.chat_cache.key = None;
 
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw with copy buttons");
+        rig.draw();
 
         assert!(
-            app.hits.chat_copy_buttons.len() >= 3,
+            rig.hits.chat_copy_buttons.len() >= 3,
             "expected user [⧉ ], assistant [⧉ ], and [复制代码] buttons, got {:?}",
-            app.hits.chat_copy_buttons
+            rig.hits.chat_copy_buttons
         );
 
-        let user_btn = app
+        let user_btn = rig
             .hits
             .chat_copy_buttons
             .iter()
             .find(|(_, _, lbl)| *lbl == "已复制提问内容")
             .map(|(r, _, _)| *r)
             .expect("user copy icon button");
-        let full_btn = app
+        let full_btn = rig
             .hits
             .chat_copy_buttons
             .iter()
             .find(|(_, _, lbl)| *lbl == "已复制纯文本全文")
             .map(|(r, _, _)| *r)
             .expect("assistant copy icon button");
-        let code_btn = app
+        let code_btn = rig
             .hits
             .chat_copy_buttons
             .iter()
@@ -1195,207 +1193,126 @@ mod tests {
             .map(|(r, _, _)| *r)
             .expect("code block copy button");
 
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: user_btn.x + 1,
-                row: user_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.last_copied_text.as_deref(), Some(user_prompt));
+        rig.click_at(user_btn.x + 1, user_btn.y);
+        assert_eq!(rig.last_copied_text.as_deref(), Some(user_prompt));
 
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: code_btn.x + 1,
-                row: code_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+        rig.click_at(code_btn.x + 1, code_btn.y);
         assert_eq!(
-            app.last_copied_text.as_deref(),
+            rig.last_copied_text.as_deref(),
             Some("fn pure_demo() {\n    println!(\"ok\");\n}")
         );
 
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: full_btn.x + 1,
-                row: full_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+        rig.click_at(full_btn.x + 1, full_btn.y);
         assert_eq!(
-            app.last_copied_text.as_deref(),
+            rig.last_copied_text.as_deref(),
             Some("示例代码\n\nfn pure_demo() {\n    println!(\"ok\");\n}")
         );
     }
 
     #[test]
     fn stop_button_and_ctrl_x_cancel_waiting_turn_and_restore_draft() {
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.live_backend = false;
-        app.messages.clear();
+        let mut rig = UiTestRig::new();
+        rig.messages.clear();
 
         for ch in "请帮我核查并发逻辑".chars() {
-            app.input.insert_char(ch);
+            rig.input.insert_char(ch);
         }
-        app.submit_input();
-        assert!(app.is_waiting_response());
-        assert!(app.input.text.is_empty());
+        rig.submit_input();
+        assert!(rig.is_waiting_response());
+        assert!(rig.input.text.is_empty());
 
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw pending turn with stop button");
-        let stop_btn = app.hits.stop_turn_btn.expect("stop_turn_btn rect");
-
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: stop_btn.x + 1,
-                row: stop_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(!app.is_waiting_response());
-        assert_eq!(app.input.text, "请帮我核查并发逻辑");
+        rig.draw();
+        rig.click_action(UiHitAction::StopActiveTurn);
+        assert!(!rig.is_waiting_response());
+        assert_eq!(rig.input.text, "请帮我核查并发逻辑");
 
         // Now test Ctrl+X shortcut
-        app.submit_input();
-        assert!(app.is_waiting_response());
-        assert!(app.input.text.is_empty());
+        rig.submit_input();
+        assert!(rig.is_waiting_response());
+        assert!(rig.input.text.is_empty());
 
-        handle_key_with_persistence(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
-            false,
-        );
-        assert!(!app.is_waiting_response());
-        assert_eq!(app.input.text, "请帮我核查并发逻辑");
+        rig.ctrl('x');
+        assert!(!rig.is_waiting_response());
+        assert_eq!(rig.input.text, "请帮我核查并发逻辑");
     }
 
     #[test]
     fn at_file_picker_inserts_path_and_mode_pill_toggles_auto_plan() {
         use crate::sessions::ExecutionMode;
 
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.live_backend = false;
-        app.sessions = group_sessions_by_workspace(vec![SessionItem {
-            id: "ws-repo".into(),
-            title: "当前仓库".into(),
-            preview: "".into(),
-            workspace: env!("CARGO_MANIFEST_DIR").to_string(),
-            updated_at: "2026-11-14 09:00:00".into(),
-        }]);
-        app.selected_session = 0;
-        app.rebuild_sidebar_tree();
-        app.sync_active_session();
+        let mut rig = UiTestRig::new();
+        rig.sessions = group_sessions_by_workspace(vec![sess_item(
+            "ws-repo",
+            "当前仓库",
+            "",
+            env!("CARGO_MANIFEST_DIR"),
+            "2026-11-14 09:00:00",
+        )]);
+        rig.selected_session = 0;
+        rig.rebuild_sidebar_tree();
+        rig.sync_active_session();
 
         // Typing `@` opens FilePicker, filtering `Cargo.toml` and pressing Enter inserts `@Cargo.toml `
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Char('@')), false);
-        assert!(matches!(app.modal, ModalState::FilePicker { .. }));
-        for ch in "Cargo.toml".chars() {
-            handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Char(ch)), false);
-        }
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw file picker");
-        assert!(app.hits.file_picker_area.is_some());
+        rig.press_key(KeyCode::Char('@'));
+        assert!(matches!(rig.modal, ModalState::FilePicker { .. }));
+        rig.type_text("Cargo.toml");
+        rig.draw();
+        assert!(rig.hits.panel(PanelZone::FilePickerArea).is_some());
 
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
-        assert!(matches!(app.modal, ModalState::None));
+        rig.press_key(KeyCode::Enter);
+        assert!(matches!(rig.modal, ModalState::None));
         assert!(
-            app.input.text.contains("@Cargo.toml "),
+            rig.input.text.contains("@Cargo.toml "),
             "expected @Cargo.toml reference, got {:?}",
-            app.input.text
+            rig.input.text
         );
 
         // Execution mode toggle via pill click and Ctrl+P
-        assert_eq!(app.exec_mode, ExecutionMode::Auto);
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw mode pill");
-        let mode_btn = app.hits.mode_btn.expect("mode_btn rect");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: mode_btn.x + 1,
-                row: mode_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.exec_mode, ExecutionMode::Plan);
+        assert_eq!(rig.exec_mode, ExecutionMode::Auto);
+        rig.draw();
+        rig.click_action(UiHitAction::ToggleExecMode);
+        assert_eq!(rig.exec_mode, ExecutionMode::Plan);
 
-        handle_key_with_persistence(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
-            false,
-        );
-        assert_eq!(app.exec_mode, ExecutionMode::Auto);
+        rig.ctrl('p');
+        assert_eq!(rig.exec_mode, ExecutionMode::Auto);
     }
 
     #[test]
     fn sidebar_search_pin_export_and_add_workspace_work() {
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.live_backend = false;
-        app.pinned_ids.clear();
-        app.sessions = group_sessions_by_workspace(vec![
-            SessionItem {
-                id: "s-first".into(),
-                title: "普通会话A".into(),
-                preview: "常规预览".into(),
-                workspace: "/tmp".into(),
-                updated_at: "2026-11-14 08:00:00".into(),
-            },
-            SessionItem {
-                id: "s-second".into(),
-                title: "量子力学推演".into(),
-                preview: "核心笔记".into(),
-                workspace: "/tmp".into(),
-                updated_at: "2026-11-14 07:50:00".into(),
-            },
+        let mut rig = UiTestRig::new();
+        rig.pinned_ids.clear();
+        rig.sessions = group_sessions_by_workspace(vec![
+            sess_item(
+                "s-first",
+                "普通会话A",
+                "常规预览",
+                "/tmp",
+                "2026-11-14 08:00:00",
+            ),
+            sess_item(
+                "s-second",
+                "量子力学推演",
+                "核心笔记",
+                "/tmp",
+                "2026-11-14 07:50:00",
+            ),
         ]);
-        app.selected_session = 0;
-        app.rebuild_sidebar_tree();
-        app.sync_active_session();
+        rig.selected_session = 0;
+        rig.rebuild_sidebar_tree();
+        rig.sync_active_session();
 
         // L3 Pin: pinning s-second moves it ahead of s-first inside `/tmp`
-        assert!(app.toggle_pin_session("s-second", false));
-        assert_eq!(app.sessions[0].id, "s-second");
+        assert!(rig.toggle_pin_session("s-second"));
+        assert_eq!(rig.sessions[0].id, "s-second");
 
         // L1 Search: Ctrl+F -> "量子" filters to 1 header + 1 leaf
-        handle_key_with_persistence(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
-            false,
-        );
-        assert!(app.sidebar_search_active);
-        for ch in "量子".chars() {
-            handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Char(ch)), false);
-        }
-        assert_eq!(app.sidebar_tree_rows.len(), 2);
+        rig.ctrl('f');
+        assert!(rig.sidebar_search_active);
+        rig.type_text("量子");
+        assert_eq!(rig.sidebar_tree_rows.len(), 2);
 
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw filtered tree with pin badge");
-        let pin_buf = terminal.backend().buffer();
+        rig.draw();
+        let pin_buf = rig.buf();
         let mut sb_text = String::new();
         for y in 0..42 {
             for x in 0..38 {
@@ -1408,17 +1325,14 @@ mod tests {
         );
         assert!(!sb_text.contains("[顶]"), "old [顶] badge must be removed");
 
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Esc), false);
-        assert!(!app.sidebar_search_active);
-        assert_eq!(app.sidebar_tree_rows.len(), 3);
+        rig.press_key(KeyCode::Esc);
+        assert!(!rig.sidebar_search_active);
+        assert_eq!(rig.sidebar_tree_rows.len(), 3);
 
         // Sidebar header exposes compact icons ([🔍] [+] [󰈲] [󰈶]) with static 3-bar fold glyph
-        let toggle_btn = app
-            .hits
-            .toggle_all_workspaces_btn
-            .expect("toggle_all_workspaces_btn");
+        let toggle_btn = rig.rect_for(UiHitAction::ToggleAllWorkspaces);
         assert_eq!(toggle_btn.width, 3, "compact bracket style: {toggle_btn:?}");
-        let hdr_line = row_line(terminal.backend().buffer(), toggle_btn.y, 38);
+        let hdr_line = rig.row_slice(0, 38, toggle_btn.y);
         assert!(
             hdr_line.contains("[🔍]")
                 && hdr_line.contains("[+]")
@@ -1426,40 +1340,22 @@ mod tests {
                 && hdr_line.contains("[\u{F0236}]"),
             "expected sidebar header icons: {hdr_line}"
         );
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: toggle_btn.x + 1,
-                row: toggle_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(app.all_workspaces_collapsed());
-        assert_eq!(app.sidebar_tree_rows.len(), 1); // workspace header only
-        terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
-        let collapsed_hdr = row_line(terminal.backend().buffer(), toggle_btn.y, 38);
+        rig.click_at(toggle_btn.x + 1, toggle_btn.y);
+        assert!(rig.all_workspaces_collapsed());
+        assert_eq!(rig.sidebar_tree_rows.len(), 1); // workspace header only
+        rig.draw();
+        let collapsed_hdr = rig.row_slice(0, 38, toggle_btn.y);
         assert!(
             collapsed_hdr.contains("[\u{F0236}]"),
             "fold icon must remain static after toggle: {collapsed_hdr}"
         );
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: toggle_btn.x + 1,
-                row: toggle_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(!app.all_workspaces_collapsed());
-        assert_eq!(app.sidebar_tree_rows.len(), 3);
+        rig.click_at(toggle_btn.x + 1, toggle_btn.y);
+        assert!(!rig.all_workspaces_collapsed());
+        assert_eq!(rig.sidebar_tree_rows.len(), 3);
 
         // L3 Right-click context menu no longer exposes ExportMarkdown
-        app.open_session_context_menu(1, 10, 10);
-        match &app.modal {
+        rig.open_session_context_menu(1, 10, 10);
+        match &rig.modal {
             ModalState::PopupMenu(PopupMenuState {
                 kind: PopupMenuKind::Session { items, .. },
                 ..
@@ -1473,22 +1369,12 @@ mod tests {
             }
             other => panic!("expected SessionContextMenu, got {other:?}"),
         }
-        app.close_modal();
+        rig.close_modal();
 
         // L2 AddWorkspace modal using real CARGO_MANIFEST_DIR without persisting
-        let add_btn = app.hits.add_workspace_btn.expect("add_workspace_btn rect");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: add_btn.x + 1,
-                row: add_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+        rig.click_action(UiHitAction::OpenAddWorkspace);
         assert!(matches!(
-            app.modal,
+            rig.modal,
             ModalState::Prompt(PromptModalState {
                 kind: PromptKind::AddWorkspace,
                 ..
@@ -1496,102 +1382,45 @@ mod tests {
         ));
 
         for ch in env!("CARGO_MANIFEST_DIR").chars() {
-            handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Char(ch)), false);
+            rig.press_key(KeyCode::Char(ch));
         }
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
-        assert!(matches!(app.modal, ModalState::None));
-        assert_eq!(app.workspace_path, env!("CARGO_MANIFEST_DIR"));
+        rig.press_key(KeyCode::Enter);
+        assert!(matches!(rig.modal, ModalState::None));
+        assert_eq!(rig.workspace_path, env!("CARGO_MANIFEST_DIR"));
     }
 
     #[test]
     fn status_line_displays_orchestrator_quota_and_token_speed_without_token_word() {
-        use crate::sessions::parse_quota_from_json_str;
-
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.live_backend = false;
-        app.model_name = "Orchestrator (Carbon)".into();
-        app.quota = parse_quota_from_json_str(
-            r#"{
-                "quota": {
-                    "gemini-5h": {"remaining_fraction": 0.942, "reset_in_seconds": 7200},
-                    "gemini-weekly": {"remaining_fraction": 0.983, "reset_in_seconds": 86400},
-                    "3p-5h": {"remaining_fraction": 1.0, "reset_in_seconds": 3600},
-                    "3p-weekly": {"remaining_fraction": 1.0, "reset_in_seconds": 172800}
-                }
-            }"#,
+        let mut rig = UiTestRig::new();
+        rig.model_name = "Orchestrator (Carbon)".into();
+        rig.quota = crate::sessions::parse_quota_from_json_str(
+            r#"{"quota":{"gemini-5h":{"remaining_fraction":0.942,"reset_in_seconds":7200},"gemini-weekly":{"remaining_fraction":0.983,"reset_in_seconds":86400},"3p-5h":{"remaining_fraction":1.0,"reset_in_seconds":3600},"3p-weekly":{"remaining_fraction":1.0,"reset_in_seconds":172800}}}"#,
         );
-        app.token_speed_tps = Some(48.2);
+        rig.token_speed_tps = Some(48.2);
+        rig.draw();
 
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw orchestrator status line");
-
-        let buf = terminal.backend().buffer();
-        let mut status_row = String::new();
-        let mut skip_next = false;
-        for x in 0..160 {
-            if skip_next {
-                skip_next = false;
-                continue;
-            }
-            let sym = buf[(x, 39)].symbol();
-            status_row.push_str(sym);
-            if unicode_width::UnicodeWidthStr::width(sym) > 1 {
-                skip_next = true;
-            }
-        }
-        let pct_pos = status_row.find('%').expect("context percentage in status");
-        let speed_pos = status_row.find("48 tok/s").expect("status={status_row}");
-        let h5_pos = status_row
-            .find("5h余：94.2%(2h)")
-            .expect("status={status_row}");
-        assert!(
-            pct_pos < speed_pos && speed_pos < h5_pos,
-            "tok/s speed must sit right after context % and before 5h quota: {status_row}"
-        );
+        let status_row = rig.row_text(39);
+        assert!(status_row.find('%').unwrap() < status_row.find("48 tok/s").unwrap());
+        assert!(status_row.find("48 tok/s").unwrap() < status_row.find("5h余：94.2%(2h)").unwrap());
         assert!(status_row.contains('█') || status_row.contains('░'));
         assert!(
-            status_row.contains("周余: 98.3%(1d)"),
-            "status={status_row}"
+            status_row.contains("周余: 98.3%(1d)") && status_row.contains("Orchestrator (Carbon)")
         );
-        assert!(
-            status_row.contains("Orchestrator (Carbon)"),
-            "status={status_row}"
-        );
-        assert!(
-            !status_row.contains("Token"),
-            "status row must not contain 'Token': {status_row}"
-        );
+        assert!(!status_row.contains("Token"));
 
-        // Also verify 187x51 (user's live window geometry) keeps % + tok/s together before 5h余 / 周余
-        let wide_backend = TestBackend::new(187, 51);
-        let mut wide_term = Terminal::new(wide_backend).expect("wide test terminal");
-        wide_term
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw 187x51 status line");
-        let wide_row = row_line(wide_term.backend().buffer(), 48, 187);
-        let w_pct = wide_row.find('%').expect("wide context %");
-        let w_spd = wide_row.find("48 tok/s").expect("wide={wide_row}");
-        let w_h5 = wide_row.find("5h余：94.2%(2h)").expect("wide={wide_row}");
-        assert!(w_pct < w_spd && w_spd < w_h5, "wide={wide_row}");
-        assert!(wide_row.contains("周余: 98.3%(1d)"), "wide={wide_row}");
-        assert!(wide_row.contains("[模式: Auto]"), "wide={wide_row}");
+        rig.resize(187, 51);
+        rig.draw();
+        let wide_row = rig.row_text(48);
+        assert!(wide_row.find('%').unwrap() < wide_row.find("48 tok/s").unwrap());
+        assert!(wide_row.find("48 tok/s").unwrap() < wide_row.find("5h余：94.2%(2h)").unwrap());
+        assert!(wide_row.contains("周余: 98.3%(1d)") && wide_row.contains("[模式: Auto]"));
     }
 
     #[test]
     fn compact_outline_hides_numbers_and_timestamps_and_renders_scrollbar_on_overflow() {
-        use crate::app::{ChatMessage, MessageRole};
+        let mut rig = UiTestRig::new();
 
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.live_backend = false;
-        app.demo_anim = false;
-        app.transcript_pending = false;
-
-        app.messages = (1..=45)
+        rig.messages = (1..=45)
             .flat_map(|i| {
                 let prompt = if i == 1 {
                     "简短提问一".to_string()
@@ -1599,59 +1428,37 @@ mod tests {
                     format!("用户第{i}轮主题内容超过面板宽度限制需要显示省略号截断")
                 };
                 [
-                    ChatMessage {
-                        role: MessageRole::User,
-                        timestamp: format!("2026-11-14 09:{:02}:00", i % 60),
-                        thinking: None,
-                        content: prompt,
-                    },
-                    ChatMessage {
-                        role: MessageRole::Assistant,
-                        timestamp: format!("2026-11-14 09:{:02}:15", i % 60),
-                        thinking: None,
-                        content: format!("助手回复第{i}轮"),
-                    },
+                    test_msg(
+                        MessageRole::User,
+                        &(format!("2026-11-14 09:{:02}:00", i % 60)),
+                        None,
+                        &(prompt),
+                    ),
+                    test_msg(
+                        MessageRole::Assistant,
+                        &(format!("2026-11-14 09:{:02}:15", i % 60)),
+                        None,
+                        &(format!("助手回复第{i}轮")),
+                    ),
                 ]
             })
             .collect();
-        app.chat_cache.key = None;
+        rig.chat_cache.key = None;
 
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw compact outline with scrollbar");
+        rig.draw();
 
-        let outline_rect = app.hits.outline_inner.expect("outline_inner");
-        let sb_rect = app.hits.outline_scrollbar.expect("outline_scrollbar");
+        let outline_rect = rig.panel(PanelZone::OutlineInner);
+        let sb_rect = rig.panel(PanelZone::OutlineScrollbar);
         assert_eq!(sb_rect.width, 1);
         assert_eq!(sb_rect.height, outline_rect.height);
 
-        let read_outline_text = |buf: &ratatui::buffer::Buffer| -> String {
-            let mut text = String::new();
-            for y in outline_rect.y..outline_rect.bottom() {
-                let mut skip_next = false;
-                for x in outline_rect.x..outline_rect.right() {
-                    if skip_next {
-                        skip_next = false;
-                        continue;
-                    }
-                    let sym = buf[(x, y)].symbol();
-                    text.push_str(sym);
-                    if unicode_width::UnicodeWidthStr::width(sym) > 1 {
-                        skip_next = true;
-                    }
-                }
-                text.push('\n');
-            }
-            text
-        };
-
         // 1. Default auto-follow keeps scrollbar at bottom, showing the most recent turn!
         assert!(
-            app.outline_scroll > 0,
+            rig.outline_scroll > 0,
             "expected outline_scroll at bottom when overflowing: {}",
-            app.outline_scroll
+            rig.outline_scroll
         );
-        let latest_outline = read_outline_text(terminal.backend().buffer());
+        let latest_outline = rig.rect_text(outline_rect);
         assert!(
             latest_outline.contains("第45轮"),
             "default bottom-pinned outline must show latest turn: {latest_outline}"
@@ -1663,7 +1470,7 @@ mod tests {
 
         // Scrollbar displays thumb/track symbols
         let sb_glyphs: String = (sb_rect.y..sb_rect.bottom())
-            .map(|y| terminal.backend().buffer()[(sb_rect.x, y)].symbol())
+            .map(|y| rig.buf()[(sb_rect.x, y)].symbol())
             .collect();
         assert!(
             sb_glyphs.contains('┃') || sb_glyphs.contains('│'),
@@ -1671,23 +1478,12 @@ mod tests {
         );
 
         // 2. Click top of scrollbar -> scrolls outline_scroll to 0 and reveals earliest turns cleanly
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: sb_rect.x,
-                row: sb_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.outline_scroll, 0);
-        assert!(!app.auto_follow_outline);
+        rig.click_at(sb_rect.x, sb_rect.y);
+        assert_eq!(rig.outline_scroll, 0);
+        assert!(!rig.auto_follow_outline);
 
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("redraw outline scrolled to top");
-        let top_outline = read_outline_text(terminal.backend().buffer());
+        rig.draw();
+        let top_outline = rig.rect_text(outline_rect);
         assert!(
             top_outline.contains("· 简短提问一"),
             "short prompt should keep middle-dot prefix without ellipsis: {top_outline}"
@@ -1731,80 +1527,43 @@ mod tests {
         let existing_artifact = tmp_dir.join("notes.md");
         std::fs::write(&existing_artifact, "content").expect("write temp artifact");
 
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.live_backend = false;
-        app.switch_right_sidebar_tab(RightSidebarTab::Files);
-        app.right_files = vec![RightFileEntry {
+        let mut rig = UiTestRig::new();
+        rig.switch_right_sidebar_tab(RightSidebarTab::Files);
+        rig.right_files = vec![RightFileEntry {
             kind: RightFileKind::Artifact,
             label: "notes.md".into(),
             full_path: existing_artifact.clone(),
         }];
 
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw right files panel");
-        let files_rect = app.hits.files_inner.expect("files_inner rect");
+        rig.draw();
+        let files_rect = rig.panel(PanelZone::FilesInner);
 
         // 1. Left-click opens the artifact file directly (unchanged behavior)
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: files_rect.x + 1,
-                row: files_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(matches!(app.modal, ModalState::None));
+        rig.click_at(files_rect.x + 1, files_rect.y);
+        assert!(matches!(rig.modal, ModalState::None));
         assert!(
-            app.active_copy_toast()
+            rig.active_copy_toast()
                 .is_some_and(|t| t.contains("已打开：notes.md"))
         );
 
         // 2. Right-click on the artifact row opens flat context menu with Rename + OpenDirectory
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Right),
-                column: files_rect.x + 2,
-                row: files_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+        rig.right_click_at(files_rect.x + 2, files_rect.y);
         assert!(matches!(
-            app.modal,
+            rig.modal,
             ModalState::PopupMenu(PopupMenuState {
                 kind: PopupMenuKind::RightFile { .. },
                 ..
             })
         ));
 
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw right file context menu");
-        let menu_items = app
-            .hits
-            .context_menu_items_inner
-            .expect("context_menu_items_inner");
+        rig.draw();
+        let menu_items = rig.panel(PanelZone::ContextMenuItemsInner);
         assert_eq!(menu_items.height, 2);
 
         // 3. Click row 0 ("重命名产物") -> opens centered RenameArtifact modal pre-filled with "notes.md"
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: menu_items.x + 1,
-                row: menu_items.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+        rig.click_at(menu_items.x + 1, menu_items.y);
         assert!(matches!(
-            app.modal,
+            rig.modal,
             ModalState::Prompt(PromptModalState {
                 kind: PromptKind::RenameArtifact { .. },
                 ..
@@ -1813,17 +1572,15 @@ mod tests {
 
         // Clear existing text via Backspace and type new filename, then Enter to confirm
         for _ in 0.."notes.md".chars().count() {
-            handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Backspace), false);
+            rig.press_key(KeyCode::Backspace);
         }
-        for ch in "renamed_spec.md".chars() {
-            handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Char(ch)), false);
-        }
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
+        rig.type_text("renamed_spec.md");
+        rig.press_key(KeyCode::Enter);
 
-        assert!(matches!(app.modal, ModalState::None));
-        assert_eq!(app.right_files[0].label, "renamed_spec.md");
+        assert!(matches!(rig.modal, ModalState::None));
+        assert_eq!(rig.right_files[0].label, "renamed_spec.md");
         assert_eq!(
-            app.right_files[0].full_path,
+            rig.right_files[0].full_path,
             tmp_dir.join("renamed_spec.md")
         );
 
@@ -1834,145 +1591,69 @@ mod tests {
     fn layout_placeholders_no_bottom_hints_help_mcp_modals_and_ctrl_arrow_resize() {
         use ratatui::style::Modifier;
 
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.live_backend = false;
-        app.demo_anim = false;
-        app.transcript_pending = false;
-        app.window_dims = sessions::WindowDimensions {
+        let mut rig = UiTestRig::new();
+        rig.window_dims = sessions::WindowDimensions {
             columns: 160,
             lines: 42,
         };
 
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw layout");
+        rig.draw();
 
-        let buf = terminal.backend().buffer();
-        let mut screen = String::new();
-        for y in 0..42 {
-            let mut skip_next = false;
-            for x in 0..160 {
-                if skip_next {
-                    skip_next = false;
-                    continue;
-                }
-                let sym = buf[(x, y)].symbol();
-                screen.push_str(sym);
-                if unicode_width::UnicodeWidthStr::width(sym) > 1 {
-                    skip_next = true;
-                }
-            }
-            screen.push('\n');
+        for expected in [
+            "定时任务",
+            "汇率",
+            "对话大纲",
+            "改动与产物(",
+            "[ CLI ]",
+            "[ \u{F05B0} ]",
+            "[ \u{F05AF} ]",
+            "[ \u{F05AD} ]",
+            " \u{F013} ",
+        ] {
+            rig.assert_contains(expected);
         }
-
-        // 1. Placeholders and top buttons appear (left-bottom has 汇率 tab, right panel has combined tabs)
-        assert!(screen.contains("定时任务"), "missing 定时任务 placeholder");
-        assert!(screen.contains("汇率"), "missing 汇率 tab");
-        assert!(screen.contains("对话大纲"), "missing 对话大纲");
-        assert!(
-            !screen.contains("对话大纲("),
-            "对话大纲 should not display parentheses item count"
-        );
-        assert!(screen.contains("改动与产物("), "missing 改动与产物");
-        assert!(screen.contains("[ CLI ]"), "missing [ CLI ] button");
-        assert!(
-            screen.contains("[ \u{F05B0} ]"),
-            "missing minimize icon button"
-        );
-        assert!(
-            screen.contains("[ \u{F05AF} ]"),
-            "missing maximize icon button"
-        );
-        assert!(
-            screen.contains("[ \u{F05AD} ]"),
-            "missing close icon button"
-        );
-        assert!(
-            screen.contains(" \u{F013} "),
-            "missing gear settings button"
-        );
-        assert!(
-            !screen.contains("[ \u{F013} ]"),
-            "gear button must not have brackets"
-        );
-        assert!(
-            !screen.contains("[ MCP ]"),
-            "[ MCP ] should move out of top bar"
-        );
-        assert!(
-            !screen.contains("[ 设置 ]"),
-            "[ 设置 ] should become footer gear icon"
-        );
-        assert!(
-            !screen.contains("[ 最小化 ]"),
-            "[ 最小化 ] should become icon"
-        );
-        assert!(
-            !screen.contains("[ 最大化 ]"),
-            "[ 最大化 ] should become icon"
-        );
-        assert!(!screen.contains("[ 关闭 ]"), "[ 关闭 ] should become icon");
-
-        // Top-bar & footer buttons must NOT have a gray `bg_surface` backing plate when inactive
-        let min_hit = app.hits.minimize_btn.expect("minimize_btn hit rect");
-        let max_hit = app.hits.maximize_btn.expect("maximize_btn hit rect");
-        let settings_hit = app.hits.settings_btn.expect("settings_btn hit rect");
-        assert_eq!(buf[(min_hit.x + 1, min_hit.y)].bg, app.theme.bg_panel);
-        assert_ne!(buf[(min_hit.x + 1, min_hit.y)].bg, app.theme.bg_surface);
-        assert_eq!(buf[(max_hit.x + 1, max_hit.y)].bg, app.theme.bg_panel);
-        assert_ne!(buf[(max_hit.x + 1, max_hit.y)].bg, app.theme.bg_surface);
-        assert_eq!(
-            buf[(settings_hit.x + 1, settings_hit.y)].bg,
-            app.theme.bg_base
-        );
-        assert_ne!(
-            buf[(settings_hit.x + 1, settings_hit.y)].bg,
-            app.theme.bg_surface
-        );
-
-        // 2. All bottom-right hints removed
-        for removed_hint in [
+        for gone in [
+            "对话大纲(",
+            "[ \u{F013} ]",
+            "[ MCP ]",
+            "[ 设置 ]",
+            "[ 最小化 ]",
+            "[ 最大化 ]",
+            "[ 关闭 ]",
             "点击轮次跳转",
             "左键打开 · 右键菜单",
             "左键选/折",
             "^O 切换模型",
         ] {
-            assert!(
-                !screen.contains(removed_hint),
-                "removed bottom-right hint still rendered: {removed_hint}"
-            );
+            rig.assert_not_contains(gone);
         }
 
-        let read_row_slice = |b: &ratatui::buffer::Buffer, x0: u16, x1: u16, y: u16| -> String {
-            let mut row_s = String::new();
-            let mut skip_next = false;
-            for x in x0..x1 {
-                if skip_next {
-                    skip_next = false;
-                    continue;
-                }
-                let sym = b[(x, y)].symbol();
-                row_s.push_str(sym);
-                if unicode_width::UnicodeWidthStr::width(sym) > 1 {
-                    skip_next = true;
-                }
-            }
-            row_s
-        };
+        let min_hit = rig.rect_for(UiHitAction::WindowMinimize);
+        let max_hit = rig.rect_for(UiHitAction::WindowToggleMaximize);
+        let settings_hit = rig.rect_for(UiHitAction::OpenSettings);
+        let buf = rig.buf();
+        assert_eq!(buf[(min_hit.x + 1, min_hit.y)].bg, rig.theme.bg_panel);
+        assert_eq!(buf[(max_hit.x + 1, max_hit.y)].bg, rig.theme.bg_panel);
+        assert_eq!(
+            buf[(settings_hit.x + 1, settings_hit.y)].bg,
+            rig.theme.bg_base
+        );
+        assert_ne!(
+            buf[(settings_hit.x + 1, settings_hit.y)].bg,
+            rig.theme.bg_surface
+        );
 
         // 3. Left-top `全局配置` (规则 / 技能 / About Me) sits strictly above `会话(`,
         //    while `定时任务` lives in the left-bottom tab bar alongside `TODO` and `汇率`.
         let config_y = (3..42u16)
-            .find(|&y| read_row_slice(buf, 0, 38, y).contains("全局配置"))
+            .find(|&y| row_slice(buf, 0, 38, y).contains("全局配置"))
             .expect("全局配置 row");
         let sessions_y = (3..42u16)
-            .find(|&y| read_row_slice(buf, 0, 38, y).contains("会话("))
+            .find(|&y| row_slice(buf, 0, 38, y).contains("会话("))
             .expect("会话 row");
         assert!(config_y < sessions_y);
         let top_config_text: String = (config_y..sessions_y)
-            .map(|y| read_row_slice(buf, 0, 38, y))
+            .map(|y| row_slice(buf, 0, 38, y))
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
@@ -1982,12 +1663,9 @@ mod tests {
                 && top_config_text.contains("About Me"),
             "top_config_text={top_config_text}"
         );
-        let sched_tab = app
-            .hits
-            .left_bottom_schedules_tab
-            .expect("left_bottom_schedules_tab");
+        let sched_tab = rig.rect_for(UiHitAction::LeftBottomTab(LeftBottomTab::Schedules));
         assert!(sched_tab.y > sessions_y);
-        let bottom_tab_row = read_row_slice(buf, 0, 38, sched_tab.y);
+        let bottom_tab_row = row_slice(buf, 0, 38, sched_tab.y);
         assert!(
             bottom_tab_row.contains("TODO")
                 && bottom_tab_row.contains("汇率")
@@ -1997,18 +1675,15 @@ mod tests {
 
         // Clicking `About Me` in left-top config opens Markdown preview modal (without launching OS editor);
         // clicking `[ 编辑 ]` triggers editor launch toast, and after closing, `定时任务` tab works cleanly.
-        let about_row = app
-            .hits
-            .top_config_about_me_row
-            .expect("top_config_about_me_row");
-        let rp_rect = app.hits.right_panel_rect.expect("right_panel_rect");
+        let about_row = rig.rect_for(UiHitAction::TopConfig(TopConfigItem::AboutMe));
+        let rp_rect = rig.panel(PanelZone::RightPanel);
         assert_eq!(rp_rect.y, 15);
-        let stats_top_txt = read_row_slice(buf, 120, 160, 3);
+        let stats_top_txt = row_slice(buf, 120, 160, 3);
         assert!(
             stats_top_txt.contains("热力") && stats_top_txt.contains("Token统计"),
             "expected Token统计 on y=3: {stats_top_txt}"
         );
-        let right_row_txt = read_row_slice(buf, rp_rect.x, rp_rect.right(), rp_rect.y);
+        let right_row_txt = row_slice(buf, rp_rect.x, rp_rect.right(), rp_rect.y);
         let outline_pos = right_row_txt
             .find("对话大纲")
             .expect("对话大纲 on right_panel_rect.y");
@@ -2020,575 +1695,317 @@ mod tests {
             !right_row_txt.contains("快捷功能"),
             "unexpected 快捷功能: {right_row_txt}"
         );
-        assert!(app.hits.left_bottom_fx_tab.is_some());
-
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: about_row.x + 2,
-                row: about_row.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
+        assert!(
+            rig.hits
+                .rect_for(UiHitAction::LeftBottomTab(LeftBottomTab::FxRates))
+                .is_some()
         );
+
+        rig.click_at(about_row.x + 2, about_row.y);
         assert!(matches!(
-            app.modal,
+            rig.modal,
             ModalState::GlobalConfigDoc {
                 item: crate::app::TopConfigItem::AboutMe,
                 ..
             }
         ));
-        assert!(app.active_copy_toast().is_none());
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let edit_btn = app
-            .hits
-            .modal_primary_btn
-            .expect("modal_primary_btn ([ 编辑 ])");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: edit_btn.x + 1,
-                row: edit_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+        assert!(rig.active_copy_toast().is_none());
+        rig.draw();
+        rig.click_action(UiHitAction::ModalPrimary);
         assert!(
-            app.active_copy_toast()
+            rig.active_copy_toast()
                 .is_some_and(|t| t.contains("HUMAN.md"))
         );
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Esc), false);
-        assert!(matches!(app.modal, ModalState::None));
+        rig.press_key(KeyCode::Esc);
+        assert!(matches!(rig.modal, ModalState::None));
 
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: sched_tab.x + 2,
-                row: sched_tab.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.left_bottom_tab, LeftBottomTab::Schedules);
-        app.switch_left_bottom_tab(LeftBottomTab::Todo);
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        rig.click_at(sched_tab.x + 2, sched_tab.y);
+        assert_eq!(rig.left_bottom_tab, LeftBottomTab::Schedules);
+        rig.switch_left_bottom_tab(LeftBottomTab::Todo);
+        rig.draw();
 
         // 4. Re-check Settings modal (already verified right column layout above)
 
         // 5. Clicking `[ 设置 ]` opens centered frosted Settings modal and blocks underlying UI
-        let settings_btn = app.hits.settings_btn.expect("settings_btn hit rect");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: settings_btn.x + 1,
-                row: settings_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(matches!(app.modal, ModalState::Settings { .. }));
-        app.switch_settings_tab(SettingsTab::Help);
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw settings help tab");
-        let help_buf = terminal.backend().buffer();
-        let modal_area = app.hits.center_modal_area.expect("center_modal_area");
+        rig.click_action(UiHitAction::OpenSettings);
+        assert!(matches!(rig.modal, ModalState::Settings { .. }));
+        rig.switch_settings_tab(SettingsTab::Help);
+        rig.draw();
+        let help_buf = rig.buf();
+        let modal_area = rig.panel(PanelZone::CenterModal);
         assert_eq!(modal_area.x, (160 - modal_area.width) / 2);
         assert_eq!(modal_area.y, (42 - modal_area.height) / 2);
         assert!(help_buf[(2, 5)].modifier.contains(Modifier::DIM));
 
-        let mut help_txt = String::new();
-        for y in modal_area.y..modal_area.bottom() {
-            let mut skip_next = false;
-            for x in modal_area.x..modal_area.right() {
-                if skip_next {
-                    skip_next = false;
-                    continue;
-                }
-                let sym = help_buf[(x, y)].symbol();
-                help_txt.push_str(sym);
-                if unicode_width::UnicodeWidthStr::width(sym) > 1 {
-                    skip_next = true;
-                }
-            }
-            help_txt.push('\n');
-        }
+        let help_txt = rect_str(help_buf, modal_area);
         assert!(
             help_txt.contains("Ctrl + ← / →"),
             "help missing resize shortcut: {help_txt}"
         );
         // Fixed modal height scrolls Help cleanly via PageDown to reveal conversation shortcuts
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::PageDown), false);
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw settings help tab page 2");
-        let help_buf2 = terminal.backend().buffer();
-        let mut help_txt2 = String::new();
-        for y in modal_area.y..modal_area.bottom() {
-            let mut skip_next = false;
-            for x in modal_area.x..modal_area.right() {
-                if skip_next {
-                    skip_next = false;
-                    continue;
-                }
-                let sym = help_buf2[(x, y)].symbol();
-                help_txt2.push_str(sym);
-                if unicode_width::UnicodeWidthStr::width(sym) > 1 {
-                    skip_next = true;
-                }
-            }
-            help_txt2.push('\n');
-        }
+        rig.press_key(KeyCode::PageDown);
+        rig.draw();
+        let help_buf2 = rig.buf();
+        let help_txt2 = rect_str(help_buf2, modal_area);
         assert!(
             help_txt2.contains("Shift+Enter"),
             "help missing newline shortcut: {help_txt2}"
         );
 
         // Underlying sidebar click is blocked while Settings modal is open
-        let prev_sel = app.selected_session;
-        let sb = app.hits.sidebar_inner.expect("sidebar_inner");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: sb.x + 2,
-                row: sb.y + 1,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+        let prev_sel = rig.selected_session;
+        let sb = rig.panel(PanelZone::SidebarInner);
+        rig.click_at(sb.x + 2, sb.y + 1);
         assert!(matches!(
-            app.modal,
+            rig.modal,
             ModalState::Settings {
                 tab: SettingsTab::Help,
                 ..
             }
         ));
-        assert_eq!(app.selected_session, prev_sel);
+        assert_eq!(rig.selected_session, prev_sel);
 
         // Close via `[Esc 关闭]` (also verify footer close button has NO gray `bg_surface`)
-        let close_btn = app.hits.modal_cancel_btn.expect("modal_cancel_btn");
-        let close_bg = terminal.backend().buffer()[(close_btn.x + 1, close_btn.y)].bg;
-        assert_eq!(close_bg, app.theme.bg_panel);
-        assert_ne!(close_bg, app.theme.bg_surface);
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: close_btn.x + 1,
-                row: close_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(matches!(app.modal, ModalState::None));
+        let close_btn = rig.rect_for(UiHitAction::ModalCancel);
+        let close_bg = rig.buf()[(close_btn.x + 1, close_btn.y)].bg;
+        assert_eq!(close_bg, rig.theme.bg_panel);
+        assert_ne!(close_bg, rig.theme.bg_surface);
+        rig.click_at(close_btn.x + 1, close_btn.y);
+        assert!(matches!(rig.modal, ModalState::None));
 
         // 6. Clicking `MCP` inside left-top `全局配置` opens centered McpPlaceholder modal and Esc closes it
-        let mcp_row = app
-            .hits
-            .top_config_mcp_row
-            .expect("top_config_mcp_row hit rect");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: mcp_row.x + 2,
-                row: mcp_row.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(matches!(app.modal, ModalState::McpPlaceholder));
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw mcp placeholder modal");
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Esc), false);
-        assert!(matches!(app.modal, ModalState::None));
+        rig.click_action(UiHitAction::TopConfig(TopConfigItem::Mcp));
+        assert!(matches!(rig.modal, ModalState::McpPlaceholder));
+        rig.draw();
+        rig.press_key(KeyCode::Esc);
+        assert!(matches!(rig.modal, ModalState::None));
 
         // 7. Ctrl+Arrow adjusts window dimensions (+6/-6 cols, +3/-3 lines) cleanly without editing input
-        handle_key_with_persistence(
-            &mut app,
-            KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL),
-            false,
-        );
-        assert_eq!(app.window_dims.columns, 166);
-        assert_eq!(app.window_dims.lines, 42);
+        press_mod(&mut rig, KeyCode::Right, KeyModifiers::CONTROL);
+        assert_eq!(rig.window_dims.columns, 166);
+        assert_eq!(rig.window_dims.lines, 42);
 
-        handle_key_with_persistence(
-            &mut app,
-            KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL),
-            false,
-        );
-        assert_eq!(app.window_dims.columns, 166);
-        assert_eq!(app.window_dims.lines, 45);
+        press_mod(&mut rig, KeyCode::Down, KeyModifiers::CONTROL);
+        assert_eq!(rig.window_dims.columns, 166);
+        assert_eq!(rig.window_dims.lines, 45);
 
-        handle_key_with_persistence(
-            &mut app,
-            KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL),
-            false,
-        );
-        handle_key_with_persistence(
-            &mut app,
-            KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL),
-            false,
-        );
-        assert_eq!(app.window_dims.columns, 160);
-        assert_eq!(app.window_dims.lines, 42);
-        assert!(app.input.text.is_empty());
+        press_mod(&mut rig, KeyCode::Left, KeyModifiers::CONTROL);
+        press_mod(&mut rig, KeyCode::Up, KeyModifiers::CONTROL);
+        assert_eq!(rig.window_dims.columns, 160);
+        assert_eq!(rig.window_dims.lines, 42);
+        assert!(rig.input.text.is_empty());
     }
 
     #[test]
     fn fixed_sidebars_window_move_quit_confirm_and_pixel_avatars_work() {
-        use crate::app::{ChatMessage, MessageRole};
-
-        let mut app = App::new();
-        app.live_backend = false;
-        app.demo_anim = false;
-        app.transcript_pending = false;
-        app.messages = vec![
-            ChatMessage {
-                role: MessageRole::User,
-                timestamp: "2026-11-14 13:45:00".into(),
-                thinking: None,
-                content: "测试像素头像发送消息".into(),
-            },
-            ChatMessage {
-                role: MessageRole::Assistant,
-                timestamp: "2026-11-14 13:45:05".into(),
-                thinking: None,
-                content: "## 回复\n像素机器人角色已就位".into(),
-            },
+        let mut rig = UiTestRig::new();
+        rig.messages = vec![
+            test_msg(
+                MessageRole::User,
+                "2026-11-14 13:45:00",
+                None,
+                "测试像素头像发送消息",
+            ),
+            test_msg(
+                MessageRole::Assistant,
+                "2026-11-14 13:45:05",
+                None,
+                "## 回复\n像素机器人角色已就位",
+            ),
         ];
-        app.chat_cache.key = None;
+        rig.chat_cache.key = None;
 
-        // 1. Widening terminal from 160x42 to 240x42 keeps left (38) and right (40) fixed; center absorbs all +80 cols
-        let term160 = TestBackend::new(160, 42);
-        let mut t160 = Terminal::new(term160).expect("t160");
-        t160.draw(|frame| ui::render(frame, &mut app))
-            .expect("draw 160x42");
-        let left_w_160 = app.hits.sidebar_inner.expect("sidebar 160").width + 2;
-        let right_w_160 = app.hits.right_panel_rect.expect("right 160").width;
-        let center_w_160 = app.hits.chat_inner.expect("chat 160").width;
-        assert_eq!(left_w_160, 38);
-        assert_eq!(right_w_160, 40);
+        rig.draw();
+        let center_w_160 = rig.panel(PanelZone::ChatInner).width;
+        assert_eq!(
+            (
+                rig.panel(PanelZone::SidebarInner).width + 2,
+                rig.panel(PanelZone::RightPanel).width
+            ),
+            (38, 40)
+        );
 
-        let term240 = TestBackend::new(240, 42);
-        let mut t240 = Terminal::new(term240).expect("t240");
-        t240.draw(|frame| ui::render(frame, &mut app))
-            .expect("draw 240x42");
-        let left_w_240 = app.hits.sidebar_inner.expect("sidebar 240").width + 2;
-        let right_w_240 = app.hits.right_panel_rect.expect("right 240").width;
-        let center_w_240 = app.hits.chat_inner.expect("chat 240").width;
-        assert_eq!(left_w_240, 38);
-        assert_eq!(right_w_240, 40);
-        assert_eq!(center_w_240, center_w_160 + 80);
-
-        // 2. Chat renders half-block pixel avatars without YOU / ANTIGRAVITY text badges, keeping `[⧉ ]` icon copy working
-        let buf = t160.backend().buffer();
-        let chat_r = Rect {
-            x: 38,
-            y: 3,
-            width: 82,
-            height: 30,
-        };
-        let mut chat_txt = String::new();
-        for y in chat_r.y..chat_r.bottom() {
-            let mut skip_next = false;
-            for x in chat_r.x..chat_r.right() {
-                if skip_next {
-                    skip_next = false;
-                    continue;
-                }
-                let sym = buf[(x, y)].symbol();
-                chat_txt.push_str(sym);
-                if unicode_width::UnicodeWidthStr::width(sym) > 1 {
-                    skip_next = true;
-                }
-            }
-            chat_txt.push('\n');
-        }
+        let chat_txt = rig.rect_text(Rect::new(38, 3, 82, 30));
         assert!(chat_txt.contains('▀') || chat_txt.contains('▄') || chat_txt.contains('█'));
-        assert!(!chat_txt.contains("YOU"));
-        assert!(!chat_txt.contains("ANTIGRAVITY"));
+        assert!(!chat_txt.contains("YOU") && !chat_txt.contains("ANTIGRAVITY"));
 
-        t160.draw(|frame| ui::render(frame, &mut app))
-            .expect("refresh hits 160x42");
-        let copy_rect = app
+        rig.resize(240, 42);
+        rig.draw();
+        assert_eq!(
+            (
+                rig.panel(PanelZone::SidebarInner).width + 2,
+                rig.panel(PanelZone::RightPanel).width
+            ),
+            (38, 40)
+        );
+        assert_eq!(rig.panel(PanelZone::ChatInner).width, center_w_160 + 80);
+
+        rig.resize(160, 42);
+        rig.draw();
+        let copy_rect = rig
             .hits
             .chat_copy_buttons
             .iter()
             .find(|(_, _, lbl)| *lbl == "已复制纯文本全文")
             .map(|(r, _, _)| *r)
             .expect("copy full reply button");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: copy_rect.x + 1,
-                row: copy_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+        rig.click_at(copy_rect.x + 1, copy_rect.y);
         assert_eq!(
-            app.last_copied_text.as_deref(),
+            rig.last_copied_text.as_deref(),
             Some("回复\n\n像素机器人角色已就位")
         );
 
-        // 3. Ctrl+Alt+Arrow tracks whole-window movement without editing input or window_dims
-        let initial_dims = app.window_dims;
-        let mut mods_ca = KeyModifiers::CONTROL;
-        mods_ca.insert(KeyModifiers::ALT);
-        handle_key_with_persistence(&mut app, KeyEvent::new(KeyCode::Right, mods_ca), false);
-        assert_eq!(app.window_move_offset, (48, 0));
-        handle_key_with_persistence(&mut app, KeyEvent::new(KeyCode::Down, mods_ca), false);
-        assert_eq!(app.window_move_offset, (48, 36));
-        handle_key_with_persistence(&mut app, KeyEvent::new(KeyCode::Left, mods_ca), false);
-        handle_key_with_persistence(&mut app, KeyEvent::new(KeyCode::Up, mods_ca), false);
-        assert_eq!(app.window_move_offset, (0, 0));
-        assert_eq!(app.window_dims, initial_dims);
-        assert!(app.input.text.is_empty());
+        let initial_dims = rig.window_dims;
+        let mods_ca = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        rig.mod_key(KeyCode::Right, mods_ca);
+        assert_eq!(rig.window_move_offset, (48, 0));
+        rig.mod_key(KeyCode::Down, mods_ca);
+        assert_eq!(rig.window_move_offset, (48, 36));
+        rig.mod_key(KeyCode::Left, mods_ca);
+        rig.mod_key(KeyCode::Up, mods_ca);
+        assert_eq!(rig.window_move_offset, (0, 0));
+        assert_eq!(rig.window_dims, initial_dims);
+        assert!(rig.input.text.is_empty());
 
-        // 4. `[×]` sits at top-right (above footer `[ ⚙ ]`) with bg == bg_panel, opens ConfirmQuit modal
-        let settings_btn = app.hits.settings_btn.expect("settings_btn");
-        let quit_btn = app.hits.quit_btn.expect("quit_btn");
+        let settings_btn = rig.rect_for(UiHitAction::OpenSettings);
+        let quit_btn = rig.rect_for(UiHitAction::OpenQuitConfirm);
         assert!(quit_btn.y < settings_btn.y);
         assert_eq!(
-            t160.backend().buffer()[(quit_btn.x + 1, quit_btn.y)].bg,
-            app.theme.bg_panel
+            rig.buf()[(quit_btn.x + 1, quit_btn.y)].bg,
+            rig.theme.bg_panel
         );
         assert_ne!(
-            t160.backend().buffer()[(quit_btn.x + 1, quit_btn.y)].bg,
-            app.theme.bg_surface
+            rig.buf()[(quit_btn.x + 1, quit_btn.y)].bg,
+            rig.theme.bg_surface
         );
 
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: quit_btn.x + 1,
-                row: quit_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(matches!(app.modal, ModalState::Confirm(ConfirmKind::Quit)));
-        t160.draw(|frame| ui::render(frame, &mut app))
-            .expect("draw ConfirmQuit modal");
+        rig.click_action(UiHitAction::OpenQuitConfirm);
+        assert!(matches!(rig.modal, ModalState::Confirm(ConfirmKind::Quit)));
+        rig.draw();
+        rig.click_action(UiHitAction::ModalCancel);
+        assert!(matches!(rig.modal, ModalState::None) && !rig.should_quit);
 
-        // Cancel button dismisses without quitting
-        let cancel_btn = app.hits.modal_cancel_btn.expect("confirm quit cancel_btn");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: cancel_btn.x + 1,
-                row: cancel_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(matches!(app.modal, ModalState::None));
-        assert!(!app.should_quit);
-
-        // Re-open via `[ 关闭 ]` and confirm via Enter -> should_quit becomes true
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: quit_btn.x + 1,
-                row: quit_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(matches!(app.modal, ModalState::Confirm(ConfirmKind::Quit)));
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
-        assert!(app.should_quit);
+        rig.click_action(UiHitAction::OpenQuitConfirm);
+        rig.press_key(KeyCode::Enter);
+        assert!(rig.should_quit);
     }
 
     #[test]
     fn esc_opens_confirm_quit_and_settings_modal_unifies_font_theme_help_model() {
-        let backend = TestBackend::new(160, 46);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.select_theme_index(0, false);
+        let mut rig = UiTestRig::sized(160, 46);
+        rig.select_theme_index(0);
 
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("initial draw");
+        rig.draw();
 
         // 1. Pressing Esc on main view opens ConfirmQuit rather than quitting immediately
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Esc), false);
-        assert!(matches!(app.modal, ModalState::Confirm(ConfirmKind::Quit)));
-        assert!(!app.should_quit);
+        rig.press_key(KeyCode::Esc);
+        assert!(matches!(rig.modal, ModalState::Confirm(ConfirmKind::Quit)));
+        assert!(!rig.should_quit);
 
         // Esc inside ConfirmQuit cancels back to None without quitting
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Esc), false);
-        assert!(matches!(app.modal, ModalState::None));
-        assert!(!app.should_quit);
+        rig.press_key(KeyCode::Esc);
+        assert!(matches!(rig.modal, ModalState::None));
+        assert!(!rig.should_quit);
 
         // Esc -> 'y' exits cleanly
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Esc), false);
-        assert!(matches!(app.modal, ModalState::Confirm(ConfirmKind::Quit)));
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Char('y')), false);
-        assert!(app.should_quit);
-        app.should_quit = false;
-        app.close_modal();
+        rig.press_key(KeyCode::Esc);
+        assert!(matches!(rig.modal, ModalState::Confirm(ConfirmKind::Quit)));
+        rig.press_key(KeyCode::Char('y'));
+        assert!(rig.should_quit);
+        rig.should_quit = false;
+        rig.close_modal();
 
         // 2. Clicking bottom model button jumps directly to SettingsTab::Model
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("redraw");
-        let model_btn = app.hits.model_btn.expect("model_btn");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: model_btn.x + 1,
-                row: model_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+        rig.draw();
+        rig.click_action(UiHitAction::OpenModelPicker);
         assert!(matches!(
-            app.modal,
+            rig.modal,
             ModalState::Settings {
                 tab: SettingsTab::Model,
                 ..
             }
         ));
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Esc), false);
-        assert!(matches!(app.modal, ModalState::None));
+        rig.press_key(KeyCode::Esc);
+        assert!(matches!(rig.modal, ModalState::None));
 
         // 3. Clicking `[ 设置 ]` opens Settings, switching tabs & theme/font/tips updates in memory
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("redraw 2");
-        let settings_btn = app.hits.settings_btn.expect("settings_btn");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: settings_btn.x + 1,
-                row: settings_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(matches!(app.modal, ModalState::Settings { .. }));
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("settings draw");
+        rig.draw();
+        rig.click_action(UiHitAction::OpenSettings);
+        assert!(matches!(rig.modal, ModalState::Settings { .. }));
+        rig.draw();
 
         // Switch via keyboard `'2'` to Theme tab and step theme down -> updates palette & bg_hex
-        let prev_bg = app.theme.bg_hex();
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Char('2')), false);
+        let prev_bg = rig.theme.bg_hex();
+        rig.press_key(KeyCode::Char('2'));
         assert!(matches!(
-            app.modal,
+            rig.modal,
             ModalState::Settings {
                 tab: SettingsTab::Theme,
                 ..
             }
         ));
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Down), false);
-        assert_ne!(app.theme.bg_hex(), prev_bg);
+        rig.press_key(KeyCode::Down);
+        assert_ne!(rig.theme.bg_hex(), prev_bg);
 
         // Switch via Tab to Help tab and press Space to toggle Tip reminder
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Tab), false);
+        rig.press_key(KeyCode::Tab);
         assert!(matches!(
-            app.modal,
+            rig.modal,
             ModalState::Settings {
                 tab: SettingsTab::Help,
                 ..
             }
         ));
-        let prev_tips = app.ui_settings.show_help_tips;
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Char(' ')), false);
-        assert_eq!(app.ui_settings.show_help_tips, !prev_tips);
-    }
-
-    fn row_line(buf: &ratatui::buffer::Buffer, y: u16, x_end: u16) -> String {
-        let mut s = String::new();
-        let mut skip = false;
-        for x in 0..x_end {
-            if skip {
-                skip = false;
-                continue;
-            }
-            let sym = buf[(x, y)].symbol();
-            s.push_str(sym);
-            if unicode_width::UnicodeWidthStr::width(sym) > 1 {
-                skip = true;
-            }
-        }
-        s
+        let prev_tips = rig.ui_settings.show_help_tips;
+        rig.press_key(KeyCode::Char(' '));
+        assert_eq!(rig.ui_settings.show_help_tips, !prev_tips);
     }
 
     #[test]
     fn todo_panel_closed_thinking_box_and_lunar_footer_work() {
-        let backend = TestBackend::new(160, 46);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.live_backend = false;
-        app.demo_anim = false;
-        app.transcript_pending = false;
-        app.local_pending_reply = None;
-        app.todos.clear();
+        let mut rig = UiTestRig::sized(160, 46);
+        rig.local_pending_reply = None;
+        rig.todos.clear();
 
         // 1. `/todo` and `/TODO:` in center composer work case-insensitively with zero backend turn (0 token cost)
-        let msg_before = app.messages.len();
-        for ch in "/todo 完成验收测试以及超长文本自动换行显示检查看看能不能顺利折行到第二行".chars()
-        {
-            handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Char(ch)), false);
-        }
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
-        assert_eq!(app.todos.len(), 1);
+        let msg_before = rig.messages.len();
+        rig.type_text("/todo 完成验收测试以及超长文本自动换行显示检查看看能不能顺利折行到第二行");
+        rig.press_key(KeyCode::Enter);
+        assert_eq!(rig.todos.len(), 1);
         assert!(
-            !app.is_waiting_response(),
+            !rig.is_waiting_response(),
             "/todo must stay purely local with 0 backend call"
         );
         assert_eq!(
-            app.messages.len(),
+            rig.messages.len(),
             msg_before,
             "/todo must not append chat turn"
         );
 
-        for ch in "/TODO: 整理实验记录".chars() {
-            handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Char(ch)), false);
-        }
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
+        rig.type_text("/TODO: 整理实验记录");
+        rig.press_key(KeyCode::Enter);
         for extra in 3..=9 {
             let cmd = format!("/ToDo 今日检查第 {extra} 项");
             for ch in cmd.chars() {
-                handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Char(ch)), false);
+                rig.press_key(KeyCode::Char(ch));
             }
-            handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
+            rig.press_key(KeyCode::Enter);
         }
-        assert_eq!(app.todos.len(), 9);
-        assert!(!app.is_waiting_response());
+        assert_eq!(rig.todos.len(), 9);
+        assert!(!rig.is_waiting_response());
 
         // Scroll back to top so item 1 (wrapped multi-line) and scrollbar are both inspectable
-        app.todo_scroll = 0;
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw wrapped overflowing todo panel");
+        rig.todo_scroll = 0;
+        rig.draw();
 
         // 2. Overflowing TODO items auto-show scrollbar and scroll on mouse wheel
-        let sb_rect = app
-            .hits
-            .todo_scrollbar
-            .expect("overflowing TODO list should show scrollbar");
-        let todo_panel = app.hits.todo_panel_rect.expect("todo_panel_rect");
-        let hit0 = app.hits.todo_row_hits[0];
-        let first_text = row_line(terminal.backend().buffer(), hit0.row_rect.y, 38);
+        let sb_rect = rig.panel(PanelZone::TodoScrollbar);
+        let todo_panel = rig.panel(PanelZone::TodoPanel);
+        let hit0 = rig.hits.todo_row_hits[0];
+        let first_text = rig.row_slice(0, 38, hit0.row_rect.y);
         assert!(first_text.contains("[ ]"));
         let wrapped_block: String = (0..3)
-            .map(|dy| row_line(terminal.backend().buffer(), hit0.row_rect.y + dy, 38))
+            .map(|dy| rig.row_slice(0, 38, hit0.row_rect.y + dy))
             .collect();
         assert!(
             wrapped_block.contains("折行到第二行"),
@@ -2596,90 +2013,41 @@ mod tests {
         );
 
         // Mouse wheel scrolls down inside TODO panel
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::ScrollDown,
-                column: todo_panel.x + 2,
-                row: todo_panel.y + 2,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(app.todo_scroll > 0);
+        rig.scroll_at(false, todo_panel.x + 2, todo_panel.y + 2);
+        assert!(rig.todo_scroll > 0);
         // Drag/click bottom of scrollbar jumps to max scroll
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: sb_rect.x,
-                row: sb_rect.bottom().saturating_sub(1),
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Up(MouseButton::Left),
-                column: sb_rect.x,
-                row: sb_rect.bottom().saturating_sub(1),
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.todo_scroll, app.todo_max_scroll);
+        rig.click_at(sb_rect.x, sb_rect.bottom().saturating_sub(1));
+        rig.up_at(sb_rect.x, sb_rect.bottom().saturating_sub(1));
+        assert_eq!(rig.todo_scroll, rig.todo_max_scroll);
 
         // Reset scroll to top for click & right-click delete tests
-        app.todo_scroll = 0;
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("redraw from top");
-        let top_hit = app.hits.todo_row_hits[0];
+        rig.todo_scroll = 0;
+        rig.draw();
+        let top_hit = rig.hits.todo_row_hits[0];
         let target_id = top_hit.todo_id;
         let target_cb = top_hit.checkbox_rect.expect("line 0 has checkbox");
 
         // 3a. Left-click on TODO text copies text WITHOUT toggling completion state
-        app.last_copied_text = None;
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: top_hit.row_rect.x + 3,
-                row: top_hit.row_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+        rig.last_copied_text = None;
+        rig.click_at(top_hit.row_rect.x + 3, top_hit.row_rect.y);
         assert!(
-            !app.todos.iter().find(|t| t.id == target_id).unwrap().done,
+            !rig.todos.iter().find(|t| t.id == target_id).unwrap().done,
             "clicking TODO text must copy text, not toggle completion"
         );
         assert!(
-            app.last_copied_text
+            rig.last_copied_text
                 .as_deref()
                 .is_some_and(|s| s.contains("完成验收测试")),
             "expected copied TODO text, got {:?}",
-            app.last_copied_text
+            rig.last_copied_text
         );
 
         // 3b. Left-click trailing checkbox toggles done == true and renders [✓]
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: target_cb.x + 1,
-                row: target_cb.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(app.todos.iter().find(|t| t.id == target_id).unwrap().done);
+        rig.click_at(target_cb.x + 1, target_cb.y);
+        assert!(rig.todos.iter().find(|t| t.id == target_id).unwrap().done);
 
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw checked todo & footer");
-        let buf = terminal.backend().buffer();
+        rig.draw();
+        let buf = rig.buf();
         let checked_row = row_line(buf, target_cb.y, 38);
         assert!(checked_row.contains("[✓]"));
 
@@ -2691,121 +2059,80 @@ mod tests {
         );
 
         // 5. Right-click TODO item opens TodoContextMenu and clicking "删除待办" deletes it
-        let before_count = app.todos.len();
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Right),
-                column: top_hit.row_rect.x + 2,
-                row: top_hit.row_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+        let before_count = rig.todos.len();
+        rig.right_click_at(top_hit.row_rect.x + 2, top_hit.row_rect.y);
         assert!(matches!(
-            app.modal,
+            rig.modal,
             ModalState::PopupMenu(PopupMenuState { kind: PopupMenuKind::Todo { todo_id, .. }, .. }) if todo_id == target_id
         ));
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw TodoContextMenu");
-        let menu_inner = app.hits.context_menu_items_inner.expect("todo menu items");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: menu_inner.x + 1,
-                row: menu_inner.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(matches!(app.modal, ModalState::None));
-        assert_eq!(app.todos.len(), before_count - 1);
-        assert!(!app.todos.iter().any(|t| t.id == target_id));
+        rig.draw();
+        let menu_inner = rig.panel(PanelZone::ContextMenuItemsInner);
+        rig.click_at(menu_inner.x + 1, menu_inner.y);
+        assert!(matches!(rig.modal, ModalState::None));
+        assert_eq!(rig.todos.len(), before_count - 1);
+        assert!(!rig.todos.iter().any(|t| t.id == target_id));
 
         // 6. Rolling over calendar date prunes previous day's TODO items automatically
-        app.last_todo_date = "1999-01-01".into();
-        for t in &mut app.todos {
+        rig.last_todo_date = "1999-01-01".into();
+        for t in &mut rig.todos {
             t.created_date = "1999-01-01".into();
         }
-        app.on_tick();
-        assert!(app.todos.is_empty());
+        rig.on_tick();
+        assert!(rig.todos.is_empty());
     }
 
     #[test]
     fn locked_session_preserves_input_and_warns_without_spawning_agy() {
-        let mut app = App::new();
-        app.demo_anim = false;
-        app.transcript_pending = false;
-        app.live_backend = true;
-        app.sessions = vec![sessions::SessionItem {
-            id: "locked-conv-1".into(),
-            title: "被占用会话".into(),
-            preview: "".into(),
-            workspace: "/tmp".into(),
-            updated_at: "2026-11-14 18:10:00".into(),
-        }];
-        app.selected_session = 0;
-        app.rebuild_sidebar_tree();
-        app.sync_active_session();
-        app.simulated_locked_sessions.insert("locked-conv-1".into());
+        let mut rig = UiTestRig::new().with_sessions(&[("locked-conv-1", "被占用会话", "/tmp")]);
+        rig.simulated_locked_sessions.insert("locked-conv-1".into());
+        rig.input = InputBuffer::from_text("你觉得还有什么功能可以加入的");
+        rig.press_key(KeyCode::Enter);
 
-        app.input = InputBuffer::from_text("你觉得还有什么功能可以加入的");
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
-
-        assert!(!app.is_waiting_response());
-        assert_eq!(app.input.text, "你觉得还有什么功能可以加入的");
-        assert!(app.messages.last().is_some_and(|m| {
+        assert!(!rig.is_waiting_response());
+        assert_eq!(rig.input.text, "你觉得还有什么功能可以加入的");
+        assert!(rig.messages.last().is_some_and(|m| {
             m.role == app::MessageRole::System && m.content.contains("会话锁占用中")
         }));
     }
 
     #[test]
     fn parallel_multi_session_turns_and_steady_ime_cursor_anchor_work() {
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.live_backend = false;
-        app.demo_anim = false;
-        app.transcript_pending = false;
-        app.sessions = vec![
-            sessions::SessionItem {
-                id: "sess-a".into(),
-                title: "并行任务A".into(),
-                preview: "".into(),
-                workspace: "/mnt/mydata/Antigravity".into(),
-                updated_at: "2026-11-14 19:00:00".into(),
-            },
-            sessions::SessionItem {
-                id: "sess-b".into(),
-                title: "并行任务B".into(),
-                preview: "".into(),
-                workspace: "/mnt/mydata/Antigravity".into(),
-                updated_at: "2026-11-14 18:59:00".into(),
-            },
+        let mut rig = UiTestRig::new();
+        rig.sessions = vec![
+            sess_item(
+                "sess-a",
+                "并行任务A",
+                "",
+                "/mnt/mydata/Antigravity",
+                "2026-11-14 19:00:00",
+            ),
+            sess_item(
+                "sess-b",
+                "并行任务B",
+                "",
+                "/mnt/mydata/Antigravity",
+                "2026-11-14 18:59:00",
+            ),
         ];
-        app.selected_session = 0;
-        app.rebuild_sidebar_tree();
-        app.sync_active_session();
+        rig.selected_session = 0;
+        rig.rebuild_sidebar_tree();
+        rig.sync_active_session();
 
         // 1. Start active turn on sess-a
-        let tx_a = app.inject_mock_active_turn("sess-a", "分析模块A");
-        assert!(app.is_waiting_response());
-        assert!(app.is_session_running_turn("sess-a"));
+        let tx_a = rig.inject_mock_active_turn("sess-a", "分析模块A");
+        assert!(rig.is_waiting_response());
+        assert!(rig.is_session_running_turn("sess-a"));
 
         // 2. Switch to sess-b: sess-b itself is idle, while sess-a keeps running in background
-        app.select_session_index(1);
-        assert_eq!(app.selected_session, 1);
-        assert!(!app.is_waiting_response());
-        assert!(app.is_session_running_turn("sess-a"));
-        assert!(app.has_any_running_animation());
+        rig.select_session_index(1);
+        assert_eq!(rig.selected_session, 1);
+        assert!(!rig.is_waiting_response());
+        assert!(rig.is_session_running_turn("sess-a"));
+        assert!(rig.has_any_running_animation());
 
         // Left sidebar renders a live spinner next to "并行任务A"
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw sidebar spinner");
-        let buf = terminal.backend().buffer();
+        rig.draw();
+        let buf = rig.buf();
         let spin_chars = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
         let found_spinner = (0..42u16).any(|y| {
             let line = row_line(buf, y, 42);
@@ -2817,20 +2144,16 @@ mod tests {
         );
 
         // 3. Start a second concurrent turn on sess-b simultaneously
-        let _tx_b = app.inject_mock_active_turn("sess-b", "编写测试B");
-        assert_eq!(app.active_turn_count(), 2);
-        assert!(app.is_waiting_response());
-        assert!(app.is_session_running_turn("sess-b"));
+        let _tx_b = rig.inject_mock_active_turn("sess-b", "编写测试B");
+        assert_eq!(rig.active_turn_count(), 2);
+        assert!(rig.is_waiting_response());
+        assert!(rig.is_session_running_turn("sess-b"));
 
         // 4. Ctrl+X cancels ONLY the viewed session (sess-b), leaving sess-a running
-        handle_key_with_persistence(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
-            false,
-        );
-        assert!(!app.is_session_running_turn("sess-b"));
-        assert!(app.is_session_running_turn("sess-a"));
-        assert_eq!(app.active_turn_count(), 1);
+        rig.ctrl('x');
+        assert!(!rig.is_session_running_turn("sess-b"));
+        assert!(rig.is_session_running_turn("sess-a"));
+        assert_eq!(rig.active_turn_count(), 1);
 
         // 5. Complete sess-a in background while still viewing sess-b
         tx_a.send(sessions::AgyTurnOutcome {
@@ -2842,39 +2165,38 @@ mod tests {
             cancelled: false,
         })
         .expect("send mock outcome");
-        app.on_tick();
-        assert_eq!(app.selected_session, 1);
-        assert_eq!(app.active_turn_count(), 0);
+        rig.on_tick();
+        assert_eq!(rig.selected_session, 1);
+        assert_eq!(rig.active_turn_count(), 0);
         assert!(
-            app.active_copy_toast()
+            rig.active_copy_toast()
                 .is_some_and(|t| t.contains("后台任务已完成") && t.contains("并行任务A"))
         );
 
         // Switch back to sess-a and verify buffered reply arrived cleanly
-        app.select_session_index(0);
+        rig.select_session_index(0);
         assert!(
-            app.messages
+            rig.messages
                 .iter()
                 .any(|m| m.content.contains("模块A分析完毕"))
         );
 
         // 6. Verify IME hardware cursor stays anchored in composer even during blink-off phase
-        app.input = InputBuffer::from_text("你好世界");
+        rig.input = InputBuffer::from_text("你好世界");
         for _ in 0..20 {
-            if !app.cursor_blink_visible() {
+            if !rig.cursor_blink_visible() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(45));
         }
         assert!(
-            !app.cursor_blink_visible(),
+            !rig.cursor_blink_visible(),
             "expected blink-off phase for steady cursor anchor test"
         );
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw composer during blink-off");
-        let comp = app.hits.composer_rect.expect("composer_rect");
-        let cursor = terminal
+        rig.draw();
+        let comp = rig.panel(PanelZone::Composer);
+        let cursor = rig
+            .terminal
             .get_cursor_position()
             .expect("cursor position stays anchored");
         assert_eq!(cursor.x, comp.x + 2 + 2 + 8);
@@ -2884,21 +2206,17 @@ mod tests {
     #[test]
     fn bottom_footer_renders_pipe_separated_cpu_and_memory_and_session_switch_never_persists_in_test_mode()
      {
-        let backend = TestBackend::new(160, 46);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.sys_cpu_pct = Some(23.5);
-        app.sys_mem = Some(sessions::MemUsageSnapshot {
+        let mut rig = UiTestRig::sized(160, 46);
+        rig.sys_cpu_pct = Some(23.5);
+        rig.sys_mem = Some(sessions::MemUsageSnapshot {
             used_gib: 12.8,
             total_gib: 30.7,
             percent: 41.7,
         });
-        app.logged_in_account = Some("tester.account@gmail.com".to_string());
+        rig.logged_in_account = Some("tester.account@gmail.com".to_string());
 
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw footer");
-        let buf = terminal.backend().buffer();
+        rig.draw();
+        let buf = rig.buf();
         let footer = row_line(buf, 45, 160);
         assert!(footer.contains("农历"), "footer={footer}");
         assert!(
@@ -2911,391 +2229,155 @@ mod tests {
                 .ends_with("tester.account@gmail.com  \u{F013}"),
             "expected right-aligned logged-in account followed by bracketless gear in bottom-right corner: {footer}"
         );
-        let settings_hit = app.hits.settings_btn.expect("footer settings_btn hit zone");
+        let settings_hit = rig.rect_for(UiHitAction::OpenSettings);
         assert_eq!(settings_hit.y, 45);
         assert_eq!(settings_hit.width, 3);
         assert!(footer.find("tester.account@gmail.com").unwrap() < settings_hit.x as usize);
 
         // Verify persist == false guard compiles and executes safely without touching real user state
-        app.persist_active_session_if(false);
+        rig.persist_active_session();
     }
 
     #[test]
     fn right_click_does_not_jump_and_private_mode_masks_titles_and_blocks_search() {
-        use crate::app::{ChatMessage, MessageRole, SidebarTreeRow};
+        let ws_path = "/tmp/ws_private_demo";
+        let mut rig = UiTestRig::sized(160, 44).with_raw_sessions(vec![
+            sess_item(
+                "sess-a",
+                "公开会话Alpha",
+                "公开会话Alpha专属消息",
+                ws_path,
+                "2026-11-14 19:00:00",
+            ),
+            sess_item(
+                "sess-b",
+                "机密项目Beta",
+                "机密项目Beta秘密摘要",
+                ws_path,
+                "2026-11-14 19:05:00",
+            ),
+        ]);
+        rig.messages = vec![test_msg(
+            MessageRole::Assistant,
+            "2026-11-14 19:00:01",
+            None,
+            "当前活跃对话是公开会话Alpha专属消息",
+        )];
+        rig.chat_cache.key = None;
+        rig.draw();
 
-        let backend = TestBackend::new(160, 44);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.live_backend = false;
-        app.demo_anim = false;
-        app.transcript_pending = false;
-
-        let ws_path = "/tmp/ws_private_demo".to_string();
-        app.sessions = vec![
-            SessionItem {
-                id: "sess-a".into(),
-                title: "公开会话Alpha".into(),
-                preview: "公开会话Alpha专属消息".into(),
-                workspace: ws_path.clone(),
-                updated_at: "2026-11-14 19:00:00".into(),
-            },
-            SessionItem {
-                id: "sess-b".into(),
-                title: "机密项目Beta".into(),
-                preview: "机密项目Beta秘密摘要".into(),
-                workspace: ws_path.clone(),
-                updated_at: "2026-11-14 19:05:00".into(),
-            },
-        ];
-        app.selected_session = 0;
-        app.messages = vec![ChatMessage {
-            role: MessageRole::Assistant,
-            timestamp: "2026-11-14 19:00:01".into(),
-            thinking: None,
-            content: "当前活跃对话是公开会话Alpha专属消息".into(),
-        }];
-        app.chat_cache.key = None;
-        app.rebuild_sidebar_tree();
-
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("initial draw");
-
-        // 1. Right-click sess-b (tree row 2) -> opens SessionContextMenu for sess-b WITHOUT switching away from sess-a!
-        let sb = app.hits.sidebar_inner.expect("sidebar_inner");
-        let row_b = app
-            .sidebar_tree_rows
-            .iter()
-            .position(|r| matches!(r, SidebarTreeRow::SessionLeaf { session_idx: 1, .. }))
-            .expect("sess-b tree row");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Right),
-                column: sb.x + 5,
-                row: sb.y + row_b as u16,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(
-            app.selected_session, 0,
-            "right click must not change active session"
-        );
-        assert_eq!(app.active_session_title(), "公开会话Alpha");
+        // 1. Right-click sess-b -> opens SessionContextMenu for sess-b WITHOUT switching away from sess-a
+        let sb = rig.panel(PanelZone::SidebarInner);
+        rig.right_click_at(sb.x + 5, rig.sidebar_leaf_y(1));
+        assert_eq!(rig.selected_session, 0);
+        assert_eq!(rig.active_session_title(), "公开会话Alpha");
         assert!(
-            app.messages
+            rig.messages
                 .iter()
                 .any(|m| m.content.contains("公开会话Alpha专属消息"))
         );
-        match &app.modal {
+        assert!(matches!(
+            &rig.modal,
             ModalState::PopupMenu(PopupMenuState {
-                kind:
-                    PopupMenuKind::Session {
-                        session_id,
-                        session_title,
-                        items,
-                        ..
-                    },
-                ..
-            }) => {
-                assert_eq!(session_id, "sess-b");
-                assert_eq!(session_title, "机密项目Beta");
-                assert!(items.contains(&app::SessionMenuAction::TogglePrivate(false)));
-            }
-            other => panic!("expected SessionContextMenu for sess-b, got {other:?}"),
-        }
+                kind: PopupMenuKind::Session { session_id, session_title, items, .. }, ..
+            }) if session_id == "sess-b"
+                && session_title == "机密项目Beta"
+                && items.contains(&app::SessionMenuAction::TogglePrivate(false))
+        ));
 
-        // 2. Click "开启私密模式" in SessionContextMenu -> sess-b title becomes "********" while sess-a stays active
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw session context menu");
-        let menu_inner = app.hits.context_menu_items_inner.expect("menu items");
-        let priv_row_idx = match &app.modal {
-            ModalState::PopupMenu(PopupMenuState {
-                kind: PopupMenuKind::Session { items, .. },
-                ..
-            }) => items
-                .iter()
-                .position(|it| *it == app::SessionMenuAction::TogglePrivate(false))
-                .expect("TogglePrivate item index"),
-            _ => unreachable!(),
-        };
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: menu_inner.x + 2,
-                row: menu_inner.y + priv_row_idx as u16,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(matches!(app.modal, ModalState::None));
-        assert_eq!(app.selected_session, 0);
+        // 2. Click "开启私密模式" -> sess-b title becomes "********" while sess-a stays active
+        rig.click_session_menu(app::SessionMenuAction::TogglePrivate(false));
+        assert!(matches!(rig.modal, ModalState::None) && rig.selected_session == 0);
 
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw after enabling session private mode");
-        let buf_priv = terminal.backend().buffer();
-        let sb_text_priv = (sb.y..sb.bottom())
-            .map(|r| row_line(buf_priv, r, sb.right()))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            sb_text_priv.contains("********"),
-            "private session should render as asterisks: {sb_text_priv}"
-        );
-        assert!(
-            !sb_text_priv.contains("机密项目Beta"),
-            "original private title must not appear in sidebar: {sb_text_priv}"
-        );
-        assert!(sb_text_priv.contains("公开会话Alpha"));
-        assert!(
-            sb_text_priv.contains("ws_private_demo"),
-            "session-only private mode must not hide workspace folder name: {sb_text_priv}"
-        );
+        rig.draw();
+        let sb_text_priv = rig.panel_text(PanelZone::SidebarInner);
+        assert!(sb_text_priv.contains("********") && !sb_text_priv.contains("机密项目Beta"));
+        assert!(sb_text_priv.contains("公开会话Alpha") && sb_text_priv.contains("ws_private_demo"));
 
         // 3. Searching private session title / preview / asterisks cannot match sess-b
-        app.sidebar_search_active = true;
+        rig.sidebar_search_active = true;
         for query in ["机密", "Beta", "秘密摘要", "***"] {
-            app.sidebar_search_query = InputBuffer::from_text(query);
-            app.rebuild_sidebar_tree();
+            rig.sidebar_search_query = InputBuffer::from_text(query);
+            rig.rebuild_sidebar_tree();
             assert!(
-                !app.sidebar_tree_rows
+                !rig.sidebar_tree_rows
                     .iter()
                     .any(|r| matches!(r, SidebarTreeRow::SessionLeaf { session_idx: 1, .. })),
-                "private session must not match search query {query:?}"
+                "private session must not match {query:?}"
             );
         }
-        app.sidebar_search_query = InputBuffer::from_text("公开");
-        app.rebuild_sidebar_tree();
+        rig.sidebar_search_query = InputBuffer::from_text("公开");
+        rig.rebuild_sidebar_tree();
         assert!(
-            app.sidebar_tree_rows
+            rig.sidebar_tree_rows
                 .iter()
                 .any(|r| matches!(r, SidebarTreeRow::SessionLeaf { session_idx: 0, .. }))
         );
-        app.clear_sidebar_search();
+        rig.clear_sidebar_search();
 
         // 4. Right-clicking private sess-b shows masked header "********" and clicking "关闭私密模式" restores original title
-        let row_b2 = app
-            .sidebar_tree_rows
-            .iter()
-            .position(|r| matches!(r, SidebarTreeRow::SessionLeaf { session_idx: 1, .. }))
-            .expect("sess-b row 2");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Right),
-                column: sb.x + 5,
-                row: sb.y + row_b2 as u16,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        match &app.modal {
+        rig.right_click_at(sb.x + 5, rig.sidebar_leaf_y(1));
+        assert!(matches!(
+            &rig.modal,
             ModalState::PopupMenu(PopupMenuState {
-                kind:
-                    PopupMenuKind::Session {
-                        session_title,
-                        items,
-                        ..
-                    },
-                ..
-            }) => {
-                assert_eq!(session_title, "********");
-                assert!(items.contains(&app::SessionMenuAction::TogglePrivate(true)));
-            }
-            other => panic!("expected SessionContextMenu for private sess-b, got {other:?}"),
-        }
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw menu for private session");
-        let menu_inner2 = app.hits.context_menu_items_inner.expect("menu items 2");
-        let unpriv_row_idx = match &app.modal {
-            ModalState::PopupMenu(PopupMenuState {
-                kind: PopupMenuKind::Session { items, .. },
-                ..
-            }) => items
-                .iter()
-                .position(|it| *it == app::SessionMenuAction::TogglePrivate(true))
-                .expect("TogglePrivate(true) item index"),
-            _ => unreachable!(),
-        };
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: menu_inner2.x + 2,
-                row: menu_inner2.y + unpriv_row_idx as u16,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw after disabling session private mode");
-        let sb_text_restored = (sb.y..sb.bottom())
-            .map(|r| row_line(terminal.backend().buffer(), r, sb.right()))
-            .collect::<Vec<_>>()
-            .join("\n");
+                kind: PopupMenuKind::Session { session_title, items, .. }, ..
+            }) if session_title == "********" && items.contains(&app::SessionMenuAction::TogglePrivate(true))
+        ));
+        rig.click_session_menu(app::SessionMenuAction::TogglePrivate(true));
+        rig.draw();
         assert!(
-            sb_text_restored.contains("机密项目Beta"),
-            "original title must be restored after turning off private mode: {sb_text_restored}"
+            rig.panel_text(PanelZone::SidebarInner)
+                .contains("机密项目Beta")
         );
-        app.sidebar_search_active = true;
-        app.sidebar_search_query = InputBuffer::from_text("Beta");
-        app.rebuild_sidebar_tree();
+        rig.sidebar_search_active = true;
+        rig.sidebar_search_query = InputBuffer::from_text("Beta");
+        rig.rebuild_sidebar_tree();
         assert!(
-            app.sidebar_tree_rows
+            rig.sidebar_tree_rows
                 .iter()
                 .any(|r| matches!(r, SidebarTreeRow::SessionLeaf { session_idx: 1, .. }))
         );
-        app.clear_sidebar_search();
+        rig.clear_sidebar_search();
 
         // 5. Right-clicking workspace header toggles workspace-level Private Mode on ALL sessions inside it
-        let ws_row = app
+        let ws_row = rig
             .sidebar_tree_rows
             .iter()
             .position(|r| matches!(r, SidebarTreeRow::WorkspaceHeader { .. }))
-            .expect("workspace header row");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Right),
-                column: sb.x + 3,
-                row: sb.y + ws_row as u16,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(matches!(
-            app.modal,
-            ModalState::PopupMenu(PopupMenuState {
-                kind: PopupMenuKind::Workspace { .. },
-                ..
-            })
-        ));
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw workspace menu");
-        let ws_menu_inner = app.hits.context_menu_items_inner.expect("ws menu items");
-        let ws_priv_idx = match &app.modal {
-            ModalState::PopupMenu(PopupMenuState {
-                kind: PopupMenuKind::Workspace { items, .. },
-                ..
-            }) => items
-                .iter()
-                .position(|it| *it == app::WorkspaceMenuAction::TogglePrivate(false))
-                .expect("workspace TogglePrivate(false)"),
-            _ => unreachable!(),
-        };
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: ws_menu_inner.x + 2,
-                row: ws_menu_inner.y + ws_priv_idx as u16,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.active_session_title(), "*********");
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw workspace private active");
-        let sb_text_ws_priv = (sb.y..sb.bottom())
-            .map(|r| row_line(terminal.backend().buffer(), r, sb.right()))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            !sb_text_ws_priv.contains("ws_private_demo"),
-            "workspace folder name must be masked in folder private mode: {sb_text_ws_priv}"
-        );
-        assert!(
-            sb_text_ws_priv.contains("***************"),
-            "workspace folder name should render as 15 asterisks: {sb_text_ws_priv}"
-        );
-        assert!(!sb_text_ws_priv.contains("公开会话Alpha"));
-        assert!(!sb_text_ws_priv.contains("机密项目Beta"));
+            .expect("workspace header row") as u16;
+        rig.right_click_at(sb.x + 3, sb.y + ws_row);
+        rig.click_workspace_menu(app::WorkspaceMenuAction::TogglePrivate(false));
+        assert_eq!(rig.active_session_title(), "*********");
+        rig.draw();
+        let sb_text_ws_priv = rig.panel_text(PanelZone::SidebarInner);
+        assert!(sb_text_ws_priv.contains("***************"));
+        for leaked in ["ws_private_demo", "公开会话Alpha", "机密项目Beta"] {
+            assert!(!sb_text_ws_priv.contains(leaked));
+        }
 
-        // Neither folder name nor session titles/asterisks can be searched while folder is private
-        app.sidebar_search_active = true;
+        rig.sidebar_search_active = true;
         for query in ["ws_private_demo", "private_demo", "公开", "机密", "*"] {
-            app.sidebar_search_query = InputBuffer::from_text(query);
-            app.rebuild_sidebar_tree();
-            assert!(
-                app.sidebar_tree_rows.is_empty(),
-                "private workspace & child sessions must not match search query {query:?}"
-            );
+            rig.sidebar_search_query = InputBuffer::from_text(query);
+            rig.rebuild_sidebar_tree();
+            assert!(rig.sidebar_tree_rows.is_empty(), "matched {query:?}");
         }
-        app.clear_sidebar_search();
+        rig.clear_sidebar_search();
 
-        // Turn off workspace private mode via right-click menu -> folder header shows masked title,
-        // and clicking "关闭私密模式" restores folder name + both session titles!
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Right),
-                column: sb.x + 3,
-                row: sb.y + ws_row as u16,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        match &app.modal {
+        rig.right_click_at(sb.x + 3, sb.y + ws_row);
+        assert!(matches!(
+            &rig.modal,
             ModalState::PopupMenu(PopupMenuState {
-                kind:
-                    PopupMenuKind::Workspace {
-                        workspace_label,
-                        items,
-                        ..
-                    },
-                ..
-            }) => {
-                assert_eq!(workspace_label, "***************");
-                assert!(items.contains(&app::WorkspaceMenuAction::TogglePrivate(true)));
-            }
-            other => panic!("expected WorkspaceContextMenu for private folder, got {other:?}"),
-        }
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw workspace menu off");
-        let ws_menu_inner2 = app.hits.context_menu_items_inner.expect("ws menu items 2");
-        let ws_unpriv_idx = match &app.modal {
-            ModalState::PopupMenu(PopupMenuState {
-                kind: PopupMenuKind::Workspace { items, .. },
-                ..
-            }) => items
-                .iter()
-                .position(|it| *it == app::WorkspaceMenuAction::TogglePrivate(true))
-                .expect("workspace TogglePrivate(true)"),
-            _ => unreachable!(),
-        };
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: ws_menu_inner2.x + 2,
-                row: ws_menu_inner2.y + ws_unpriv_idx as u16,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("draw workspace restored");
-        let sb_text_ws_restored = (sb.y..sb.bottom())
-            .map(|r| row_line(terminal.backend().buffer(), r, sb.right()))
-            .collect::<Vec<_>>()
-            .join("\n");
+                kind: PopupMenuKind::Workspace { workspace_label, items, .. }, ..
+            }) if workspace_label == "***************" && items.contains(&app::WorkspaceMenuAction::TogglePrivate(true))
+        ));
+        rig.click_workspace_menu(app::WorkspaceMenuAction::TogglePrivate(true));
+        rig.draw();
         assert!(
-            sb_text_ws_restored.contains("ws_private_demo"),
-            "workspace folder name should return after turning off folder private mode: {sb_text_ws_restored}"
+            rig.panel_text(PanelZone::SidebarInner)
+                .contains("ws_private_demo")
         );
-        assert_eq!(app.active_session_title(), "公开会话Alpha");
-        assert!(app.sessions.iter().any(|s| s.title == "机密项目Beta"));
+        assert_eq!(rig.active_session_title(), "公开会话Alpha");
+        assert!(rig.sessions.iter().any(|s| s.title == "机密项目Beta"));
     }
 
     #[test]
@@ -3303,57 +2385,42 @@ mod tests {
         use crate::sessions::{RightFileEntry, RightFileKind};
         use std::path::PathBuf;
 
-        let backend = TestBackend::new(160, 44);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.live_backend = false;
         let ws = env!("CARGO_MANIFEST_DIR").to_string();
-        app.sessions = vec![SessionItem {
-            id: "sess-ui-check".into(),
-            title: "右键与上传验证".into(),
-            preview: "测试内容".into(),
-            workspace: ws.clone(),
-            updated_at: "2026-11-14 20:30:00".into(),
-        }];
-        app.selected_session = 0;
-        app.right_files = vec![RightFileEntry {
+        let mut rig = UiTestRig::sized(160, 44).with_raw_sessions(vec![sess_item(
+            "sess-ui-check",
+            "右键与上传验证",
+            "测试内容",
+            &ws,
+            "2026-11-14 20:30:00",
+        )]);
+        rig.right_files = vec![RightFileEntry {
             full_path: PathBuf::from(&ws).join("Cargo.toml"),
             label: "Cargo.toml".into(),
             kind: RightFileKind::GitModified,
         }];
-        app.todos = vec![crate::sessions::TodoItem {
+        rig.todos = vec![crate::sessions::TodoItem {
             id: 1,
             text: "检查右键无符号".into(),
             done: false,
-            created_date: app.last_todo_date.clone(),
+            created_date: rig.last_todo_date.clone(),
         }];
-        app.rebuild_sidebar_tree();
+        rig.rebuild_sidebar_tree();
 
-        // 1. All 4 right-click context menus render pure event names with zero leading symbols (no ＋, ↗, >_, ▸)
-        let forbidden = ['＋', '↗', '>', '▸'];
-        let assert_menu_pure = |term: &Terminal<TestBackend>, a: &App, expected: &[&str]| {
-            let menu_r = a.hits.context_menu_items_inner.expect("menu items inner");
-            let buf = term.backend().buffer();
-            let txt = (menu_r.y..menu_r.bottom())
-                .map(|r| row_line(buf, r, menu_r.right()))
-                .collect::<Vec<_>>()
-                .join("\n");
-            for sym in forbidden {
-                assert!(
-                    !txt.contains(sym),
-                    "context menu leaked symbol {sym:?}:\n{txt}"
-                );
+        let assert_menu_pure = |rig: &mut UiTestRig, expected: &[&str]| {
+            rig.draw();
+            let txt = rig.panel_text(PanelZone::ContextMenuItemsInner);
+            for sym in ['＋', '↗', '>', '▸'] {
+                assert!(!txt.contains(sym), "context menu leaked {sym:?}:\n{txt}");
             }
             for item in expected {
-                assert!(txt.contains(item), "missing menu item {item:?}:\n{txt}");
+                assert!(txt.contains(item), "missing {item:?}:\n{txt}");
             }
+            rig.close_modal();
         };
 
-        app.open_workspace_context_menu(ws.clone(), "ws".into(), 6, 5);
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        rig.open_workspace_context_menu(ws.clone(), "ws".into(), 6, 5);
         assert_menu_pure(
-            &terminal,
-            &app,
+            &mut rig,
             &[
                 "新增会话",
                 "打开对应目录",
@@ -3362,298 +2429,196 @@ mod tests {
                 "添加新工作区",
             ],
         );
-        app.close_modal();
-
-        app.open_session_context_menu(0, 6, 6);
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        rig.open_session_context_menu(0, 6, 6);
         assert_menu_pure(
-            &terminal,
-            &app,
+            &mut rig,
             &["重命名会话", "置顶会话", "开启私密模式", "删除会话"],
         );
-        app.close_modal();
+        rig.open_right_file_context_menu(0, 130, 20);
+        assert_menu_pure(&mut rig, &["打开所在目录"]);
+        rig.open_todo_context_menu(1, 10, 35);
+        assert_menu_pure(&mut rig, &["删除待办", "复制待办"]);
 
-        app.open_right_file_context_menu(0, 130, 20);
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        assert_menu_pure(&terminal, &app, &["打开所在目录"]);
-        app.close_modal();
-
-        app.open_todo_context_menu(1, 10, 35);
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        assert_menu_pure(&terminal, &app, &["删除待办", "复制待办"]);
-        app.close_modal();
-
-        // 2. Composer renders `[ + ]` on the top-right of input editor without gray bg_surface
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let plus_btn = app.hits.upload_file_btn.expect("upload_file_btn hit zone");
-        let buf = terminal.backend().buffer();
-        let plus_txt = row_line(buf, plus_btn.y, plus_btn.right());
-        assert!(plus_txt.ends_with("[ + ]"), "plus_txt={plus_txt:?}");
-        assert_eq!(buf[(plus_btn.x + 2, plus_btn.y)].bg, app.theme.bg_panel);
-        assert_ne!(buf[(plus_btn.x + 2, plus_btn.y)].bg, app.theme.bg_surface);
-
-        // 3. Clicking `[ + ]` in test mode opens non-GUI file picker safely, and attach_uploaded_files inserts @refs
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: plus_btn.x + 2,
-                row: plus_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
+        rig.draw();
+        let plus_btn = rig.rect_for(UiHitAction::UploadFile);
+        assert!(
+            rig.row_slice(0, plus_btn.right(), plus_btn.y)
+                .ends_with("[ + ]")
         );
-        assert!(matches!(app.modal, ModalState::FilePicker { .. }));
-        app.close_modal();
+        assert_eq!(
+            rig.buf()[(plus_btn.x + 2, plus_btn.y)].bg,
+            rig.theme.bg_panel
+        );
+        assert_ne!(
+            rig.buf()[(plus_btn.x + 2, plus_btn.y)].bg,
+            rig.theme.bg_surface
+        );
+
+        rig.click_action(UiHitAction::UploadFile);
+        assert!(matches!(rig.modal, ModalState::FilePicker { .. }));
+        rig.close_modal();
 
         let uploaded = vec![
             PathBuf::from(&ws).join("Cargo.toml"),
             PathBuf::from("/tmp/demo pic.png"),
         ];
-        assert_eq!(app.attach_uploaded_files(&uploaded), 2);
-        assert_eq!(app.input.text, "@Cargo.toml @\"/tmp/demo pic.png\" ");
+        assert_eq!(rig.attach_uploaded_files(&uploaded), 2);
+        assert_eq!(rig.input.text, "@Cargo.toml @\"/tmp/demo pic.png\" ");
         assert!(
-            app.active_copy_toast()
+            rig.active_copy_toast()
                 .is_some_and(|t| t.contains("已添加 2 个本地文件"))
         );
     }
 
     #[test]
     fn composer_four_way_arrows_mouse_click_insert_toggle_and_alt_session_switch_work() {
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.live_backend = false;
-        app.sessions = group_sessions_by_workspace(vec![
-            SessionItem {
-                id: "s1".into(),
-                title: "会话一".into(),
-                preview: "".into(),
-                workspace: "/tmp/ws-alpha".into(),
-                updated_at: "2026-11-15 10:00:00".into(),
-            },
-            SessionItem {
-                id: "s2".into(),
-                title: "会话二".into(),
-                preview: "".into(),
-                workspace: "/tmp/ws-alpha".into(),
-                updated_at: "2026-11-15 09:50:00".into(),
-            },
-            SessionItem {
-                id: "s3".into(),
-                title: "会话三".into(),
-                preview: "".into(),
-                workspace: "/tmp/ws-beta".into(),
-                updated_at: "2026-11-15 09:40:00".into(),
-            },
+        let mut rig = UiTestRig::new();
+        rig.sessions = group_sessions_by_workspace(vec![
+            sess_item("s1", "会话一", "", "/tmp/ws-alpha", "2026-11-15 10:00:00"),
+            sess_item("s2", "会话二", "", "/tmp/ws-alpha", "2026-11-15 09:50:00"),
+            sess_item("s3", "会话三", "", "/tmp/ws-beta", "2026-11-15 09:40:00"),
         ]);
-        app.selected_session = 0;
-        app.rebuild_sidebar_tree();
-        app.sync_active_session();
+        rig.selected_session = 0;
+        rig.rebuild_sidebar_tree();
+        rig.sync_active_session();
 
-        app.input = InputBuffer::from_text("第一行你好\n第二行XY\n第三行末尾abcd");
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let ed_rect = app
-            .hits
-            .composer_editor_rect
-            .expect("composer_editor_rect populated");
+        rig.input = InputBuffer::from_text("第一行你好\n第二行XY\n第三行末尾abcd");
+        rig.draw();
+        let ed_rect = rig.panel(PanelZone::ComposerEditor);
         assert!(ed_rect.height >= 3);
 
         // 1. Plain Up / Down / Left / Right navigate composer cursor and NEVER switch sessions
-        let start_cursor = app.input.char_cursor;
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Up), false);
-        assert_eq!(app.selected_session, 0);
-        assert!(app.input.char_cursor < start_cursor);
-        let row1_cursor = app.input.char_cursor;
-        assert_eq!(app.input.text.chars().nth(row1_cursor), Some('\n'));
+        let start_cursor = rig.input.char_cursor;
+        rig.press_key(KeyCode::Up);
+        assert_eq!(rig.selected_session, 0);
+        assert!(rig.input.char_cursor < start_cursor);
+        let row1_cursor = rig.input.char_cursor;
+        assert_eq!(rig.input.text.chars().nth(row1_cursor), Some('\n'));
 
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Up), false);
-        assert_eq!(app.selected_session, 0);
+        rig.press_key(KeyCode::Up);
+        assert_eq!(rig.selected_session, 0);
         assert_eq!(
-            app.input.text.chars().nth(app.input.char_cursor),
+            rig.input.text.chars().nth(rig.input.char_cursor),
             Some('\n')
         ); // end of row 0
 
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Left), false);
+        rig.press_key(KeyCode::Left);
         assert_eq!(
-            app.input.text.chars().nth(app.input.char_cursor),
+            rig.input.text.chars().nth(rig.input.char_cursor),
             Some('好')
         );
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Down), false);
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Down), false);
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Right), false);
-        assert_eq!(app.selected_session, 0);
+        rig.press_key(KeyCode::Down);
+        rig.press_key(KeyCode::Down);
+        rig.press_key(KeyCode::Right);
+        assert_eq!(rig.selected_session, 0);
 
         // 2. Alt+Down / Alt+Up switch sessions; Alt+PageDown / Alt+PageUp switch workspaces
-        handle_key_with_persistence(
-            &mut app,
-            KeyEvent::new(KeyCode::Down, KeyModifiers::ALT),
-            false,
-        );
-        assert_eq!(app.selected_session, 1);
-        handle_key_with_persistence(
-            &mut app,
-            KeyEvent::new(KeyCode::Up, KeyModifiers::ALT),
-            false,
-        );
-        assert_eq!(app.selected_session, 0);
-        handle_key_with_persistence(
-            &mut app,
-            KeyEvent::new(KeyCode::PageDown, KeyModifiers::ALT),
-            false,
-        );
-        assert_eq!(app.selected_session, 2);
-        handle_key_with_persistence(
-            &mut app,
-            KeyEvent::new(KeyCode::PageUp, KeyModifiers::ALT),
-            false,
-        );
-        assert_eq!(app.selected_session, 0);
+        press_mod(&mut rig, KeyCode::Down, KeyModifiers::ALT);
+        assert_eq!(rig.selected_session, 1);
+        press_mod(&mut rig, KeyCode::Up, KeyModifiers::ALT);
+        assert_eq!(rig.selected_session, 0);
+        press_mod(&mut rig, KeyCode::PageDown, KeyModifiers::ALT);
+        assert_eq!(rig.selected_session, 2);
+        press_mod(&mut rig, KeyCode::PageUp, KeyModifiers::ALT);
+        assert_eq!(rig.selected_session, 0);
 
         // 3. Mouse left-click inside composer places cursor accurately and clears sidebar search focus
-        app.sidebar_search_active = true;
+        rig.sidebar_search_active = true;
         // Row 0 text: "第一行你好" -> cols: '第'(0..2), '一'(2..4), '行'(4..6), '你'(6..8), '好'(8..10)
         // Clicking rel_col = 6 (left cell of '你', index 3)
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: ed_rect.x + 2 + 6,
-                row: ed_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(!app.sidebar_search_active);
-        assert_eq!(app.input.char_cursor, 3);
+        rig.click_at(ed_rect.x + 2 + 6, ed_rect.y);
+        assert!(!rig.sidebar_search_active);
+        assert_eq!(rig.input.char_cursor, 3);
         assert_eq!(
-            app.input.text.chars().nth(app.input.char_cursor),
+            rig.input.text.chars().nth(rig.input.char_cursor),
             Some('你')
         );
 
         // Clicking right half of '你' (rel_col = 7) in Insert mode moves after '你' (index 4 = '好')
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: ed_rect.x + 2 + 7,
-                row: ed_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.input.char_cursor, 4);
+        rig.click_at(ed_rect.x + 2 + 7, ed_rect.y);
+        assert_eq!(rig.input.char_cursor, 4);
         assert_eq!(
-            app.input.text.chars().nth(app.input.char_cursor),
+            rig.input.text.chars().nth(rig.input.char_cursor),
             Some('好')
         );
 
         // Clicking past end of row 1 places cursor right before second '\n' (index 11)
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: ed_rect.x + 2 + 25,
-                row: ed_rect.y + 1,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.input.char_cursor, 11);
+        rig.click_at(ed_rect.x + 2 + 25, ed_rect.y + 1);
+        assert_eq!(rig.input.char_cursor, 11);
         assert_eq!(
-            app.input.text.chars().nth(app.input.char_cursor),
+            rig.input.text.chars().nth(rig.input.char_cursor),
             Some('\n')
         );
 
         // 4. Insert key toggles Overwrite (OVR) vs Insert (INS) mode + block cursor rendering
-        assert!(!app.overwrite_mode);
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Insert), false);
-        assert!(app.overwrite_mode);
+        assert!(!rig.overwrite_mode);
+        rig.press_key(KeyCode::Insert);
+        assert!(rig.overwrite_mode);
         assert!(
-            app.active_copy_toast()
+            rig.active_copy_toast()
                 .is_some_and(|t| t.contains("OVR") || t.contains("改写"))
         );
 
         // Clicking right half of '你' (rel_col = 7) in Overwrite mode targets '你' itself (index 3)
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: ed_rect.x + 2 + 7,
-                row: ed_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.input.char_cursor, 3);
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let buf = terminal.backend().buffer();
+        rig.click_at(ed_rect.x + 2 + 7, ed_rect.y);
+        assert_eq!(rig.input.char_cursor, 3);
+        rig.draw();
+        let buf = rig.buf();
         let ni_cell = &buf[(ed_rect.x + 2 + 6, ed_rect.y)];
-        assert_eq!(ni_cell.bg, app.theme.accent_brand);
-        assert_eq!(ni_cell.fg, app.theme.bg_panel);
+        assert_eq!(ni_cell.bg, rig.theme.accent_brand);
+        assert_eq!(ni_cell.fg, rig.theme.bg_panel);
 
         // Typing '他' in Overwrite mode replaces '你' -> "第一行他好..."
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Char('他')), false);
-        assert!(app.input.text.starts_with("第一行他好\n"));
+        rig.press_key(KeyCode::Char('他'));
+        assert!(rig.input.text.starts_with("第一行他好\n"));
 
         // Pressing Insert again returns to Insert mode and inserts '们' before '好'
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Insert), false);
-        assert!(!app.overwrite_mode);
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Char('们')), false);
-        assert!(app.input.text.starts_with("第一行他们好\n"));
+        rig.press_key(KeyCode::Insert);
+        assert!(!rig.overwrite_mode);
+        rig.press_key(KeyCode::Char('们'));
+        assert!(rig.input.text.starts_with("第一行他们好\n"));
 
         // Empty composer in Overwrite mode renders block glyph '█'
-        app.overwrite_mode = true;
-        app.input.take();
-        app.note_user_input();
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let empty_row = row_line(terminal.backend().buffer(), ed_rect.y, ed_rect.right());
+        rig.overwrite_mode = true;
+        rig.input.take();
+        rig.note_user_input();
+        rig.draw();
+        let empty_row = rig.row_slice(0, ed_rect.right(), ed_rect.y);
         assert!(empty_row.contains("❯ █"), "empty_row={empty_row:?}");
     }
 
     #[test]
     fn ctrl_c_copies_without_quitting() {
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.live_backend = false;
-        app.messages = vec![crate::app::ChatMessage {
-            role: crate::app::MessageRole::Assistant,
-            timestamp: "2026-11-16 13:30:00".into(),
-            thinking: None,
-            content: "测试复制内容 Ctrl+C 不退出".into(),
-        }];
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let mut rig = UiTestRig::new();
+        rig.messages = vec![test_msg(
+            crate::app::MessageRole::Assistant,
+            "2026-11-16 13:30:00",
+            None,
+            "测试复制内容 Ctrl+C 不退出",
+        )];
+        rig.draw();
 
         // 1. Ctrl+C when nothing selected and input empty -> never quits, shows hint toast
-        handle_key_with_persistence(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-            false,
-        );
-        assert!(!app.should_quit);
-        assert!(app.active_copy_toast().is_some());
+        rig.ctrl('c');
+        assert!(!rig.should_quit);
+        assert!(rig.active_copy_toast().is_some());
 
         // 2. Ctrl+C with non-empty composer input -> copies input text without quitting or clearing
-        app.input = InputBuffer::from_text("待复制的草稿内容");
-        handle_key_with_persistence(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-            false,
-        );
-        assert!(!app.should_quit);
-        assert_eq!(app.last_copied_text.as_deref(), Some("待复制的草稿内容"));
-        assert_eq!(app.input.text, "待复制的草稿内容");
+        rig.input = InputBuffer::from_text("待复制的草稿内容");
+        rig.ctrl('c');
+        assert!(!rig.should_quit);
+        assert_eq!(rig.last_copied_text.as_deref(), Some("待复制的草稿内容"));
+        assert_eq!(rig.input.text, "待复制的草稿内容");
 
         // 3. Ctrl+C / Ctrl+Shift+C with active chat selection -> copies selected chat text without quitting
-        let target_line = app
+        let target_line = rig
             .iter_rendered_chat_lines()
             .position(|l| {
                 let txt: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
                 txt.contains("测试复制内容")
             })
             .expect("rendered chat line");
-        app.chat_selection = Some(crate::app::ChatSelection {
+        rig.chat_selection = Some(crate::app::ChatSelection {
             anchor: crate::app::TextPos {
                 line: target_line,
                 col: 0,
@@ -3664,17 +2629,14 @@ mod tests {
             },
             dragging: false,
         });
-        handle_key_with_persistence(
-            &mut app,
-            KeyEvent::new(
-                KeyCode::Char('C'),
-                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-            ),
-            false,
+        press_mod(
+            &mut rig,
+            KeyCode::Char('C'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
         );
-        assert!(!app.should_quit);
+        assert!(!rig.should_quit);
         assert!(
-            app.last_copied_text
+            rig.last_copied_text
                 .as_deref()
                 .is_some_and(|t| t.contains("测试复制内容 Ctrl+C 不退出"))
         );
@@ -3684,33 +2646,15 @@ mod tests {
     fn left_bottom_tabs_switch_between_todo_and_token_usage_and_outline_pins_latest() {
         use crate::app::{LeftBottomTab, TokenStatsTab};
         use crate::sessions::{
-            ModelTokenSummary, SessionTokenSummary, TokenBucketTotals, TokenUsageSummary,
-            today_local_ymd_str,
+            ModelTokenSummary, SessionTokenSummary, TokenUsageSummary, today_local_ymd_str,
         };
 
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.live_backend = false;
-        app.sessions = group_sessions_by_workspace(vec![
-            SessionItem {
-                id: "s-pub".into(),
-                title: "公开会话".into(),
-                preview: String::new(),
-                workspace: "/tmp/ws1".into(),
-                updated_at: "2026-11-17 12:00:00".into(),
-            },
-            SessionItem {
-                id: "s-priv".into(),
-                title: "私密项目".into(),
-                preview: String::new(),
-                workspace: "/tmp/ws1".into(),
-                updated_at: "2026-11-17 11:00:00".into(),
-            },
+        let mut rig = UiTestRig::new().with_session_items(vec![
+            sess_item("s-pub", "公开会话", "", "/tmp/ws1", "2026-11-17 12:00:00"),
+            sess_item("s-priv", "私密项目", "", "/tmp/ws1", "2026-11-17 11:00:00"),
         ]);
-        app.private_session_ids.insert("s-priv".into());
-        app.selected_session = 0;
-        app.rebuild_sidebar_tree();
+        rig.private_session_ids.insert("s-priv".into());
+        rig.rebuild_sidebar_tree();
 
         let today_ymd = today_local_ymd_str();
         let (cur_y, cur_m, _, _) = crate::sessions::now_local_ymd();
@@ -3720,482 +2664,241 @@ mod tests {
             (cur_y, cur_m - 1)
         };
         let prev_month_ymd = format!("{prev_y:04}-{prev_m:02}-15");
-        let mut daily_totals = std::collections::BTreeMap::new();
-        daily_totals.insert(prev_month_ymd, 4_200_000);
-        daily_totals.insert(today_ymd, 10_300_000);
-        app.token_usage = TokenUsageSummary {
-            all_time: TokenBucketTotals {
-                input_tokens: 56_500_000,
-                cache_read_tokens: 489_200_000,
-                output_tokens: 4_450_000,
-                step_count: 4244,
-                ..Default::default()
-            },
-            today: TokenBucketTotals {
-                input_tokens: 1_200_000,
-                cache_read_tokens: 8_800_000,
-                output_tokens: 300_000,
-                step_count: 42,
-                ..Default::default()
-            },
-            last_7d: TokenBucketTotals {
-                input_tokens: 20_000_000,
-                cache_read_tokens: 180_000_000,
-                output_tokens: 2_000_000,
-                step_count: 888,
-                ..Default::default()
-            },
-            current_session: TokenBucketTotals {
-                input_tokens: 30_000_000,
-                cache_read_tokens: 250_000_000,
-                output_tokens: 2_500_000,
-                step_count: 1500,
-                ..Default::default()
-            },
+        let daily_totals = std::collections::BTreeMap::from([
+            (prev_month_ymd, 4_200_000),
+            (today_ymd, 10_300_000),
+        ]);
+        let mk_sess_tok = |sid: &str, i, c, o, steps, ymd: &str| SessionTokenSummary {
+            session_id: sid.into(),
+            totals: tok_bucket(i, c, o, steps),
+            last_active_ymd: ymd.into(),
+        };
+        let mk_mod_tok = |m: &str, i, c, o, steps| ModelTokenSummary {
+            model: m.into(),
+            totals: tok_bucket(i, c, o, steps),
+        };
+        rig.token_usage = TokenUsageSummary {
+            all_time: tok_bucket(56_500_000, 489_200_000, 4_450_000, 4244),
+            today: tok_bucket(1_200_000, 8_800_000, 300_000, 42),
+            last_7d: tok_bucket(20_000_000, 180_000_000, 2_000_000, 888),
+            current_session: tok_bucket(30_000_000, 250_000_000, 2_500_000, 1500),
             session_count: 2,
             per_session: vec![
-                SessionTokenSummary {
-                    session_id: "s-pub".into(),
-                    totals: TokenBucketTotals {
-                        input_tokens: 30_000_000,
-                        cache_read_tokens: 250_000_000,
-                        output_tokens: 2_500_000,
-                        step_count: 1500,
-                        ..Default::default()
-                    },
-                    last_active_ymd: "2026-11-17".into(),
-                },
-                SessionTokenSummary {
-                    session_id: "s-priv".into(),
-                    totals: TokenBucketTotals {
-                        input_tokens: 26_500_000,
-                        cache_read_tokens: 239_200_000,
-                        output_tokens: 1_950_000,
-                        step_count: 2744,
-                        ..Default::default()
-                    },
-                    last_active_ymd: "2026-11-16".into(),
-                },
-                SessionTokenSummary {
-                    session_id: "s-extra-1".into(),
-                    totals: TokenBucketTotals {
-                        input_tokens: 1_000_000,
-                        cache_read_tokens: 9_000_000,
-                        output_tokens: 200_000,
-                        step_count: 50,
-                        ..Default::default()
-                    },
-                    last_active_ymd: "2026-11-15".into(),
-                },
-                SessionTokenSummary {
-                    session_id: "s-extra-2".into(),
-                    totals: TokenBucketTotals {
-                        input_tokens: 500_000,
-                        cache_read_tokens: 4_500_000,
-                        output_tokens: 100_000,
-                        step_count: 25,
-                        ..Default::default()
-                    },
-                    last_active_ymd: "2026-11-14".into(),
-                },
+                mk_sess_tok(
+                    "s-pub",
+                    30_000_000,
+                    250_000_000,
+                    2_500_000,
+                    1500,
+                    "2026-11-17",
+                ),
+                mk_sess_tok(
+                    "s-priv",
+                    26_500_000,
+                    239_200_000,
+                    1_950_000,
+                    2744,
+                    "2026-11-16",
+                ),
+                mk_sess_tok("s-extra-1", 1_000_000, 9_000_000, 200_000, 50, "2026-11-15"),
+                mk_sess_tok("s-extra-2", 500_000, 4_500_000, 100_000, 25, "2026-11-14"),
             ],
-            today_per_session: vec![SessionTokenSummary {
-                session_id: "s-pub".into(),
-                totals: TokenBucketTotals {
-                    input_tokens: 1_200_000,
-                    cache_read_tokens: 8_800_000,
-                    output_tokens: 300_000,
-                    step_count: 42,
-                    ..Default::default()
-                },
-                last_active_ymd: "2026-11-26".into(),
-            }],
+            today_per_session: vec![mk_sess_tok(
+                "s-pub",
+                1_200_000,
+                8_800_000,
+                300_000,
+                42,
+                "2026-11-26",
+            )],
             all_time_by_model: vec![
-                ModelTokenSummary {
-                    model: "Gemini 4 Neon".into(),
-                    totals: TokenBucketTotals {
-                        input_tokens: 40_000_000,
-                        cache_read_tokens: 360_000_000,
-                        output_tokens: 3_000_000,
-                        step_count: 3000,
-                        ..Default::default()
-                    },
-                },
-                ModelTokenSummary {
-                    model: "Gemini 4 Hydrogen".into(),
-                    totals: TokenBucketTotals {
-                        input_tokens: 16_500_000,
-                        cache_read_tokens: 129_200_000,
-                        output_tokens: 1_450_000,
-                        step_count: 1244,
-                        ..Default::default()
-                    },
-                },
+                mk_mod_tok("Gemini 4 Neon", 40_000_000, 360_000_000, 3_000_000, 3000),
+                mk_mod_tok(
+                    "Gemini 4 Hydrogen",
+                    16_500_000,
+                    129_200_000,
+                    1_450_000,
+                    1244,
+                ),
             ],
-            today_by_model: vec![ModelTokenSummary {
-                model: "Gemini 4 Neon".into(),
-                totals: TokenBucketTotals {
-                    input_tokens: 1_200_000,
-                    cache_read_tokens: 8_800_000,
-                    output_tokens: 300_000,
-                    step_count: 42,
-                    ..Default::default()
-                },
-            }],
-            current_session_by_model: vec![ModelTokenSummary {
-                model: "Gemini 4 Neon".into(),
-                totals: TokenBucketTotals {
-                    input_tokens: 30_000_000,
-                    cache_read_tokens: 250_000_000,
-                    output_tokens: 2_500_000,
-                    step_count: 1500,
-                    ..Default::default()
-                },
-            }],
+            today_by_model: vec![mk_mod_tok(
+                "Gemini 4 Neon",
+                1_200_000,
+                8_800_000,
+                300_000,
+                42,
+            )],
+            current_session_by_model: vec![mk_mod_tok(
+                "Gemini 4 Neon",
+                30_000_000,
+                250_000_000,
+                2_500_000,
+                1500,
+            )],
             daily_totals,
         };
 
-        // Populate 40 summarized conversation turns to verify bottom-pinned outline below TokenStats
-        app.messages = (1..=40)
+        rig.messages = (1..=40)
             .flat_map(|i| {
                 [
-                    crate::app::ChatMessage {
-                        role: crate::app::MessageRole::User,
-                        timestamp: format!("2026-11-17 10:{:02}:00", i % 60),
-                        thinking: None,
-                        content: "评估一下吧".into(),
-                    },
-                    crate::app::ChatMessage {
-                        role: crate::app::MessageRole::Assistant,
-                        timestamp: format!("2026-11-17 10:{:02}:10", i % 60),
-                        thinking: None,
-                        content: format!("### 议题第{i}号方案\n\n详情如下。"),
-                    },
+                    test_msg(
+                        MessageRole::User,
+                        &format!("2026-11-17 10:{:02}:00", i % 60),
+                        None,
+                        "评估一下吧",
+                    ),
+                    test_msg(
+                        MessageRole::Assistant,
+                        &format!("2026-11-17 10:{:02}:10", i % 60),
+                        None,
+                        &format!("### 议题第{i}号方案\n\n详情如下。"),
+                    ),
                 ]
             })
             .collect();
-        app.chat_cache.key = None;
+        rig.chat_cache.key = None;
 
-        // 1. Left-bottom starts on TODO and shows only `TODO` and `汇率`;
-        //    Right-top standalone `Token统计` starts on `热力` (GitHub contribution grid)
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        assert_eq!(app.left_bottom_tab, LeftBottomTab::Todo);
-        assert_eq!(app.token_stats_tab, TokenStatsTab::Heatmap);
-        let tab_border_y = app.hits.left_bottom_todo_tab.expect("todo tab rect").y;
-        let tab_border = row_line(terminal.backend().buffer(), tab_border_y, 38);
-        assert!(tab_border.contains("TODO"), "border={tab_border}");
-        assert!(tab_border.contains("汇率"), "border={tab_border}");
-        assert!(!tab_border.contains("Token记录"), "border={tab_border}");
-
-        let stats_panel = app
-            .hits
-            .token_stats_panel_rect
-            .expect("token_stats_panel_rect");
-        let stats_hdr = row_line(
-            terminal.backend().buffer(),
-            stats_panel.y,
-            stats_panel.right(),
+        rig.draw();
+        assert_eq!(
+            (rig.left_bottom_tab, rig.token_stats_tab),
+            (LeftBottomTab::Todo, TokenStatsTab::Heatmap)
         );
+        let tab_border_y = rig
+            .rect_for(UiHitAction::LeftBottomTab(LeftBottomTab::Todo))
+            .y;
+        let tab_border = rig.row_slice(0, 38, tab_border_y);
         assert!(
-            stats_hdr.contains("热力")
-                && stats_hdr.contains("当前")
-                && stats_hdr.contains("今日")
-                && stats_hdr.contains("总计")
-                && stats_hdr.contains("Token统计"),
-            "stats_hdr={stats_hdr}"
+            tab_border.contains("TODO")
+                && tab_border.contains("汇率")
+                && !tab_border.contains("Token记录")
         );
-        let heatmap_body: String = (stats_panel.y + 1..stats_panel.bottom().saturating_sub(1))
-            .map(|y| row_line(terminal.backend().buffer(), y, stats_panel.right()))
-            .collect::<Vec<_>>()
-            .join("\n");
+
+        let stats_panel = rig.panel(PanelZone::TokenStatsPanel);
+        let stats_hdr = rig.row_slice(0, stats_panel.right(), stats_panel.y);
+        for k in ["热力", "当前", "今日", "总计", "Token统计"] {
+            assert!(stats_hdr.contains(k), "stats_hdr={stats_hdr}");
+        }
+        let heatmap_body = rig.panel_body_text(PanelZone::TokenStatsPanel);
         let cur_ym_label = format!("{cur_y:04}年{cur_m:02}月");
         let prev_ym_label = format!("{prev_y:04}年{prev_m:02}月");
         assert!(
-            heatmap_body.contains("一  二  三  四  五  六  日"),
-            "heatmap={heatmap_body}"
+            heatmap_body.contains("一  二  三  四  五  六  日")
+                && heatmap_body.contains("■")
+                && heatmap_body.contains(&cur_ym_label)
         );
-        assert!(heatmap_body.contains("■"), "heatmap={heatmap_body}");
+        for gone in ["少", "峰值", "累计"] {
+            assert!(!heatmap_body.contains(gone), "heatmap={heatmap_body}");
+        }
+
+        rig.click_action(UiHitAction::HeatmapPrevMonth);
+        rig.draw();
         assert!(
-            heatmap_body.contains(&cur_ym_label),
-            "heatmap={heatmap_body}"
-        );
-        assert!(
-            !heatmap_body.contains("少"),
-            "legend must be removed: {heatmap_body}"
-        );
-        assert!(
-            !heatmap_body.contains("峰值"),
-            "peak must be removed: {heatmap_body}"
-        );
-        assert!(
-            !heatmap_body.contains("累计"),
-            "cumulative must be removed: {heatmap_body}"
+            rig.panel_body_text(PanelZone::TokenStatsPanel)
+                .contains(&prev_ym_label)
         );
 
-        // Clicking `[ ◂ ]` switches to the earliest recorded month and clamps there; `[ ▸ ]` returns
-        let prev_btn = app
-            .hits
-            .heatmap_prev_month_btn
-            .expect("heatmap_prev_month_btn");
-        let next_btn = app
-            .hits
-            .heatmap_next_month_btn
-            .expect("heatmap_next_month_btn");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: prev_btn.x + 1,
-                row: prev_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let prev_body: String = (stats_panel.y + 1..stats_panel.bottom().saturating_sub(1))
-            .map(|y| row_line(terminal.backend().buffer(), y, stats_panel.right()))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(prev_body.contains(&prev_ym_label), "prev_body={prev_body}");
-
-        // Clicking prev again stays clamped at earliest recorded month and shows clear boundary feedback
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: prev_btn.x + 1,
-                row: prev_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.heatmap_month, Some((prev_y, prev_m)));
+        rig.click_action(UiHitAction::HeatmapPrevMonth);
+        assert_eq!(rig.heatmap_month, Some((prev_y, prev_m)));
         assert!(
-            app.active_copy_toast()
+            rig.active_copy_toast()
                 .is_some_and(|t| t.contains("已是最早有记录的月份"))
         );
 
-        // Clicking next returns to current month; clicking next again shows latest-month boundary feedback
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: next_btn.x + 1,
-                row: next_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.heatmap_month, Some((cur_y, cur_m)));
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: next_btn.x + 1,
-                row: next_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+        rig.click_action(UiHitAction::HeatmapNextMonth);
+        assert_eq!(rig.heatmap_month, Some((cur_y, cur_m)));
+        rig.click_action(UiHitAction::HeatmapNextMonth);
         assert!(
-            app.active_copy_toast()
+            rig.active_copy_toast()
                 .is_some_and(|t| t.contains("已是当前最新月份"))
         );
 
-        // Latest turn summarized cleanly and shown at bottom of outline
-        assert!(app.auto_follow_outline);
-        assert!(app.outline_scroll > 0);
-        let ol_rect = app.hits.outline_inner.expect("outline_inner");
-        let ol_rows: Vec<String> = (ol_rect.y..ol_rect.bottom())
-            .map(|y| row_line(terminal.backend().buffer(), y, ol_rect.right()))
-            .collect();
+        assert!(rig.auto_follow_outline && rig.outline_scroll > 0);
         assert!(
-            ol_rows.iter().any(|r| r.contains("议题第40号方案")),
-            "expected summarized latest turn in outline: {ol_rows:?}"
+            rig.panel_text(PanelZone::OutlineInner)
+                .contains("议题第40号方案")
         );
 
-        // Scrolling outline up disables auto-follow; submitting a new message re-pins to bottom
-        app.scroll_outline_up(2);
-        assert!(!app.auto_follow_outline);
-        app.input = InputBuffer::from_text("新提问测试");
-        app.submit_input_with_persistence(false);
-        assert!(app.auto_follow_outline);
+        rig.scroll_outline(-2, 0);
+        assert!(!rig.auto_follow_outline);
+        rig.submit_cmd("新提问测试");
+        assert!(rig.auto_follow_outline);
 
-        // Keyboard Tab must NOT switch left-bottom tab
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Tab), false);
-        assert_eq!(app.left_bottom_tab, LeftBottomTab::Todo);
+        rig.press_key(KeyCode::Tab);
+        assert_eq!(rig.left_bottom_tab, LeftBottomTab::Todo);
 
-        // 2. Click `当前`, `今日`, and `总计` tabs in right-top `Token统计` panel
-        let cur_tab_rect = app
-            .hits
-            .token_stats_tab_btns
-            .iter()
-            .find(|(_, t)| *t == TokenStatsTab::CurrentSession)
-            .map(|(r, _)| *r)
-            .expect("current tab rect");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: cur_tab_rect.x + 1,
-                row: cur_tab_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.token_stats_tab, TokenStatsTab::CurrentSession);
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let cur_body: String = (stats_panel.y + 1..stats_panel.bottom().saturating_sub(1))
-            .map(|y| row_line(terminal.backend().buffer(), y, stats_panel.right()))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(cur_body.contains("2.83亿"), "cur_body={cur_body}");
-        assert!(cur_body.contains("模型消耗"), "cur_body={cur_body}");
-        assert!(cur_body.contains("Gemini 4 Neon"), "cur_body={cur_body}");
-
-        let today_tab_rect = app
-            .hits
-            .token_stats_tab_btns
-            .iter()
-            .find(|(_, t)| *t == TokenStatsTab::Today)
-            .map(|(r, _)| *r)
-            .expect("today tab rect");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: today_tab_rect.x + 1,
-                row: today_tab_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.token_stats_tab, TokenStatsTab::Today);
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let today_body: String = (stats_panel.y + 1..stats_panel.bottom().saturating_sub(1))
-            .map(|y| row_line(terminal.backend().buffer(), y, stats_panel.right()))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(today_body.contains("1030万"), "today_body={today_body}");
-        assert!(today_body.contains("模型消耗"), "today_body={today_body}");
-        assert!(today_body.contains("会话排行"), "today_body={today_body}");
-
-        let all_tab_rect = app
-            .hits
-            .token_stats_tab_btns
-            .iter()
-            .find(|(_, t)| *t == TokenStatsTab::AllTime)
-            .map(|(r, _)| *r)
-            .expect("all time tab rect");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: all_tab_rect.x + 1,
-                row: all_tab_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.token_stats_tab, TokenStatsTab::AllTime);
-
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let buf = terminal.backend().buffer();
-        let body_lines: Vec<String> = (stats_panel.y + 1..stats_panel.bottom().saturating_sub(1))
-            .map(|y| row_line(buf, y, stats_panel.right()))
-            .collect();
-        let body_joined = body_lines.join("\n");
-        assert!(body_joined.contains("总计"), "body={body_joined}");
-        assert!(body_joined.contains("5.50亿"), "body={body_joined}");
-        assert!(body_joined.contains("$206.42"), "body={body_joined}");
-        assert!(body_joined.contains("¥1379"), "body={body_joined}");
-        assert!(body_joined.contains("缓90%"), "body={body_joined}");
-        assert!(body_joined.contains("模型消耗"), "body={body_joined}");
-        assert!(body_joined.contains("Gemini 4 Neon"), "body={body_joined}");
-        assert!(!body_joined.contains("Token"), "body={body_joined}");
-
-        // Scroll down reveals ranked sessions with private title masked (`****`)
-        assert!(app.token_usage_max_scroll > 0);
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::ScrollDown,
-                column: stats_panel.x + 3,
-                row: stats_panel.y + 2,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(app.token_usage_scroll > 0);
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let scrolled_joined: String = (stats_panel.y + 1..stats_panel.bottom().saturating_sub(1))
-            .map(|y| row_line(terminal.backend().buffer(), y, stats_panel.right()))
-            .collect::<Vec<_>>()
-            .join("\n");
+        rig.click_action(UiHitAction::TokenStatsTab(TokenStatsTab::CurrentSession));
+        rig.draw();
+        let cur_body = rig.panel_body_text(PanelZone::TokenStatsPanel);
         assert!(
-            scrolled_joined.contains("公开会话"),
-            "scrolled={scrolled_joined}"
-        );
-        assert!(
-            scrolled_joined.contains("****"),
-            "private session must be masked: {scrolled_joined}"
-        );
-        assert!(
-            !scrolled_joined.contains("私密项目"),
-            "private session leaked: {scrolled_joined}"
+            cur_body.contains("2.83亿")
+                && cur_body.contains("模型消耗")
+                && cur_body.contains("Gemini 4 Neon")
         );
 
-        // 3. Click `TODO` tab -> switches cleanly back
-        let todo_tab = app.hits.left_bottom_todo_tab.expect("todo tab rect");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: todo_tab.x + 2,
-                row: todo_tab.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
+        rig.click_action(UiHitAction::TokenStatsTab(TokenStatsTab::Today));
+        rig.draw();
+        let today_body = rig.panel_body_text(PanelZone::TokenStatsPanel);
+        assert!(
+            today_body.contains("1030万")
+                && today_body.contains("模型消耗")
+                && today_body.contains("会话排行")
         );
-        assert_eq!(app.left_bottom_tab, LeftBottomTab::Todo);
+
+        rig.click_action(UiHitAction::TokenStatsTab(TokenStatsTab::AllTime));
+        rig.draw();
+        let body_joined = rig.panel_body_text(PanelZone::TokenStatsPanel);
+        for k in [
+            "5.50亿",
+            "$206.42",
+            "¥1379",
+            "缓90%",
+            "模型消耗",
+            "Gemini 4 Neon",
+        ] {
+            assert!(body_joined.contains(k), "missing {k}: {body_joined}");
+        }
+        assert!(!body_joined.contains("Token"));
+
+        assert!(rig.token_usage_max_scroll > 0);
+        rig.scroll_at(false, stats_panel.x + 3, stats_panel.y + 2);
+        assert!(rig.token_usage_scroll > 0);
+        rig.draw();
+        let scrolled_joined = rig.panel_body_text(PanelZone::TokenStatsPanel);
+        assert!(
+            scrolled_joined.contains("公开会话")
+                && scrolled_joined.contains("****")
+                && !scrolled_joined.contains("私密项目")
+        );
+
+        rig.click_action(UiHitAction::LeftBottomTab(LeftBottomTab::Todo));
+        assert_eq!(rig.left_bottom_tab, LeftBottomTab::Todo);
     }
 
     #[test]
     fn slash_command_sync_live_autocomplete_subargs_and_agy_passthrough_work() {
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.live_backend = false;
-        app.demo_anim = false;
-        app.transcript_pending = false;
-        app.local_pending_reply = None;
-        app.messages.clear();
-        app.installed_skills = vec![crate::sessions::InstalledSkillInfo {
+        let mut rig = UiTestRig::new();
+        rig.local_pending_reply = None;
+        rig.messages.clear();
+        rig.installed_skills = vec![crate::sessions::InstalledSkillInfo {
             name: "story-studio".into(),
             description: "历史与真实人物故事中文内容制作".into(),
         }];
 
-        let type_str = |app: &mut App, s: &str| {
-            for ch in s.chars() {
-                handle_key_with_persistence(app, KeyEvent::from(KeyCode::Char(ch)), false);
-            }
-        };
+        let type_str = |a: &mut App, s: &str| type_chars(a, s);
 
         // 1. Typing `/` opens floating popup strictly above composer without disturbing status row y = 39
-        type_str(&mut app, "/");
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let comp_rect = app.hits.composer_rect.expect("composer rect");
-        let popup_rect = app.hits.slash_popup_area.expect("slash popup rect");
+        type_str(&mut rig, "/");
+        rig.draw();
+        let comp_rect = rig.panel(PanelZone::Composer);
+        let popup_rect = rig.panel(PanelZone::SlashPopup);
         assert!(
             popup_rect.bottom() <= comp_rect.y,
             "popup must anchor above composer: popup={popup_rect:?} comp={comp_rect:?}"
         );
-        let status_row: String = (0..160u16)
-            .map(|x| terminal.backend().buffer()[(x, 39)].symbol())
-            .collect();
+        let status_row: String = (0..160u16).map(|x| rig.buf()[(x, 39)].symbol()).collect();
         assert!(!status_row.contains("Token"), "status_row={status_row}");
 
-        let all_count = match app.slash_popup_state() {
+        let all_count = match rig.slash_popup_state() {
             crate::app::SlashPopupState::CandidateList { items, is_subarg } => {
                 assert!(!is_subarg);
                 items.len()
@@ -4204,14 +2907,14 @@ mod tests {
         };
 
         // 2. Typing letters (`c`, then `o`) progressively narrows candidates (`/compact`, `/config`, ...)
-        type_str(&mut app, "c");
-        let c_items = match app.slash_popup_state() {
+        type_str(&mut rig, "c");
+        let c_items = match rig.slash_popup_state() {
             crate::app::SlashPopupState::CandidateList { items, .. } => items,
             other => panic!("expected /c CandidateList, got {other:?}"),
         };
         assert!(c_items.len() < all_count && c_items.len() >= 2);
-        type_str(&mut app, "o");
-        let co_items = match app.slash_popup_state() {
+        type_str(&mut rig, "o");
+        let co_items = match rig.slash_popup_state() {
             crate::app::SlashPopupState::CandidateList { items, .. } => items,
             other => panic!("expected /co CandidateList, got {other:?}"),
         };
@@ -4219,25 +2922,25 @@ mod tests {
         assert!(co_items.iter().any(|i| i.display_cmd == "/compact"));
 
         // 3. Down/Up steps highlight; Esc dismisses popup instead of ConfirmQuit; typing re-opens
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Down), false);
-        assert_eq!(app.slash_selected, 1);
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Esc), false);
-        assert!(matches!(app.modal, ModalState::None));
+        rig.press_key(KeyCode::Down);
+        assert_eq!(rig.slash_selected, 1);
+        rig.press_key(KeyCode::Esc);
+        assert!(matches!(rig.modal, ModalState::None));
         assert!(matches!(
-            app.slash_popup_state(),
+            rig.slash_popup_state(),
             crate::app::SlashPopupState::Hidden
         ));
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Backspace), false);
+        rig.press_key(KeyCode::Backspace);
         assert!(matches!(
-            app.slash_popup_state(),
+            rig.slash_popup_state(),
             crate::app::SlashPopupState::CandidateList { .. }
         ));
 
         // 4. `/mode` + Tab fills `/mode ` and adapts sub-arg options (`/mode auto`, `/mode plan`)
-        app.input.take();
-        app.on_composer_text_edited();
-        type_str(&mut app, "/mo");
-        let mo_items = match app.slash_popup_state() {
+        rig.input.take();
+        rig.on_composer_text_edited();
+        type_str(&mut rig, "/mo");
+        let mo_items = match rig.slash_popup_state() {
             crate::app::SlashPopupState::CandidateList { items, .. } => items,
             other => panic!("expected /mo CandidateList, got {other:?}"),
         };
@@ -4245,10 +2948,10 @@ mod tests {
             .iter()
             .position(|i| i.display_cmd == "/mode")
             .expect("/mode present");
-        app.slash_selected = mode_idx;
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Tab), false);
-        assert_eq!(app.input.text, "/mode ");
-        let sub_items = match app.slash_popup_state() {
+        rig.slash_selected = mode_idx;
+        rig.press_key(KeyCode::Tab);
+        assert_eq!(rig.input.text, "/mode ");
+        let sub_items = match rig.slash_popup_state() {
             crate::app::SlashPopupState::CandidateList { items, is_subarg } => {
                 assert!(is_subarg);
                 items
@@ -4259,61 +2962,47 @@ mod tests {
             .iter()
             .position(|i| i.fill_text == "/mode plan")
             .expect("/mode plan present");
-        app.slash_selected = plan_idx;
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
-        assert_eq!(app.exec_mode, crate::sessions::ExecutionMode::Plan);
+        rig.slash_selected = plan_idx;
+        rig.press_key(KeyCode::Enter);
+        assert_eq!(rig.exec_mode, crate::sessions::ExecutionMode::Plan);
 
         // 5. `/tok` + Enter completes & executes `/tokens` -> switches right-top `Token统计` tab to AllTime
-        type_str(&mut app, "/tok");
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
-        assert_eq!(app.token_stats_tab, crate::app::TokenStatsTab::AllTime);
+        type_str(&mut rig, "/tok");
+        rig.press_key(KeyCode::Enter);
+        assert_eq!(rig.token_stats_tab, crate::app::TokenStatsTab::AllTime);
 
         // 6. `/compact` + Enter passes through to `agy` turn pipeline (NOT `"未知命令"`)
-        let before_len = app.messages.len();
-        type_str(&mut app, "/compact");
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
-        assert_eq!(app.messages.len(), before_len + 1);
-        let compact_msg = app.messages.last().unwrap();
+        let before_len = rig.messages.len();
+        type_str(&mut rig, "/compact");
+        rig.press_key(KeyCode::Enter);
+        assert_eq!(rig.messages.len(), before_len + 1);
+        let compact_msg = rig.messages.last().unwrap();
         assert_eq!(compact_msg.role, crate::app::MessageRole::User);
         assert_eq!(compact_msg.content, "/compact");
-        assert!(app.is_waiting_response());
-        app.local_pending_reply = None;
+        assert!(rig.is_waiting_response());
+        rig.local_pending_reply = None;
 
         // 7. Installed skill `/story-studio` shows up on `/sto`, Tabs cleanly, and forwards prompt
-        type_str(&mut app, "/sto");
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Tab), false);
-        assert_eq!(app.input.text, "/story-studio ");
+        type_str(&mut rig, "/sto");
+        rig.press_key(KeyCode::Tab);
+        assert_eq!(rig.input.text, "/story-studio ");
         assert!(matches!(
-            app.slash_popup_state(),
+            rig.slash_popup_state(),
             crate::app::SlashPopupState::UsageHint { .. }
         ));
-        type_str(&mut app, "人物传记");
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
-        let skill_msg = app.messages.last().unwrap();
+        type_str(&mut rig, "人物传记");
+        rig.press_key(KeyCode::Enter);
+        let skill_msg = rig.messages.last().unwrap();
         assert_eq!(skill_msg.role, crate::app::MessageRole::User);
         assert_eq!(skill_msg.content, "/story-studio 人物传记");
-        app.local_pending_reply = None;
+        rig.local_pending_reply = None;
 
         // 8. Left-clicking a suggestion row triggers it (`/theme` -> opens Settings Theme tab)
-        type_str(&mut app, "/theme");
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let (row_rect, _) = *app
-            .hits
-            .slash_suggestion_rows
-            .first()
-            .expect("slash suggestion row hit rect");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: row_rect.x + 2,
-                row: row_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+        type_str(&mut rig, "/theme");
+        rig.draw();
+        rig.click_action(UiHitAction::SlashSuggestion(0));
         assert!(matches!(
-            app.modal,
+            rig.modal,
             ModalState::Settings {
                 tab: crate::app::SettingsTab::Theme,
                 ..
@@ -4323,164 +3012,60 @@ mod tests {
 
     #[test]
     fn quick_tools_panel_renders_cny_100_fx_rates_and_refreshes() {
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.live_backend = false;
-        app.demo_anim = false;
-        app.transcript_pending = false;
+        let mut rig = UiTestRig::new();
+        rig.draw();
+        rig.click_action(UiHitAction::LeftBottomTab(LeftBottomTab::FxRates));
+        assert_eq!(rig.left_bottom_tab, LeftBottomTab::FxRates);
 
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let fx_tab = app
-            .hits
-            .left_bottom_fx_tab
-            .expect("left_bottom_fx_tab hit rect");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: fx_tab.x + 1,
-                row: fx_tab.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.left_bottom_tab, LeftBottomTab::FxRates);
-
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let qt_area = app.hits.todo_panel_rect.expect("todo_panel_rect hit rect");
-        let buf = terminal.backend().buffer();
-        let read_qt_row = |y: u16| -> String {
-            let mut s = String::new();
-            let mut skip = false;
-            for col in qt_area.x..qt_area.right() {
-                if skip {
-                    skip = false;
-                    continue;
-                }
-                let sym = buf[(col, y)].symbol();
-                s.push_str(sym);
-                if unicode_width::UnicodeWidthStr::width(sym) > 1 {
-                    skip = true;
-                }
-            }
-            s
-        };
-        let panel_text: String = (qt_area.y..qt_area.bottom())
-            .map(read_qt_row)
-            .collect::<Vec<_>>()
-            .join("\n");
-
+        rig.draw();
+        let panel_text = rig.panel_text(PanelZone::TodoPanel);
         for expected in [
             "汇率", "¥100", "[⇄ ]", "[↻]", "US $", "14.97", "JP ¥", "2,390", "AU $", "22.22",
             "TR ₺", "751.9", "AR $", "23,201",
         ] {
-            assert!(
-                panel_text.contains(expected),
-                "missing '{expected}' in FX tab panel:\n{panel_text}"
-            );
+            assert!(panel_text.contains(expected), "missing '{expected}'");
         }
-
-        // Interior FX rows must contain ZERO Chinese characters (only country abbr, currency symbol & rate)
-        let interior_fx: String = (qt_area.y + 1..qt_area.bottom().saturating_sub(1))
-            .map(read_qt_row)
-            .collect::<Vec<_>>()
-            .join("\n");
+        let interior_fx = rig.panel_body_text(PanelZone::TodoPanel);
         assert!(
             !interior_fx
                 .chars()
-                .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
-            "FX panel interior must not contain Chinese characters:\n{interior_fx}"
+                .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
         );
 
-        // Clicking `[⇄ ]` flips to 100 foreign currency -> CNY(¥) mode with zero Chinese inside
-        let inv_btn = app.hits.fx_invert_btn.expect("fx_invert_btn hit rect");
+        let inv_btn = rig.rect_for(UiHitAction::FxInvert);
         assert_eq!(inv_btn.width, 4);
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: inv_btn.x + 1,
-                row: inv_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(app.fx_inverted);
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let inv_buf = terminal.backend().buffer();
-        let inv_interior: String = (qt_area.y + 1..qt_area.bottom().saturating_sub(1))
-            .map(|y| {
-                let mut s = String::new();
-                for col in qt_area.x..qt_area.right() {
-                    s.push_str(inv_buf[(col, y)].symbol());
-                }
-                s
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        rig.click_action(UiHitAction::FxInvert);
+        assert!(rig.fx_inverted);
+        rig.draw();
+        let inv_interior = rig.panel_body_text(PanelZone::TodoPanel);
         for expected in [
             "100=¥", "[⇄ ]", "[↻]", "¥667.9", "¥4.18", "¥450.1", "¥13.30", "¥0.431",
         ] {
-            assert!(
-                inv_interior.contains(expected),
-                "missing inverted '{expected}':\n{inv_interior}"
-            );
+            assert!(inv_interior.contains(expected), "missing '{expected}'");
         }
         assert!(
             !inv_interior
                 .chars()
-                .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
-            "inverted FX interior must not contain Chinese characters:\n{inv_interior}"
+                .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
         );
 
-        // Clicking `[⇄ ]` again toggles cleanly back to CNY ¥100 base mode
-        let inv_btn2 = app.hits.fx_invert_btn.expect("fx_invert_btn hit rect 2");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: inv_btn2.x + 1,
-                row: inv_btn2.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(!app.fx_inverted);
+        rig.click_action(UiHitAction::FxInvert);
+        assert!(!rig.fx_inverted);
 
-        // Clicking `[↻]` in non-live test mode never performs network I/O and surfaces clean refresh toast
-        let btn = app.hits.fx_refresh_btn.expect("fx_refresh_btn hit rect");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: btn.x + 1,
-                row: btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        let toast_msg = app
-            .copy_toast
-            .as_ref()
-            .map(|(_, s)| s.as_str())
-            .unwrap_or("");
+        rig.click_action(UiHitAction::FxRefresh);
         assert!(
-            toast_msg.contains("已刷新 ¥100 基准汇率"),
-            "toast={toast_msg}"
+            rig.active_copy_toast()
+                .is_some_and(|t| t.contains("已刷新 ¥100 基准汇率"))
         );
     }
 
     #[test]
     fn slash_update_and_settings_agy_update_button_work_end_to_end() {
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.live_backend = false;
+        let mut rig = UiTestRig::new();
 
         // 1. `/upd` surfaces `/update` in autocomplete popup
-        app.input = InputBuffer::from_text("/upd");
-        match app.slash_popup_state() {
+        rig.input = InputBuffer::from_text("/upd");
+        match rig.slash_popup_state() {
             crate::app::SlashPopupState::CandidateList { items, .. } => {
                 assert!(
                     items.iter().any(|it| it.display_cmd == "/update"),
@@ -4489,60 +3074,23 @@ mod tests {
             }
             other => panic!("expected CandidateList, got {other:?}"),
         }
-        app.input = InputBuffer::default();
-
-        let read_row =
-            |buf: &ratatui::buffer::Buffer, y: u16, x_start: u16, x_end: u16| -> String {
-                let mut s = String::new();
-                let mut skip_next = false;
-                for x in x_start..x_end {
-                    if skip_next {
-                        skip_next = false;
-                        continue;
-                    }
-                    let sym = buf[(x, y)].symbol();
-                    s.push_str(sym);
-                    if unicode_width::UnicodeWidthStr::width(sym) > 1 {
-                        skip_next = true;
-                    }
-                }
-                s
-            };
+        rig.input = InputBuffer::default();
 
         // 2. Settings modal displays local `agy v1.5.13` badge and clickable `[↻ 更新]` button across tabs
-        app.open_settings_modal();
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("settings modal draw");
-        let picker = app.hits.center_modal_area.expect("center_modal_area");
+        rig.open_settings_modal();
+        rig.draw();
+        let picker = rig.panel(PanelZone::CenterModal);
         assert_eq!(picker.width, 82);
-        let tab_row = read_row(
-            terminal.backend().buffer(),
-            picker.y + 1,
-            picker.x,
-            picker.right(),
-        );
+        let tab_row = rig.row_slice(picker.x, picker.right(), picker.y + 1);
         assert!(
             tab_row.contains("agy v1.5.13") && tab_row.contains("[↻ 更新]"),
             "expected agy version + update button in settings tab row: {tab_row}"
         );
-        let update_btn = app
-            .hits
-            .settings_update_agy_btn
-            .expect("settings_update_agy_btn hit zone");
+        let update_btn = rig.rect_for(UiHitAction::SettingsUpdateAgy);
 
         // 3. Clicking `[↻ 更新]` in offline test mode triggers deterministic update check feedback
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: update_btn.x + 1,
-                row: update_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        let toast_msg = app
+        rig.click_at(update_btn.x + 1, update_btn.y);
+        let toast_msg = rig
             .copy_toast
             .as_ref()
             .map(|(_, s)| s.as_str())
@@ -4553,22 +3101,15 @@ mod tests {
         );
 
         // 4. In-flight state renders `[↻ 更新中]` and outcome updates version + appends System report
-        app.agy_update_in_flight = true;
-        terminal
-            .draw(|frame| ui::render(frame, &mut app))
-            .expect("settings modal in-flight draw");
-        let busy_row = read_row(
-            terminal.backend().buffer(),
-            picker.y + 1,
-            picker.x,
-            picker.right(),
-        );
+        rig.agy_update_in_flight = true;
+        rig.draw();
+        let busy_row = rig.row_slice(picker.x, picker.right(), picker.y + 1);
         assert!(
             busy_row.contains("[↻ 更新中]"),
             "expected in-flight label: {busy_row}"
         );
 
-        app.apply_agy_update_outcome(crate::sessions::AgyUpdateOutcome {
+        rig.apply_agy_update_outcome(crate::sessions::AgyUpdateOutcome {
             ok: true,
             old_version: Some("1.5.13".into()),
             new_version: Some("1.5.14".into()),
@@ -4576,29 +3117,22 @@ mod tests {
             toast_text: " ✓ agy 已更新至 v1.5.14（同步 27 款模型） ".into(),
             detail_message: "**`agy CLI` 更新结果**：已从 `v1.5.13` 升级至 **`v1.5.14`**".into(),
         });
-        assert!(!app.agy_update_in_flight);
-        assert_eq!(app.agy_version.as_deref(), Some("1.5.14"));
-        assert!(app.messages.last().is_some_and(
+        assert!(!rig.agy_update_in_flight);
+        assert_eq!(rig.agy_version.as_deref(), Some("1.5.14"));
+        assert!(rig.messages.last().is_some_and(
             |m| m.role == crate::app::MessageRole::System && m.content.contains("v1.5.14")
         ));
     }
 
     #[test]
     fn settings_fixed_model_size_short_title_and_no_wheel_model_switch() {
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.live_backend = false;
+        let mut rig = UiTestRig::new();
 
         // Open Settings across all 4 tabs and assert identical modal dimensions + `" 设置 "` title
-        app.open_settings_tab(SettingsTab::Model);
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let model_area = app.hits.center_modal_area.expect("model settings area");
-        let title_row = row_line(
-            terminal.backend().buffer(),
-            model_area.y,
-            model_area.right(),
-        );
+        rig.open_settings_tab(SettingsTab::Model);
+        rig.draw();
+        let model_area = rig.panel(PanelZone::CenterModal);
+        let title_row = rig.row_slice(0, model_area.right(), model_area.y);
         assert!(title_row.contains(" 设置 "), "title={title_row}");
         assert!(
             !title_row.contains("字体 / Claude 主题"),
@@ -4606,9 +3140,9 @@ mod tests {
         );
 
         for tab in [SettingsTab::Font, SettingsTab::Theme, SettingsTab::Help] {
-            app.switch_settings_tab(tab);
-            terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-            let cur_area = app.hits.center_modal_area.expect("settings area");
+            rig.switch_settings_tab(tab);
+            rig.draw();
+            let cur_area = rig.panel(PanelZone::CenterModal);
             assert_eq!(
                 (cur_area.width, cur_area.height),
                 (model_area.width, model_area.height),
@@ -4617,24 +3151,23 @@ mod tests {
         }
 
         // Mouse wheel inside SettingsTab::Model must NOT change family_idx
-        app.switch_settings_tab(SettingsTab::Model);
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let before_idx = match &app.modal {
+        rig.switch_settings_tab(SettingsTab::Model);
+        rig.draw();
+        let before_idx = match &rig.modal {
             ModalState::Settings { family_idx, .. } => *family_idx,
             _ => panic!("expected Settings modal"),
         };
         for kind in [MouseEventKind::ScrollDown, MouseEventKind::ScrollUp] {
-            handle_mouse_with_persistence(
-                &mut app,
+            handle_mouse(
+                &mut rig,
                 MouseEvent {
                     kind,
                     column: model_area.x + 10,
                     row: model_area.y + 4,
                     modifiers: KeyModifiers::NONE,
                 },
-                false,
             );
-            let cur_idx = match &app.modal {
+            let cur_idx = match &rig.modal {
                 ModalState::Settings { family_idx, .. } => *family_idx,
                 _ => panic!("expected Settings modal"),
             };
@@ -4642,14 +3175,14 @@ mod tests {
         }
 
         // Top-right `[ CLI ]`, `[−]`, `[□ ]`, `[×]` and bottom-right `[ ⚙ ]` ordering and colors
-        app.close_modal();
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let header_buf = terminal.backend().buffer();
-        let cli_btn = app.hits.cli_btn.expect("cli_btn");
-        let min_btn = app.hits.minimize_btn.expect("minimize_btn");
-        let max_btn = app.hits.maximize_btn.expect("maximize_btn");
-        let quit_btn = app.hits.quit_btn.expect("quit_btn");
-        let settings_btn = app.hits.settings_btn.expect("settings_btn");
+        rig.close_modal();
+        rig.draw();
+        let header_buf = rig.buf();
+        let cli_btn = rig.rect_for(UiHitAction::OpenCli);
+        let min_btn = rig.rect_for(UiHitAction::WindowMinimize);
+        let max_btn = rig.rect_for(UiHitAction::WindowToggleMaximize);
+        let quit_btn = rig.rect_for(UiHitAction::OpenQuitConfirm);
+        let settings_btn = rig.rect_for(UiHitAction::OpenSettings);
         assert!(
             cli_btn.x < min_btn.x
                 && min_btn.x < max_btn.x
@@ -4674,17 +3207,8 @@ mod tests {
         );
 
         // Clicking `[ CLI ]` opens current session in default terminal (offline check with persist=false)
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: cli_btn.x + 2,
-                row: cli_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        let cli_toast = app
+        rig.click_at(cli_btn.x + 2, cli_btn.y);
+        let cli_toast = rig
             .copy_toast
             .as_ref()
             .map(|(_, s)| s.as_str())
@@ -4695,119 +3219,64 @@ mod tests {
         );
 
         // Font slider drag moves flat thumb from 9pt to 14pt in memory without red frame border
-        app.open_settings_tab(SettingsTab::Font);
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let track = app
-            .hits
-            .settings_font_slider_track
-            .expect("settings_font_slider_track");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: track.x,
-                row: track.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(app.font_slider_dragging);
-        assert_eq!(app.ui_settings.font_size, 9);
+        rig.open_settings_tab(SettingsTab::Font);
+        rig.draw();
+        let track = rig.panel(PanelZone::SettingsFontSliderTrack);
+        rig.click_at(track.x, track.y);
+        assert!(rig.font_slider_dragging);
+        assert_eq!(rig.ui_settings.font_size, 9);
 
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Drag(MouseButton::Left),
-                column: track.right() - 1,
-                row: track.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.ui_settings.font_size, 14);
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let slider_mid = row_line(terminal.backend().buffer(), track.y, track.right() + 6);
+        rig.drag_at(track.right() - 1, track.y);
+        assert_eq!(rig.ui_settings.font_size, 14);
+        rig.draw();
+        let slider_mid = rig.row_slice(0, track.right() + 6, track.y);
         assert!(
             slider_mid.contains("14pt"),
             "expected 14pt thumb: {slider_mid}"
         );
 
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Up(MouseButton::Left),
-                column: track.right() - 1,
-                row: track.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(!app.font_slider_dragging);
+        rig.up_at(track.right() - 1, track.y);
+        assert!(!rig.font_slider_dragging);
     }
 
     #[test]
     fn per_session_model_persists_across_session_switches() {
-        let mut app = App::new();
-        app.live_backend = false;
-        app.sessions = group_sessions_by_workspace(vec![
-            SessionItem {
-                id: "sess-orch".into(),
-                title: "私密协调会话".into(),
-                preview: String::new(),
-                workspace: "/tmp/ws-a".into(),
-                updated_at: "2026-11-26 20:00:00".into(),
-            },
-            SessionItem {
-                id: "sess-neon".into(),
-                title: "Neon 调试会话".into(),
-                preview: String::new(),
-                workspace: "/tmp/ws-b".into(),
-                updated_at: "2026-11-26 21:00:00".into(),
-            },
+        let mut rig = UiTestRig::new().with_sessions(&[
+            ("sess-orch", "私密协调会话", "/tmp/ws-a"),
+            ("sess-neon", "Neon 调试会话", "/tmp/ws-b"),
         ]);
-        app.rebuild_sidebar_tree();
-
-        let orch_idx = app
+        let orch_idx = rig
             .sessions
             .iter()
             .position(|s| s.id == "sess-orch")
-            .expect("orch session");
-        let neon_idx = app
+            .unwrap();
+        let neon_idx = rig
             .sessions
             .iter()
             .position(|s| s.id == "sess-neon")
-            .expect("neon session");
+            .unwrap();
 
-        // Assign distinct models to each session
-        app.select_session_index(orch_idx);
-        app.apply_model("Orchestrator (Neon)".into(), false);
-        assert_eq!(app.model_name, "Orchestrator (Neon)");
+        rig.select_session_index(orch_idx);
+        rig.apply_model("Orchestrator (Neon)".into());
+        assert_eq!(rig.model_name, "Orchestrator (Neon)");
 
-        app.select_session_index(neon_idx);
-        app.apply_model("Gemini 4 Neon (High)".into(), false);
-        assert_eq!(app.model_name, "Gemini 4 Neon (High)");
+        rig.select_session_index(neon_idx);
+        rig.apply_model("Gemini 4 Neon (High)".into());
+        assert_eq!(rig.model_name, "Gemini 4 Neon (High)");
 
-        // Switching back to the Orchestrator session must restore its own saved model!
-        app.select_session_index(orch_idx);
-        assert_eq!(app.model_name, "Orchestrator (Neon)");
-
-        // Switching again restores the Neon session's saved model
-        app.select_session_index(neon_idx);
-        assert_eq!(app.model_name, "Gemini 4 Neon (High)");
+        rig.select_session_index(orch_idx);
+        assert_eq!(rig.model_name, "Orchestrator (Neon)");
+        rig.select_session_index(neon_idx);
+        assert_eq!(rig.model_name, "Gemini 4 Neon (High)");
     }
 
     #[test]
     fn btw_side_question_works_mid_turn_without_polluting_chat_and_new_cli_commands_work() {
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.live_backend = false;
-        app.demo_anim = false;
-        app.transcript_pending = false;
+        let mut rig = UiTestRig::new();
 
         // 1. Newly synced agy 1.5.18 slash commands appear in `/` autocomplete
-        app.input = InputBuffer::from_text("/bt");
-        match app.slash_popup_state() {
+        rig.input = InputBuffer::from_text("/bt");
+        match rig.slash_popup_state() {
             crate::app::SlashPopupState::CandidateList { items, .. } => {
                 assert!(
                     items.iter().any(|it| it.display_cmd == "/btw"),
@@ -4826,8 +3295,8 @@ mod tests {
             ("/swa", "/swarm"),
             ("/rem", "/remote-control"),
         ] {
-            app.input = InputBuffer::from_text(prefix);
-            match app.slash_popup_state() {
+            rig.input = InputBuffer::from_text(prefix);
+            match rig.slash_popup_state() {
                 crate::app::SlashPopupState::CandidateList { items, .. } => {
                     assert!(
                         items.iter().any(|it| it.display_cmd == expected),
@@ -4837,31 +3306,29 @@ mod tests {
                 other => panic!("expected CandidateList for {prefix}, got {other:?}"),
             }
         }
-        app.input = InputBuffer::default();
+        rig.input = InputBuffer::default();
 
         // 2. Start a mock running main turn, then ask `/btw` mid-turn without interrupting or mutating chat
-        let sid = app
+        let sid = rig
             .active_session()
             .map(|s| s.id.clone())
             .unwrap_or_default();
-        let _tx = app.inject_mock_active_turn(&sid, "正在运行的主任务");
-        assert!(app.is_waiting_response());
-        let msg_count_before = app.messages.len();
+        let _tx = rig.inject_mock_active_turn(&sid, "正在运行的主任务");
+        assert!(rig.is_waiting_response());
+        let msg_count_before = rig.messages.len();
 
-        app.input = InputBuffer::from_text("/btw 这段并发逻辑安全吗？");
-        app.submit_input_with_persistence(false);
+        rig.input = InputBuffer::from_text("/btw 这段并发逻辑安全吗？");
+        rig.submit_input();
 
         // Main turn must stay running, modal stays None, and `/btw` pulls out at the right bottom!
-        assert!(app.is_waiting_response());
-        assert_eq!(app.messages.len(), msg_count_before);
-        assert!(matches!(app.modal, ModalState::None));
-        assert!(app.btw_drawer.is_some());
+        assert!(rig.is_waiting_response());
+        assert_eq!(rig.messages.len(), msg_count_before);
+        assert!(matches!(rig.modal, ModalState::None));
+        assert!(rig.btw_drawer.is_some());
 
-        terminal
-            .draw(|f| ui::render(f, &mut app))
-            .expect("render /btw right-bottom pull-out card");
-        let full_right_panel = app.hits.right_panel_rect.expect("right_panel_rect");
-        let drawer_rect = app.hits.btw_drawer_rect.expect("btw_drawer_rect");
+        rig.draw();
+        let full_right_panel = rig.panel(PanelZone::RightPanel);
+        let drawer_rect = rig.panel(PanelZone::BtwDrawer);
         assert!(
             drawer_rect.x >= 120,
             "drawer must be in right column: {drawer_rect:?}"
@@ -4871,7 +3338,7 @@ mod tests {
             "drawer must sit below outline/files card: {drawer_rect:?} vs {full_right_panel:?}"
         );
         let drawer_txt: String = (drawer_rect.y..drawer_rect.bottom())
-            .map(|y| row_line(terminal.backend().buffer(), y, drawer_rect.right()))
+            .map(|y| rig.row_slice(0, drawer_rect.right(), y))
             .collect::<Vec<_>>()
             .join("\n");
         assert!(drawer_txt.contains("顺便问一下"), "drawer={drawer_txt}");
@@ -4886,445 +3353,213 @@ mod tests {
             "drawer={drawer_txt}"
         );
 
-        let copy_btn = app.hits.btw_copy_btn.expect("btw_copy_btn rect");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: copy_btn.x + 1,
-                row: copy_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+        rig.click_action(UiHitAction::BtwCopy);
         assert!(
-            app.last_copied_text
+            rig.last_copied_text
                 .as_deref()
                 .is_some_and(|t| t.contains("这段并发逻辑安全吗？"))
         );
 
         // `[↗]` expands into wide view; `Esc` collapses back to right-bottom drawer cleanly
-        let expand_btn = app.hits.btw_expand_btn.expect("btw_expand_btn rect");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: expand_btn.x + 1,
-                row: expand_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(matches!(app.modal, ModalState::Btw));
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Esc), false);
-        assert!(matches!(app.modal, ModalState::None));
-        assert!(app.btw_drawer.is_some());
+        rig.click_action(UiHitAction::BtwExpand);
+        assert!(matches!(rig.modal, ModalState::Btw));
+        rig.press_key(KeyCode::Esc);
+        assert!(matches!(rig.modal, ModalState::None));
+        assert!(rig.btw_drawer.is_some());
 
         // `[×]` retracts the right-bottom drawer and restores full outline height; `/copy btw` still works
-        let close_btn = app.hits.btw_close_btn.expect("btw_close_btn rect");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: close_btn.x + 1,
-                row: close_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(app.btw_drawer.is_none());
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        assert!(app.hits.btw_drawer_rect.is_none());
-        let restored_right_panel = app
-            .hits
-            .right_panel_rect
-            .expect("restored right_panel_rect");
+        rig.click_action(UiHitAction::BtwClose);
+        assert!(rig.btw_drawer.is_none());
+        rig.draw();
+        assert!(rig.hits.panel(PanelZone::BtwDrawer).is_none());
+        let restored_right_panel = rig.panel(PanelZone::RightPanel);
         assert!(restored_right_panel.height > full_right_panel.height);
 
-        app.last_copied_text = None;
-        app.input = InputBuffer::from_text("/copy btw");
-        app.submit_input_with_persistence(false);
+        rig.last_copied_text = None;
+        rig.input = InputBuffer::from_text("/copy btw");
+        rig.submit_input();
         assert!(
-            app.last_copied_text
+            rig.last_copied_text
                 .as_deref()
                 .is_some_and(|t| t.contains("独立侧问回复"))
         );
 
         // 3. `/thinking on/off`, `/context`, `/tasks`, `/mcp` work natively
-        app.input = InputBuffer::from_text("/thinking on");
-        app.submit_input_with_persistence(false);
-        assert!(app.show_thinking);
-        app.input = InputBuffer::from_text("/thinking off");
-        app.submit_input_with_persistence(false);
-        assert!(!app.show_thinking);
+        rig.input = InputBuffer::from_text("/thinking on");
+        rig.submit_input();
+        assert!(rig.show_thinking);
+        rig.input = InputBuffer::from_text("/thinking off");
+        rig.submit_input();
+        assert!(!rig.show_thinking);
 
-        let before_ctx = app.messages.len();
-        app.input = InputBuffer::from_text("/context");
-        app.submit_input_with_persistence(false);
-        assert_eq!(app.messages.len(), before_ctx + 1);
+        let before_ctx = rig.messages.len();
+        rig.input = InputBuffer::from_text("/context");
+        rig.submit_input();
+        assert_eq!(rig.messages.len(), before_ctx + 1);
         assert!(
-            app.messages
+            rig.messages
                 .last()
                 .is_some_and(|m| m.content.contains("当前会话上下文窗口明细"))
         );
 
-        app.input = InputBuffer::from_text("/tasks");
-        app.submit_input_with_persistence(false);
-        assert_eq!(app.left_bottom_tab, crate::app::LeftBottomTab::Schedules);
+        rig.input = InputBuffer::from_text("/tasks");
+        rig.submit_input();
+        assert_eq!(rig.left_bottom_tab, crate::app::LeftBottomTab::Schedules);
 
-        app.input = InputBuffer::from_text("/mcp");
-        app.submit_input_with_persistence(false);
-        assert!(matches!(app.modal, ModalState::McpPlaceholder));
+        rig.input = InputBuffer::from_text("/mcp");
+        rig.submit_input();
+        assert!(matches!(rig.modal, ModalState::McpPlaceholder));
     }
 
     #[test]
     fn sidebar_archive_virtual_folder_docks_at_bottom_and_right_click_archives_and_unarchives() {
-        use crate::app::{ChatMessage, MessageRole, SessionMenuAction, SidebarTreeRow};
-        use crate::sessions::SessionItem;
+        use crate::app::{MessageRole, SessionMenuAction, SidebarTreeRow};
+        let mut rig = UiTestRig::new().with_raw_sessions(vec![
+            sess_item(
+                "sess-a",
+                "主工作会话A",
+                "pa",
+                "/tmp/ws_arch_alpha",
+                "2026-11-29 16:00:00",
+            ),
+            sess_item(
+                "sess-b",
+                "待归档会话B",
+                "pb",
+                "/tmp/ws_arch_alpha",
+                "2026-11-29 15:00:00",
+            ),
+        ]);
+        rig.messages = vec![test_msg(
+            MessageRole::Assistant,
+            "16:00:00",
+            None,
+            "主工作会话A内容",
+        )];
 
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).unwrap();
-        let mut app = App::new();
-        app.live_backend = false;
-        app.sessions = vec![
-            SessionItem {
-                id: "sess-a".into(),
-                title: "主工作会话A".into(),
-                preview: "pa".into(),
-                workspace: "/tmp/ws_arch_alpha".into(),
-                updated_at: "2026-11-29 16:00:00".into(),
-            },
-            SessionItem {
-                id: "sess-b".into(),
-                title: "待归档会话B".into(),
-                preview: "pb".into(),
-                workspace: "/tmp/ws_arch_alpha".into(),
-                updated_at: "2026-11-29 15:00:00".into(),
-            },
-        ];
-        app.selected_session = 0;
-        app.rebuild_sidebar_tree();
-        app.messages = vec![ChatMessage {
-            role: MessageRole::Assistant,
-            timestamp: "16:00:00".into(),
-            thinking: None,
-            content: "主工作会话A内容".into(),
-        }];
-
-        let read_row = |b: &ratatui::buffer::Buffer, rect: ratatui::layout::Rect| -> String {
-            use unicode_width::UnicodeWidthStr;
-            let mut out = String::new();
-            let mut cx = rect.x;
-            while cx < rect.right() {
-                let sym = b[(cx, rect.y)].symbol();
-                out.push_str(sym);
-                cx += sym.width().max(1) as u16;
-            }
-            out
-        };
-
-        // 1. Default state: virtual `归档 (0)` is docked at bottom of left session area and collapsed by default
-        assert!(app.archive_collapsed);
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let sb = app.hits.sidebar_inner.expect("sidebar_inner");
-        let arch_hdr = app
-            .hits
-            .sidebar_archive_header
-            .expect("sidebar_archive_header");
-        assert!(arch_hdr.y >= sb.bottom());
-        assert!(app.hits.sidebar_archive_list.is_none());
-        let buf = terminal.backend().buffer().clone();
-        let hdr_line = read_row(&buf, arch_hdr);
-        assert!(hdr_line.contains("▸ 归档 (0)"), "hdr_line={hdr_line:?}");
-
-        // 2. Right-click sess-b -> SessionContextMenu includes `归档会话` with no leading symbols; click archives it
-        let leaf_b_row = app
-            .sidebar_tree_rows
-            .iter()
-            .position(|r| matches!(r, SidebarTreeRow::SessionLeaf { session_idx: 1, .. }))
-            .expect("sess-b leaf row") as u16;
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Right),
-                column: sb.x + 4,
-                row: sb.y + leaf_b_row,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        let archive_item_idx = match &app.modal {
-            ModalState::PopupMenu(PopupMenuState {
-                kind:
-                    PopupMenuKind::Session {
-                        session_id, items, ..
-                    },
-                ..
-            }) => {
-                assert_eq!(session_id, "sess-b");
-                assert!(items.contains(&SessionMenuAction::ToggleArchive(false)));
-                assert_eq!(SessionMenuAction::ToggleArchive(false).label(), "归档会话");
-                items
-                    .iter()
-                    .position(|it| *it == SessionMenuAction::ToggleArchive(false))
-                    .unwrap()
-            }
-            other => panic!("expected SessionContextMenu, got {other:?}"),
-        };
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let menu_inner = app.hits.context_menu_items_inner.expect("menu items");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: menu_inner.x + 2,
-                row: menu_inner.y + archive_item_idx as u16,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(matches!(app.modal, ModalState::None));
-        assert!(app.is_session_archived("sess-b"));
-        assert_eq!(app.archived_tree_indices, vec![1]);
-        assert!(app.archive_collapsed);
+        assert!(rig.archive_collapsed);
+        rig.draw();
+        let sb = rig.panel(PanelZone::SidebarInner);
+        let arch_hdr = rig.panel(PanelZone::SidebarArchiveHeader);
         assert!(
-            !app.sidebar_tree_rows
+            arch_hdr.y >= sb.bottom() && rig.hits.panel(PanelZone::SidebarArchiveList).is_none()
+        );
+        assert!(rig.rect_text(arch_hdr).contains("▸ 归档 (0)"));
+
+        rig.right_click_at(sb.x + 4, rig.sidebar_leaf_y(1));
+        assert_eq!(SessionMenuAction::ToggleArchive(false).label(), "归档会话");
+        rig.click_session_menu(SessionMenuAction::ToggleArchive(false));
+        assert!(matches!(rig.modal, ModalState::None) && rig.is_session_archived("sess-b"));
+        assert_eq!(rig.archived_tree_indices, vec![1]);
+        assert!(rig.archive_collapsed);
+        assert!(
+            !rig.sidebar_tree_rows
                 .iter()
                 .any(|r| matches!(r, SidebarTreeRow::SessionLeaf { session_idx: 1, .. }))
         );
 
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let arch_hdr = app
-            .hits
-            .sidebar_archive_header
-            .expect("sidebar_archive_header after archive");
-        let buf = terminal.backend().buffer().clone();
-        let hdr_line = read_row(&buf, arch_hdr);
-        assert!(hdr_line.contains("▸ 归档 (1)"), "hdr_line={hdr_line:?}");
+        rig.draw();
+        let arch_hdr = rig.panel(PanelZone::SidebarArchiveHeader);
+        assert!(rig.rect_text(arch_hdr).contains("▸ 归档 (1)"));
 
-        // 3. Left-click bottom virtual archive header -> expands archive list; left-click sess-b selects it cleanly
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: arch_hdr.x + 2,
-                row: arch_hdr.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
+        rig.click_at(arch_hdr.x + 2, arch_hdr.y);
+        assert!(!rig.archive_collapsed);
+        rig.draw();
+        let arch_list = rig.panel(PanelZone::SidebarArchiveList);
+        rig.click_at(arch_list.x + 4, arch_list.y);
+        assert_eq!(
+            (rig.selected_session, rig.session_list_state.selected()),
+            (1, None)
         );
-        assert!(!app.archive_collapsed);
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let arch_list = app
-            .hits
-            .sidebar_archive_list
-            .expect("expanded archive list");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: arch_list.x + 4,
-                row: arch_list.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.selected_session, 1);
-        assert_eq!(app.session_list_state.selected(), None);
 
-        // 4. Right-click sess-b inside archive list -> opens menu with `取消归档`, click restores to original workspace
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let arch_list = app.hits.sidebar_archive_list.expect("archive list");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Right),
-                column: arch_list.x + 4,
-                row: arch_list.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        let unarchive_item_idx = match &app.modal {
-            ModalState::PopupMenu(PopupMenuState {
-                kind:
-                    PopupMenuKind::Session {
-                        session_id, items, ..
-                    },
-                ..
-            }) => {
-                assert_eq!(session_id, "sess-b");
-                assert!(items.contains(&SessionMenuAction::ToggleArchive(true)));
-                assert_eq!(SessionMenuAction::ToggleArchive(true).label(), "取消归档");
-                items
-                    .iter()
-                    .position(|it| *it == SessionMenuAction::ToggleArchive(true))
-                    .unwrap()
-            }
-            other => panic!("expected SessionContextMenu for archived leaf, got {other:?}"),
-        };
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let menu_inner = app.hits.context_menu_items_inner.expect("menu items");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: menu_inner.x + 2,
-                row: menu_inner.y + unarchive_item_idx as u16,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(!app.is_session_archived("sess-b"));
-        assert!(app.archived_tree_indices.is_empty());
+        rig.draw();
+        let arch_list = rig.panel(PanelZone::SidebarArchiveList);
+        rig.right_click_at(arch_list.x + 4, arch_list.y);
+        assert_eq!(SessionMenuAction::ToggleArchive(true).label(), "取消归档");
+        rig.click_session_menu(SessionMenuAction::ToggleArchive(true));
+        assert!(!rig.is_session_archived("sess-b") && rig.archived_tree_indices.is_empty());
         assert!(
-            app.sidebar_tree_rows
+            rig.sidebar_tree_rows
                 .iter()
                 .any(|r| matches!(r, SidebarTreeRow::SessionLeaf { session_idx: 1, .. }))
         );
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let arch_hdr = app
-            .hits
-            .sidebar_archive_header
-            .expect("sidebar_archive_header after unarchive");
-        let buf = terminal.backend().buffer().clone();
-        let hdr_line = read_row(&buf, arch_hdr);
-        assert!(hdr_line.contains("▾ 归档 (0)"), "hdr_line={hdr_line:?}");
+        rig.draw();
+        assert!(
+            rig.panel_text(PanelZone::SidebarArchiveHeader)
+                .contains("▾ 归档 (0)")
+        );
     }
 
     #[test]
     fn composer_mouse_drag_selection_copy_cut_paste_and_heatmap_alignment_work() {
         use crate::app::ComposerMenuAction;
-        use crate::sessions::SessionItem;
-
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).unwrap();
-        let mut app = App::new();
-        app.live_backend = false;
-        app.demo_anim = false;
-        app.transcript_pending = false;
-        app.local_pending_reply = None;
-        app.sessions = vec![SessionItem {
-            id: "comp-sel-1".into(),
-            title: "输入选区与热力图对齐测试".into(),
-            preview: String::new(),
-            workspace: "/tmp/ws_comp_sel".into(),
-            updated_at: "2026-11-29 18:30:00".into(),
-        }];
-        app.selected_session = 0;
-        app.rebuild_sidebar_tree();
-        app.sync_active_session();
+        let mut rig = UiTestRig::new();
+        rig.local_pending_reply = None;
+        rig.sessions = vec![sess_item(
+            "comp-sel-1",
+            "输入选区与热力图对齐测试",
+            "",
+            "/tmp/ws_comp_sel",
+            "2026-11-29 18:30:00",
+        )];
+        rig.selected_session = 0;
+        rig.rebuild_sidebar_tree();
+        rig.sync_active_session();
 
         // 1. Mouse drag-select inside composer_editor_rect (CJK + ASCII across multi-line)
-        app.input = InputBuffer::from_text("你好World\n第二行XY");
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let ed_rect = app.hits.composer_editor_rect.expect("composer_editor_rect");
+        rig.input = InputBuffer::from_text("你好World\n第二行XY");
+        rig.draw();
+        let ed_rect = rig.panel(PanelZone::ComposerEditor);
         // Row 0: "你好World": '你'(0..2), '好'(2..4), 'W'(4..5), 'o'(5..6), 'r'(6..7), 'l'(7..8), 'd'(8..9)
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: ed_rect.x + 2 + 2, // start of '好'
-                row: ed_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Drag(MouseButton::Left),
-                column: ed_rect.x + 2 + 7, // after 'r' -> selects "好Wor"
-                row: ed_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        app.last_copied_text = Some("外部剪贴板文本".into());
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Up(MouseButton::Left),
-                column: ed_rect.x + 2 + 7,
-                row: ed_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.composer_selected_text().as_deref(), Some("好Wor"));
+        rig.click_at(ed_rect.x + 2 + 2, ed_rect.y);
+        rig.drag_at(ed_rect.x + 2 + 7, ed_rect.y);
+        rig.last_copied_text = Some("外部剪贴板文本".into());
+        rig.up_at(ed_rect.x + 2 + 7, ed_rect.y);
+        assert_eq!(rig.composer_selected_text().as_deref(), Some("好Wor"));
         // Releasing mouse button must NOT clobber clipboard so user can paste-replace immediately
-        assert_eq!(app.last_copied_text.as_deref(), Some("外部剪贴板文本"));
+        assert_eq!(rig.last_copied_text.as_deref(), Some("外部剪贴板文本"));
 
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let buf = terminal.backend().buffer();
+        rig.draw();
+        let buf = rig.buf();
         assert_eq!(
             buf[(ed_rect.x + 2 + 2, ed_rect.y)].bg,
-            app.theme.selection_bg
+            rig.theme.selection_bg
         );
         assert_eq!(
             buf[(ed_rect.x + 2 + 6, ed_rect.y)].bg,
-            app.theme.selection_bg
+            rig.theme.selection_bg
         );
-        assert_ne!(buf[(ed_rect.x + 2, ed_rect.y)].bg, app.theme.selection_bg);
+        assert_ne!(buf[(ed_rect.x + 2, ed_rect.y)].bg, rig.theme.selection_bg);
 
         // 2. Ctrl+C copies ONLY the selected substring; Event::Paste replaces selection
-        handle_key_with_persistence(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-            false,
-        );
-        assert_eq!(app.last_copied_text.as_deref(), Some("好Wor"));
-        handle_paste(&mut app, "XYZ");
-        assert_eq!(app.input.text, "你XYZld\n第二行XY");
-        assert!(app.composer_selection.is_none());
+        rig.ctrl('c');
+        assert_eq!(rig.last_copied_text.as_deref(), Some("好Wor"));
+        handle_paste(&mut rig, "XYZ");
+        assert_eq!(rig.input.text, "你XYZld\n第二行XY");
+        assert!(rig.composer_selection.is_none());
 
         // 3. Ctrl+A selects all, Ctrl+V pastes from clipboard, Ctrl+X cuts selected when idle
-        handle_key_with_persistence(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
-            false,
-        );
+        rig.ctrl('a');
         assert_eq!(
-            app.composer_selected_text().as_deref(),
+            rig.composer_selected_text().as_deref(),
             Some("你XYZld\n第二行XY")
         );
-        app.last_copied_text = Some("全新粘贴".into());
-        handle_key_with_persistence(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
-            false,
-        );
-        assert_eq!(app.input.text, "全新粘贴");
+        rig.last_copied_text = Some("全新粘贴".into());
+        rig.ctrl('v');
+        assert_eq!(rig.input.text, "全新粘贴");
 
-        handle_key_with_persistence(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
-            false,
-        );
-        handle_key_with_persistence(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
-            false,
-        );
-        assert_eq!(app.last_copied_text.as_deref(), Some("全新粘贴"));
-        assert!(app.input.text.is_empty());
+        rig.ctrl('a');
+        rig.ctrl('x');
+        assert_eq!(rig.last_copied_text.as_deref(), Some("全新粘贴"));
+        assert!(rig.input.text.is_empty());
 
         // 4. Right-click inside composer opens ComposerContextMenu (pure labels, no leading symbols)
-        app.input = InputBuffer::from_text("待右键复制");
-        app.select_all_composer();
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let ed_rect = app.hits.composer_editor_rect.expect("ed_rect");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Right),
-                column: ed_rect.x + 4,
-                row: ed_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        let copy_idx = match &app.modal {
+        rig.input = InputBuffer::from_text("待右键复制");
+        rig.select_all_composer();
+        rig.draw();
+        let ed_rect = rig.panel(PanelZone::ComposerEditor);
+        rig.right_click_at(ed_rect.x + 4, ed_rect.y);
+        let copy_idx = match &rig.modal {
             ModalState::PopupMenu(PopupMenuState {
                 kind: PopupMenuKind::Composer { items, .. },
                 ..
@@ -5349,39 +3584,27 @@ mod tests {
             }
             other => panic!("expected ComposerContextMenu, got {other:?}"),
         };
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let menu_inner = app.hits.context_menu_items_inner.expect("menu items");
-        app.last_copied_text = None;
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: menu_inner.x + 2,
-                row: menu_inner.y + copy_idx as u16,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.last_copied_text.as_deref(), Some("待右键复制"));
+        rig.draw();
+        let menu_inner = rig.panel(PanelZone::ContextMenuItemsInner);
+        rig.last_copied_text = None;
+        rig.click_at(menu_inner.x + 2, menu_inner.y + copy_idx as u16);
+        assert_eq!(rig.last_copied_text.as_deref(), Some("待右键复制"));
 
         // Backspace deletes active selection cleanly
-        app.select_all_composer();
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Backspace), false);
-        assert!(app.input.text.is_empty());
+        rig.select_all_composer();
+        rig.press_key(KeyCode::Backspace);
+        assert!(rig.input.text.is_empty());
 
         // 5. Heatmap weekday headers (`一..日`) and every `■` square share exact x columns!
         // Pin a completed historical month (`2026-01`) so the assertion is deterministic on days 1..=27 of any month.
-        app.token_usage
+        rig.token_usage
             .daily_totals
             .insert("2026-01-15".to_string(), 120_000);
-        app.heatmap_month = Some((2026, 1));
-        app.token_stats_tab = crate::app::TokenStatsTab::Heatmap;
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let stats_panel = app
-            .hits
-            .token_stats_panel_rect
-            .expect("token_stats_panel_rect");
-        let buf = terminal.backend().buffer();
+        rig.heatmap_month = Some((2026, 1));
+        rig.token_stats_tab = crate::app::TokenStatsTab::Heatmap;
+        rig.draw();
+        let stats_panel = rig.panel(PanelZone::TokenStatsPanel);
+        let buf = rig.buf();
         let mut weekday_cols: Vec<u16> = Vec::new();
         let mut header_y = 0u16;
         for y in (stats_panel.y + 1)..stats_panel.bottom().saturating_sub(1) {
@@ -5491,63 +3714,28 @@ mod tests {
         )
         .unwrap();
 
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.live_backend = false;
-        app.demo_anim = false;
-        app.transcript_pending = false;
-        app.local_pending_reply = None;
-        app.config_dir_override = Some(cfg_dir.clone());
-        app.builtin_skills_dir_override = Some(builtin_dir.clone());
-        app.workspace_path = ws_dir.to_string_lossy().to_string();
+        let mut rig = UiTestRig::new();
+        rig.local_pending_reply = None;
+        rig.config_dir_override = Some(cfg_dir.clone());
+        rig.builtin_skills_dir_override = Some(builtin_dir.clone());
+        rig.workspace_path = ws_dir.to_string_lossy().to_string();
 
-        let read_all_rows = |buf: &ratatui::buffer::Buffer| -> String {
-            (0..42u16)
-                .map(|y| {
-                    let mut out = String::new();
-                    let mut x = 0u16;
-                    while x < 160 {
-                        let sym = buf[(x, y)].symbol();
-                        let w = unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
-                        out.push_str(sym);
-                        x += w;
-                    }
-                    out
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        rig.draw();
 
         // 1. Clicking `规则` opens two-pane GEMINI.md modal (left outline + right section content)
-        let rules_row = app.hits.top_config_rules_row.expect("top_config_rules_row");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: rules_row.x + 2,
-                row: rules_row.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+        rig.click_action(UiHitAction::TopConfig(TopConfigItem::Rules));
         assert!(matches!(
-            app.modal,
+            rig.modal,
             ModalState::GlobalConfigDoc {
                 item: crate::app::TopConfigItem::Rules,
                 ..
             }
         ));
-        assert!(app.active_copy_toast().is_none());
+        assert!(rig.active_copy_toast().is_none());
 
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let right_pane = app
-            .hits
-            .modal_right_pane_rect
-            .expect("rules right pane rect");
-        let screen_txt = read_all_rows(terminal.backend().buffer());
+        rig.draw();
+        let right_pane = rig.panel(PanelZone::ModalRightPane);
+        let screen_txt = rig.screen_text();
         assert!(screen_txt.contains("全局规则 · GEMINI.md"));
         assert!(screen_txt.contains("大纲目录"));
         assert!(screen_txt.contains("规范一：音频转写"));
@@ -5559,59 +3747,24 @@ mod tests {
         assert!(screen_txt.contains("[ 编辑 ]"));
 
         // Wheel over right pane scrolls section 1 content
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::ScrollDown,
-                column: right_pane.x + 4,
-                row: right_pane.y + 4,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        if let ModalState::GlobalConfigDoc { scroll, .. } = &app.modal {
+        rig.scroll_at(false, right_pane.x + 4, right_pane.y + 4);
+        if let ModalState::GlobalConfigDoc { scroll, .. } = &rig.modal {
             assert!(*scroll > 0, "expected mouse wheel to scroll right pane");
         } else {
             panic!("expected GlobalConfigDoc");
         }
 
         // Clicking section 2 in left outline immediately shows section 2 content (`KDENLIVE_UNIQUE_MARKER`) without manual scrolling
-        let sec2_rect = app
-            .hits
-            .modal_left_rows
-            .iter()
-            .find(|(_, idx)| *idx == 1)
-            .map(|(r, _)| *r)
-            .expect("sec 2 rect");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: sec2_rect.x + 2,
-                row: sec2_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let sec2_txt = read_all_rows(terminal.backend().buffer());
+        rig.click_action(UiHitAction::ModalLeftRow(1));
+        rig.draw();
+        let sec2_txt = rig.screen_text();
         assert!(sec2_txt.contains("第 2/3 节"));
         assert!(sec2_txt.contains("KDENLIVE_UNIQUE_MARKER"));
 
         // Clicking `[ 编辑 ]` sets edit toast, `[ 刷新 ]` reloads updated disk content
-        let edit_btn = app.hits.modal_primary_btn.expect("edit btn");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: edit_btn.x + 1,
-                row: edit_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+        rig.click_action(UiHitAction::ModalPrimary);
         assert!(
-            app.active_copy_toast()
+            rig.active_copy_toast()
                 .is_some_and(|t| t.contains("GEMINI.md"))
         );
 
@@ -5620,95 +3773,33 @@ mod tests {
             "# Rules\n\n## 刷新后章节\n- 全新条款已生效。\n",
         )
         .unwrap();
-        let refresh_btn = app.hits.modal_secondary_btn.expect("refresh btn");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: refresh_btn.x + 1,
-                row: refresh_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let refreshed_txt = read_all_rows(terminal.backend().buffer());
+        rig.click_action(UiHitAction::ModalSecondary);
+        rig.draw();
+        let refreshed_txt = rig.screen_text();
         assert!(refreshed_txt.contains("刷新后章节"));
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Esc), false);
-        assert!(matches!(app.modal, ModalState::None));
+        rig.press_key(KeyCode::Esc);
+        assert!(matches!(rig.modal, ModalState::None));
 
         // 2. Clicking `About Me` opens two-pane HUMAN.md modal -> click `语言偏好` jumps to right pane
-        let about_row = app
-            .hits
-            .top_config_about_me_row
-            .expect("top_config_about_me_row");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: about_row.x + 2,
-                row: about_row.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let lang_sec_rect = app
-            .hits
-            .modal_left_rows
-            .iter()
-            .find(|(_, idx)| *idx == 1)
-            .map(|(r, _)| *r)
-            .expect("HUMAN.md section 2 rect");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: lang_sec_rect.x + 1,
-                row: lang_sec_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let about_txt = read_all_rows(terminal.backend().buffer());
+        rig.click_action(UiHitAction::TopConfig(TopConfigItem::AboutMe));
+        rig.draw();
+        rig.click_action(UiHitAction::ModalLeftRow(1));
+        rig.draw();
+        let about_txt = rig.screen_text();
         assert!(about_txt.contains("About Me · HUMAN.md"));
         assert!(about_txt.contains("喜欢清晰排版"));
         assert!(about_txt.contains("[ 编辑 ]"));
-        let cancel_btn = app.hits.modal_cancel_btn.expect("close btn");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: cancel_btn.x + 1,
-                row: cancel_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(matches!(app.modal, ModalState::None));
+        rig.click_action(UiHitAction::ModalCancel);
+        assert!(matches!(rig.modal, ModalState::None));
 
         // 3. Clicking `技能` opens two-pane GitHub-repo-grouped SkillsCatalog modal
-        app.copy_toast = None;
-        let skills_row = app
-            .hits
-            .top_config_skills_row
-            .expect("top_config_skills_row");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: skills_row.x + 2,
-                row: skills_row.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(matches!(app.modal, ModalState::SkillsCatalog { .. }));
-        assert!(app.active_copy_toast().is_none());
+        rig.copy_toast = None;
+        rig.click_action(UiHitAction::TopConfig(TopConfigItem::Skills));
+        assert!(matches!(rig.modal, ModalState::SkillsCatalog { .. }));
+        assert!(rig.active_copy_toast().is_none());
 
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let skills_txt = read_all_rows(terminal.backend().buffer());
+        rig.draw();
+        let skills_txt = rig.screen_text();
         assert!(skills_txt.contains("来源仓库 / 分类"));
         assert!(skills_txt.contains("konlu/story-studio"));
         #[cfg(unix)]
@@ -5716,30 +3807,14 @@ mod tests {
         assert!(skills_txt.contains("[ 打开文件夹 ]"));
 
         // Switch to `第三方` tab and select `konlu/story-studio` in left repo pane -> right pane shows only `story-studio`
-        let third_tab_rect = app
-            .hits
-            .skills_tab_btns
-            .iter()
-            .find(|(_, tab)| *tab == SkillsFilterTab::ThirdParty)
-            .map(|(r, _)| *r)
-            .expect("第三方 tab rect");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: third_tab_rect.x + 1,
-                row: third_tab_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        rig.click_action(UiHitAction::SkillsTab(SkillsFilterTab::ThirdParty));
+        rig.draw();
 
         let ModalState::SkillsCatalog {
             ref entries,
             active_tab,
             ..
-        } = app.modal
+        } = rig.modal
         else {
             panic!("expected SkillsCatalog");
         };
@@ -5748,25 +3823,9 @@ mod tests {
             .iter()
             .position(|g| g.label == "konlu/story-studio")
             .expect("konlu/story-studio group");
-        let story_group_rect = app
-            .hits
-            .modal_left_rows
-            .iter()
-            .find(|(_, gidx)| *gidx == story_group_idx)
-            .map(|(r, _)| *r)
-            .expect("story-studio left row rect");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: story_group_rect.x + 1,
-                row: story_group_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let right_only_txt = read_all_rows(terminal.backend().buffer());
+        rig.click_action(UiHitAction::ModalLeftRow(story_group_idx));
+        rig.draw();
+        let right_only_txt = rig.screen_text();
         assert!(right_only_txt.contains("story-studio"));
         #[cfg(unix)]
         {
@@ -5775,22 +3834,9 @@ mod tests {
         }
 
         // Clicking `[ 打开文件夹 ]` triggers folder open action toast
-        let open_dir_btn = app
-            .hits
-            .modal_primary_btn
-            .expect("modal_primary_btn ([ 打开文件夹 ])");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: open_dir_btn.x + 1,
-                row: open_dir_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+        rig.click_action(UiHitAction::ModalPrimary);
         assert!(
-            app.active_copy_toast()
+            rig.active_copy_toast()
                 .is_some_and(|t| t.contains("skills"))
         );
 
@@ -5799,89 +3845,54 @@ mod tests {
 
     #[test]
     fn outline_click_jumps_accurately_and_supports_editing_and_resetting_labels() {
-        use crate::app::{ChatMessage, MessageRole};
-
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.live_backend = false;
-        app.demo_anim = false;
-        app.transcript_pending = false;
+        let mut rig = UiTestRig::new();
 
         let long_body = "对话回复文本用于制造充足的可滚动高度。\n\n".repeat(14);
-        app.messages = vec![
-            ChatMessage {
-                role: MessageRole::User,
-                timestamp: "2026-11-30 10:00:00".into(),
-                thinking: None,
-                content: "原始第一轮提问".into(),
-            },
-            ChatMessage {
-                role: MessageRole::Assistant,
-                timestamp: "2026-11-30 10:00:10".into(),
-                thinking: None,
-                content: long_body.clone(),
-            },
-            ChatMessage {
-                role: MessageRole::User,
-                timestamp: "2026-11-30 10:05:00".into(),
-                thinking: None,
-                content: "原始第二轮提问".into(),
-            },
-            ChatMessage {
-                role: MessageRole::Assistant,
-                timestamp: "2026-11-30 10:05:10".into(),
-                thinking: None,
-                content: "简短回复".into(),
-            },
+        rig.messages = vec![
+            test_msg(
+                MessageRole::User,
+                "2026-11-30 10:00:00",
+                None,
+                "原始第一轮提问",
+            ),
+            test_msg(
+                MessageRole::Assistant,
+                "2026-11-30 10:00:10",
+                None,
+                &(long_body.clone()),
+            ),
+            test_msg(
+                MessageRole::User,
+                "2026-11-30 10:05:00",
+                None,
+                "原始第二轮提问",
+            ),
+            test_msg(
+                MessageRole::Assistant,
+                "2026-11-30 10:05:10",
+                None,
+                "简短回复",
+            ),
         ];
-        app.chat_cache.key = None;
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        rig.chat_cache.key = None;
+        rig.draw();
 
         // 1. Click row 0 -> jumps to offset 0, highlights row 0, and exposes `[编辑]` button
-        let ol_rect = app.hits.outline_inner.expect("outline_inner");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: ol_rect.x + 2,
-                row: ol_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.chat_scroll, 0);
-        assert_eq!(app.selected_outline_idx, Some(0));
+        let ol_rect = rig.panel(PanelZone::OutlineInner);
+        rig.click_at(ol_rect.x + 2, ol_rect.y);
+        assert_eq!(rig.chat_scroll, 0);
+        assert_eq!(rig.selected_outline_idx, Some(0));
 
         // 2. Click row 1 (even if clamped to chat_max_scroll) -> highlights row 1 cleanly!
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: ol_rect.x + 2,
-                row: ol_rect.y + 1,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.selected_outline_idx, Some(1));
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let (edit_btn, edit_turn_idx) = app.hits.outline_edit_btn.expect("outline_edit_btn");
-        assert_eq!(edit_turn_idx, 1);
+        rig.click_at(ol_rect.x + 2, ol_rect.y + 1);
+        assert_eq!(rig.selected_outline_idx, Some(1));
+        rig.draw();
+        let edit_btn = rig.rect_for(UiHitAction::OutlineEdit(1));
 
         // 3. Click inline `[编辑]` button -> opens EditOutlineItem modal, replace text, Enter saves
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: edit_btn.x + 1,
-                row: edit_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+        rig.click_at(edit_btn.x + 1, edit_btn.y);
         assert!(matches!(
-            app.modal,
+            rig.modal,
             ModalState::Prompt(PromptModalState {
                 kind: PromptKind::EditOutlineItem { turn_idx: 1, .. },
                 ..
@@ -5891,21 +3902,21 @@ mod tests {
             input,
             kind: PromptKind::EditOutlineItem { .. },
             ..
-        }) = &mut app.modal
+        }) = &mut rig.modal
         {
             input.text = "自定义大纲标题A".into();
             input.char_cursor = input.text.chars().count();
         }
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
-        assert!(matches!(app.modal, ModalState::None));
+        rig.press_key(KeyCode::Enter);
+        assert!(matches!(rig.modal, ModalState::None));
 
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        rig.draw();
         let ol_txt: String = (ol_rect.y..ol_rect.y + 2)
             .map(|y| {
                 let mut s = String::new();
                 let mut x = ol_rect.x;
                 while x < ol_rect.right() {
-                    let sym = terminal.backend().buffer()[(x, y)].symbol();
+                    let sym = rig.buf()[(x, y)].symbol();
                     let w = unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
                     s.push_str(sym);
                     x += w;
@@ -5917,55 +3928,43 @@ mod tests {
         assert!(ol_txt.contains("自定义大纲标题A"), "ol_txt={ol_txt}");
 
         // 4. Right-click row 1 -> opens OutlineContextMenu with `恢复默认摘要`, selecting it restores auto summary
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Right),
-                column: ol_rect.x + 2,
-                row: ol_rect.y + 1,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+        rig.right_click_at(ol_rect.x + 2, ol_rect.y + 1);
         assert!(matches!(
-            app.modal,
+            rig.modal,
             ModalState::PopupMenu(PopupMenuState { kind: PopupMenuKind::Outline { turn_idx: 1, ref items, .. }, .. })
             if items.contains(&crate::app::OutlineMenuAction::Reset)
         ));
         if let ModalState::PopupMenu(PopupMenuState {
             kind: PopupMenuKind::Outline { ref items, .. },
             ..
-        }) = app.modal
+        }) = rig.modal
         {
             let reset_pos = items
                 .iter()
                 .position(|a| *a == crate::app::OutlineMenuAction::Reset)
                 .unwrap();
-            let menu_inner = app.hits.context_menu_items_inner;
+            let menu_inner = rig.hits.panel(PanelZone::ContextMenuItemsInner);
             assert!(menu_inner.is_none()); // Not rendered yet, press Down to select Reset
             for _ in 0..reset_pos {
-                handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Down), false);
+                rig.press_key(KeyCode::Down);
             }
         }
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        assert_eq!(app.custom_outline_label_for_active(1), None);
-        assert_eq!(app.chat_cache.outline[1].summary, "原始第二轮提问");
+        rig.press_key(KeyCode::Enter);
+        rig.draw();
+        assert_eq!(rig.custom_outline_label_for_active(1), None);
+        assert_eq!(rig.chat_cache.outline[1].summary, "原始第二轮提问");
     }
 
     #[test]
     fn top_bar_window_controls_minimize_and_toggle_maximize_and_mcp_in_global_config() {
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.live_backend = false;
+        let mut rig = UiTestRig::new();
 
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let cli_btn = app.hits.cli_btn.expect("cli_btn");
-        let min_btn = app.hits.minimize_btn.expect("minimize_btn");
-        let max_btn = app.hits.maximize_btn.expect("maximize_btn");
-        let quit_btn = app.hits.quit_btn.expect("quit_btn");
-        let settings_btn = app.hits.settings_btn.expect("settings_btn");
+        rig.draw();
+        let cli_btn = rig.rect_for(UiHitAction::OpenCli);
+        let min_btn = rig.rect_for(UiHitAction::WindowMinimize);
+        let max_btn = rig.rect_for(UiHitAction::WindowToggleMaximize);
+        let quit_btn = rig.rect_for(UiHitAction::OpenQuitConfirm);
+        let settings_btn = rig.rect_for(UiHitAction::OpenSettings);
         assert!(
             cli_btn.x < min_btn.x
                 && min_btn.x < max_btn.x
@@ -5974,18 +3973,7 @@ mod tests {
         );
         assert_eq!(settings_btn.y, 41);
 
-        let read_row = |b: &ratatui::buffer::Buffer, y: u16| -> String {
-            use unicode_width::UnicodeWidthStr;
-            let mut out = String::new();
-            let mut x = 0u16;
-            while x < b.area.width {
-                let sym = b[(x, y)].symbol();
-                out.push_str(sym);
-                x += sym.width().max(1) as u16;
-            }
-            out
-        };
-        let top_row = read_row(terminal.backend().buffer(), min_btn.y);
+        let top_row = rig.row_text(min_btn.y);
         assert!(top_row.contains("[ CLI ]"));
         assert!(top_row.contains("[ \u{F05B0} ]"));
         assert!(top_row.contains("[ \u{F05AF} ]"));
@@ -5996,7 +3984,7 @@ mod tests {
         assert!(!top_row.contains("[ 最大化 ]"));
         assert!(!top_row.contains("[ 关闭 ]"));
 
-        let top_buf = terminal.backend().buffer();
+        let top_buf = rig.buf();
         assert_eq!(
             top_buf[(min_btn.x + 2, min_btn.y)].fg,
             top_buf[(max_btn.x + 2, max_btn.y)].fg,
@@ -6008,193 +3996,99 @@ mod tests {
             "maximize and close buttons must share unified color"
         );
 
-        let footer_row = read_row(terminal.backend().buffer(), settings_btn.y);
+        let footer_row = rig.row_text(settings_btn.y);
         assert!(footer_row.trim_end().ends_with("\u{F013}"));
         assert!(!footer_row.contains("[ \u{F013} ]"));
         assert_eq!(settings_btn.width, 3);
 
         // Click minimize icon button
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: min_btn.x + 2,
-                row: min_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.last_window_action, Some("minimize"));
-        assert_eq!(app.window_action_seq, 1);
+        rig.click_at(min_btn.x + 2, min_btn.y);
+        assert_eq!(rig.last_window_action, Some("minimize"));
+        assert_eq!(rig.window_action_seq, 1);
 
         // Click maximize icon button -> toggles maximized and updates label to restore icon
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: max_btn.x + 2,
-                row: max_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(app.window_maximized);
-        assert_eq!(app.last_window_action, Some("toggle_maximize"));
-        assert_eq!(app.window_action_seq, 2);
+        rig.click_at(max_btn.x + 2, max_btn.y);
+        assert!(rig.window_maximized);
+        assert_eq!(rig.last_window_action, Some("toggle_maximize"));
+        assert_eq!(rig.window_action_seq, 2);
 
-        app.on_terminal_resized(220, 60, false);
-        assert_eq!(app.window_dims.columns, 220);
-        assert_eq!(app.window_dims.lines, 60);
+        rig.on_terminal_resized(220, 60);
+        assert_eq!(rig.window_dims.columns, 220);
+        assert_eq!(rig.window_dims.lines, 60);
 
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let top_row_max = read_row(terminal.backend().buffer(), max_btn.y);
+        rig.draw();
+        let top_row_max = rig.row_text(max_btn.y);
         assert!(top_row_max.contains("[ \u{F05B2} ]"));
         assert!(!top_row_max.contains("[ \u{F05AF} ]"));
 
-        let restore_btn = app.hits.maximize_btn.expect("restore maximize_btn");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: restore_btn.x + 2,
-                row: restore_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(!app.window_maximized);
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let top_row_restored = read_row(terminal.backend().buffer(), restore_btn.y);
+        let restore_btn = rig.rect_for(UiHitAction::WindowToggleMaximize);
+        rig.click_at(restore_btn.x + 2, restore_btn.y);
+        assert!(!rig.window_maximized);
+        rig.draw();
+        let top_row_restored = rig.row_text(restore_btn.y);
         assert!(top_row_restored.contains("[ \u{F05AF} ]"));
 
         // Clicking bracketless ` ⚙ ` gear button in bottom-right footer opens Settings modal
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: settings_btn.x + 1,
-                row: settings_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(matches!(app.modal, ModalState::Settings { .. }));
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Esc), false);
-        assert!(matches!(app.modal, ModalState::None));
+        rig.click_at(settings_btn.x + 1, settings_btn.y);
+        assert!(matches!(rig.modal, ModalState::Settings { .. }));
+        rig.press_key(KeyCode::Esc);
+        assert!(matches!(rig.modal, ModalState::None));
 
         // Clicking `MCP` in left-top `全局配置` opens McpPlaceholder modal
-        let mcp_row = app.hits.top_config_mcp_row.expect("top_config_mcp_row");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: mcp_row.x + 2,
-                row: mcp_row.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(matches!(app.modal, ModalState::McpPlaceholder));
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Esc), false);
-        assert!(matches!(app.modal, ModalState::None));
+        rig.click_action(UiHitAction::TopConfig(TopConfigItem::Mcp));
+        assert!(matches!(rig.modal, ModalState::McpPlaceholder));
+        rig.press_key(KeyCode::Esc);
+        assert!(matches!(rig.modal, ModalState::None));
     }
 
     #[test]
     fn archive_virtual_folders_create_move_to_existing_or_new_rename_and_delete() {
         use crate::app::{
             ArchiveFolderMenuAction, ArchiveHeaderMenuAction, ArchiveMoveTarget, ArchiveTreeRow,
-            ChatMessage, MessageRole, SessionMenuAction, SidebarTreeRow,
+            MessageRole, SessionMenuAction,
         };
-        use crate::sessions::SessionItem;
-
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.live_backend = false;
-        app.sessions = vec![
-            SessionItem {
-                id: "sess-a".into(),
-                title: "活跃主会话".into(),
-                preview: "".into(),
-                workspace: "/tmp/ws-alpha".into(),
-                updated_at: "2026-11-30 12:00:00".into(),
-            },
-            SessionItem {
-                id: "sess-b".into(),
-                title: "待归档会话B".into(),
-                preview: "".into(),
-                workspace: "/tmp/ws-alpha".into(),
-                updated_at: "2026-11-30 11:00:00".into(),
-            },
-            SessionItem {
-                id: "sess-c".into(),
-                title: "待归档会话C".into(),
-                preview: "".into(),
-                workspace: "/tmp/ws-alpha".into(),
-                updated_at: "2026-11-30 10:00:00".into(),
-            },
-        ];
-        app.selected_session = 0;
-        app.archived_ids.clear();
-        app.archive_folders.clear();
-        app.archived_session_folders.clear();
-        app.collapsed_workspaces.clear();
-        app.archive_collapsed = true;
-        app.rebuild_sidebar_tree();
-        app.messages = vec![ChatMessage {
-            role: MessageRole::User,
-            timestamp: "12:00".into(),
-            thinking: None,
-            content: "hi".into(),
-        }];
-
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let sb = app.hits.sidebar_inner.expect("sidebar_inner");
+        let mut rig = UiTestRig::new().with_raw_sessions(vec![
+            sess_item(
+                "sess-a",
+                "活跃主会话",
+                "",
+                "/tmp/ws-alpha",
+                "2026-11-30 12:00:00",
+            ),
+            sess_item(
+                "sess-b",
+                "待归档会话B",
+                "",
+                "/tmp/ws-alpha",
+                "2026-11-30 11:00:00",
+            ),
+            sess_item(
+                "sess-c",
+                "待归档会话C",
+                "",
+                "/tmp/ws-alpha",
+                "2026-11-30 10:00:00",
+            ),
+        ]);
+        rig.archive_collapsed = true;
+        rig.rebuild_sidebar_tree();
+        rig.messages = vec![test_msg(MessageRole::User, "12:00", None, "hi")];
+        rig.draw();
+        let sb = rig.panel(PanelZone::SidebarInner);
 
         // 1. Unarchived session right-click does NOT include `移动到...`
-        let leaf_b_row = app
-            .sidebar_tree_rows
-            .iter()
-            .position(|r| matches!(r, SidebarTreeRow::SessionLeaf { session_idx: 1, .. }))
-            .expect("sess-b leaf") as u16;
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Right),
-                column: sb.x + 4,
-                row: sb.y + leaf_b_row,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        match &app.modal {
-            ModalState::PopupMenu(PopupMenuState {
-                kind: PopupMenuKind::Session { items, .. },
-                ..
-            }) => {
-                assert!(!items.contains(&SessionMenuAction::MoveToArchiveFolder));
-            }
-            other => panic!("expected SessionContextMenu, got {other:?}"),
-        }
-        app.close_modal();
-
-        // 2. Click `[+]` on archive header -> opens CreateArchiveFolder -> create `"项目归档"`
-        let add_folder_btn = app
-            .hits
-            .sidebar_archive_add_folder_btn
-            .expect("sidebar_archive_add_folder_btn");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: add_folder_btn.x + 1,
-                row: add_folder_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+        rig.right_click_at(sb.x + 4, rig.sidebar_leaf_y(1));
         assert!(matches!(
-            app.modal,
+            &rig.modal,
+            ModalState::PopupMenu(PopupMenuState { kind: PopupMenuKind::Session { items, .. }, .. })
+            if !items.contains(&SessionMenuAction::MoveToArchiveFolder)
+        ));
+        rig.close_modal();
+
+        // 2. Click `[+]` on archive header -> create `"项目归档"`
+        rig.click_action(UiHitAction::ArchiveAddFolder);
+        assert!(matches!(
+            rig.modal,
             ModalState::Prompt(PromptModalState {
                 kind: PromptKind::CreateArchiveFolder {
                     move_session_id: None,
@@ -6203,582 +4097,224 @@ mod tests {
                 ..
             })
         ));
-        for ch in "项目归档".chars() {
-            handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Char(ch)), false);
-        }
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
-        assert!(matches!(app.modal, ModalState::None));
-        assert_eq!(app.archive_folders, vec!["项目归档".to_string()]);
-        assert!(!app.archive_collapsed);
-        assert!(app.archive_tree_rows.iter().any(|r| matches!(
+        rig.type_text("项目归档");
+        rig.press_key(KeyCode::Enter);
+        assert!(matches!(rig.modal, ModalState::None) && !rig.archive_collapsed);
+        assert_eq!(rig.archive_folders, vec!["项目归档".to_string()]);
+        assert!(rig.archive_tree_rows.iter().any(|r| matches!(
             r,
-            ArchiveTreeRow::FolderHeader {
-                folder_name,
-                count: 0,
-                ..
-            } if folder_name == "项目归档"
+            ArchiveTreeRow::FolderHeader { folder_name, count: 0, .. } if folder_name == "项目归档"
         )));
 
         // 3. Right-click archive header -> opens ArchiveHeaderContextMenu
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let arch_hdr = app
-            .hits
-            .sidebar_archive_header
-            .expect("sidebar_archive_header");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Right),
-                column: arch_hdr.x + 2,
-                row: arch_hdr.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        match &app.modal {
-            ModalState::PopupMenu(PopupMenuState {
-                kind: PopupMenuKind::ArchiveHeader { items, .. },
-                ..
-            }) => {
-                assert!(items.contains(&ArchiveHeaderMenuAction::CreateFolder));
-            }
-            other => panic!("expected ArchiveHeaderContextMenu, got {other:?}"),
-        }
-        app.close_modal();
+        rig.draw();
+        let arch_hdr = rig.panel(PanelZone::SidebarArchiveHeader);
+        rig.right_click_at(arch_hdr.x + 2, arch_hdr.y);
+        assert!(matches!(
+            &rig.modal,
+            ModalState::PopupMenu(PopupMenuState { kind: PopupMenuKind::ArchiveHeader { items, .. }, .. })
+            if items.contains(&ArchiveHeaderMenuAction::CreateFolder)
+        ));
+        rig.close_modal();
 
-        // 4. Archive sess-b and sess-c, then right-click sess-b -> `移动到...` -> `"项目归档"`
-        assert!(app.toggle_archive_session("sess-b", false));
-        assert!(app.toggle_archive_session("sess-c", false));
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-
-        let arch_list = app.hits.sidebar_archive_list.expect("sidebar_archive_list");
-        let b_arch_row = app
-            .archive_tree_rows
-            .iter()
-            .position(|r| matches!(r, ArchiveTreeRow::SessionLeaf { session_idx: 1, .. }))
-            .expect("sess-b in archive") as u16;
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Right),
-                column: arch_list.x + 4,
-                row: arch_list.y + b_arch_row,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        let move_idx = match &app.modal {
+        // 4. Archive sess-b and sess-c, then move sess-b -> `"项目归档"`
+        assert!(rig.toggle_archive_session("sess-b") && rig.toggle_archive_session("sess-c"));
+        rig.draw();
+        let arch_list = rig.panel(PanelZone::SidebarArchiveList);
+        rig.right_click_at(arch_list.x + 4, rig.archive_leaf_y(1));
+        rig.click_session_menu(SessionMenuAction::MoveToArchiveFolder);
+        assert!(matches!(
+            &rig.modal,
             ModalState::PopupMenu(PopupMenuState {
-                kind: PopupMenuKind::Session { items, .. },
-                ..
-            }) => items
-                .iter()
-                .position(|it| *it == SessionMenuAction::MoveToArchiveFolder)
-                .expect("MoveToArchiveFolder in archived session context menu"),
-            other => panic!("expected SessionContextMenu, got {other:?}"),
-        };
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let menu_inner = app.hits.context_menu_items_inner.expect("menu items");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: menu_inner.x + 2,
-                row: menu_inner.y + move_idx as u16,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        let existing_idx = match &app.modal {
-            ModalState::PopupMenu(PopupMenuState {
-                kind:
-                    PopupMenuKind::MoveArchiveSession {
-                        session_id, items, ..
-                    },
-                ..
-            }) => {
-                assert_eq!(session_id, "sess-b");
-                assert!(items.contains(&ArchiveMoveTarget::CreateNewFolder));
-                items
-                    .iter()
-                    .position(
-                        |t| matches!(t, ArchiveMoveTarget::ExistingFolder(f) if f == "项目归档"),
-                    )
-                    .expect("ExistingFolder 项目归档")
-            }
-            other => panic!("expected MoveArchiveSessionMenu, got {other:?}"),
-        };
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let move_menu_inner = app.hits.context_menu_items_inner.expect("move menu items");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: move_menu_inner.x + 2,
-                row: move_menu_inner.y + existing_idx as u16,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+                kind: PopupMenuKind::MoveArchiveSession { session_id, items, .. }, ..
+            }) if session_id == "sess-b" && items.contains(&ArchiveMoveTarget::CreateNewFolder)
+        ));
+        rig.click_move_archive_menu(ArchiveMoveTarget::ExistingFolder("项目归档".into()));
         assert_eq!(
-            app.archived_session_folders
+            rig.archived_session_folders
                 .get("sess-b")
                 .map(String::as_str),
             Some("项目归档")
         );
 
-        // 5. Collapse and re-expand `项目归档` folder by left-clicking its header
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let arch_list = app.hits.sidebar_archive_list.expect("archive list");
-        let folder_row = app
-            .archive_tree_rows
-            .iter()
-            .position(|r| matches!(r, ArchiveTreeRow::FolderHeader { folder_name, .. } if folder_name == "项目归档"))
-            .expect("folder row") as u16;
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: arch_list.x + 3,
-                row: arch_list.y + folder_row,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(app.collapsed_archive_folders.contains("项目归档"));
+        // 5. Collapse and re-expand `项目归档` folder
+        rig.draw();
+        let arch_list = rig.panel(PanelZone::SidebarArchiveList);
+        let folder_y = rig.archive_folder_y("项目归档");
+        rig.click_at(arch_list.x + 3, folder_y);
+        assert!(rig.collapsed_archive_folders.contains("项目归档"));
         assert!(
-            !app.archive_tree_rows
+            !rig.archive_tree_rows
                 .iter()
-                .any(|r| { matches!(r, ArchiveTreeRow::SessionLeaf { session_idx: 1, .. }) })
+                .any(|r| matches!(r, ArchiveTreeRow::SessionLeaf { session_idx: 1, .. }))
         );
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: arch_list.x + 3,
-                row: arch_list.y + folder_row,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(!app.collapsed_archive_folders.contains("项目归档"));
-        assert!(app.archive_tree_rows.iter().any(|r| {
-            matches!(
-                r,
-                ArchiveTreeRow::SessionLeaf {
-                    session_idx: 1,
-                    folder_name: Some(f),
-                    ..
-                } if f == "项目归档"
-            )
-        }));
+        rig.click_at(arch_list.x + 3, folder_y);
+        assert!(!rig.collapsed_archive_folders.contains("项目归档"));
+        assert!(rig.archive_tree_rows.iter().any(|r| matches!(
+            r,
+            ArchiveTreeRow::SessionLeaf { session_idx: 1, folder_name: Some(f), .. } if f == "项目归档"
+        )));
 
-        // 6. Move sess-c into a brand-new virtual folder `"重要客户"` via `+ 新建虚拟文件夹...`
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let arch_list = app.hits.sidebar_archive_list.expect("archive list");
-        let c_arch_row = app
-            .archive_tree_rows
-            .iter()
-            .position(|r| matches!(r, ArchiveTreeRow::SessionLeaf { session_idx: 2, .. }))
-            .expect("sess-c in archive") as u16;
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Right),
-                column: arch_list.x + 4,
-                row: arch_list.y + c_arch_row,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        let move_idx_c = match &app.modal {
-            ModalState::PopupMenu(PopupMenuState {
-                kind: PopupMenuKind::Session { items, .. },
-                ..
-            }) => items
-                .iter()
-                .position(|it| *it == SessionMenuAction::MoveToArchiveFolder)
-                .unwrap(),
-            other => panic!("expected SessionContextMenu, got {other:?}"),
-        };
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let menu_inner_c = app.hits.context_menu_items_inner.expect("menu items");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: menu_inner_c.x + 2,
-                row: menu_inner_c.y + move_idx_c as u16,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        let create_new_idx = match &app.modal {
-            ModalState::PopupMenu(PopupMenuState {
-                kind: PopupMenuKind::MoveArchiveSession { items, .. },
-                ..
-            }) => items
-                .iter()
-                .position(|t| *t == ArchiveMoveTarget::CreateNewFolder)
-                .expect("CreateNewFolder"),
-            other => panic!("expected MoveArchiveSessionMenu, got {other:?}"),
-        };
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let move_inner_c = app.hits.context_menu_items_inner.expect("move menu");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: move_inner_c.x + 2,
-                row: move_inner_c.y + create_new_idx as u16,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+        // 6. Move sess-c into a brand-new virtual folder `"重要客户"`
+        rig.draw();
+        let arch_list = rig.panel(PanelZone::SidebarArchiveList);
+        rig.right_click_at(arch_list.x + 4, rig.archive_leaf_y(2));
+        rig.click_session_menu(SessionMenuAction::MoveToArchiveFolder);
+        rig.click_move_archive_menu(ArchiveMoveTarget::CreateNewFolder);
         assert!(matches!(
-            app.modal,
-            ModalState::Prompt(PromptModalState { kind: PromptKind::CreateArchiveFolder { move_session_id: Some(ref sid),
-                .. }, .. }) if sid == "sess-c"
+            &rig.modal,
+            ModalState::Prompt(PromptModalState { kind: PromptKind::CreateArchiveFolder { move_session_id: Some(sid), .. }, .. })
+            if sid == "sess-c"
         ));
-        for ch in "重要客户".chars() {
-            handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Char(ch)), false);
-        }
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
+        rig.type_text("重要客户");
+        rig.press_key(KeyCode::Enter);
         assert_eq!(
-            app.archived_session_folders
+            rig.archived_session_folders
                 .get("sess-c")
                 .map(String::as_str),
             Some("重要客户")
         );
 
         // 7. Move sess-b back to `归档根目录`
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let arch_list = app.hits.sidebar_archive_list.expect("archive list");
-        let b_arch_row2 = app
-            .archive_tree_rows
-            .iter()
-            .position(|r| matches!(r, ArchiveTreeRow::SessionLeaf { session_idx: 1, .. }))
-            .expect("sess-b row") as u16;
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Right),
-                column: arch_list.x + 4,
-                row: arch_list.y + b_arch_row2,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        let move_idx_b2 = match &app.modal {
-            ModalState::PopupMenu(PopupMenuState {
-                kind: PopupMenuKind::Session { items, .. },
-                ..
-            }) => items
-                .iter()
-                .position(|it| *it == SessionMenuAction::MoveToArchiveFolder)
-                .unwrap(),
-            other => panic!("expected SessionContextMenu, got {other:?}"),
-        };
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let menu_inner_b2 = app.hits.context_menu_items_inner.expect("menu items");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: menu_inner_b2.x + 2,
-                row: menu_inner_b2.y + move_idx_b2 as u16,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        let root_idx = match &app.modal {
-            ModalState::PopupMenu(PopupMenuState {
-                kind: PopupMenuKind::MoveArchiveSession { items, .. },
-                ..
-            }) => items
-                .iter()
-                .position(|t| *t == ArchiveMoveTarget::ArchiveRoot)
-                .expect("ArchiveRoot"),
-            other => panic!("expected MoveArchiveSessionMenu, got {other:?}"),
-        };
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let move_inner_b2 = app.hits.context_menu_items_inner.expect("move menu");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: move_inner_b2.x + 2,
-                row: move_inner_b2.y + root_idx as u16,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(!app.archived_session_folders.contains_key("sess-b"));
+        rig.draw();
+        let arch_list = rig.panel(PanelZone::SidebarArchiveList);
+        rig.right_click_at(arch_list.x + 4, rig.archive_leaf_y(1));
+        rig.click_session_menu(SessionMenuAction::MoveToArchiveFolder);
+        rig.click_move_archive_menu(ArchiveMoveTarget::ArchiveRoot);
+        assert!(!rig.archived_session_folders.contains_key("sess-b"));
 
-        // 8. Right-click `重要客户` -> rename to `VIP客户`, then delete folder -> sess-c remains archived in root
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let arch_list = app.hits.sidebar_archive_list.expect("archive list");
-        let vip_src_row = app
-            .archive_tree_rows
-            .iter()
-            .position(|r| matches!(r, ArchiveTreeRow::FolderHeader { folder_name, .. } if folder_name == "重要客户"))
-            .expect("重要客户 header") as u16;
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Right),
-                column: arch_list.x + 3,
-                row: arch_list.y + vip_src_row,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        let rename_idx = match &app.modal {
-            ModalState::PopupMenu(PopupMenuState {
-                kind:
-                    PopupMenuKind::ArchiveFolder {
-                        folder_name, items, ..
-                    },
-                ..
-            }) => {
-                assert_eq!(folder_name, "重要客户");
-                items
-                    .iter()
-                    .position(|a| *a == ArchiveFolderMenuAction::Rename)
-                    .unwrap()
-            }
-            other => panic!("expected ArchiveFolderContextMenu, got {other:?}"),
-        };
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let fmenu = app.hits.context_menu_items_inner.expect("folder menu");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: fmenu.x + 2,
-                row: fmenu.y + rename_idx as u16,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+        // 8. Rename `重要客户` -> `VIP客户`, then delete folder -> sess-c remains archived in root
+        rig.draw();
+        let arch_list = rig.panel(PanelZone::SidebarArchiveList);
+        rig.right_click_at(arch_list.x + 3, rig.archive_folder_y("重要客户"));
+        rig.click_archive_folder_menu(ArchiveFolderMenuAction::Rename);
         if let ModalState::Prompt(PromptModalState {
             input,
             kind: PromptKind::RenameArchiveFolder { .. },
             ..
-        }) = &mut app.modal
+        }) = &mut rig.modal
         {
             *input = InputBuffer::from_text("VIP客户");
         } else {
             panic!("expected RenameArchiveFolder");
         }
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
-        assert!(app.archive_folders.contains(&"VIP客户".to_string()));
-        assert!(!app.archive_folders.contains(&"重要客户".to_string()));
+        rig.press_key(KeyCode::Enter);
+        assert!(
+            rig.archive_folders.contains(&"VIP客户".to_string())
+                && !rig.archive_folders.contains(&"重要客户".to_string())
+        );
         assert_eq!(
-            app.archived_session_folders
+            rig.archived_session_folders
                 .get("sess-c")
                 .map(String::as_str),
             Some("VIP客户")
         );
 
-        // Delete `VIP客户` -> sess-c remains archived at root
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let arch_list = app.hits.sidebar_archive_list.expect("archive list");
-        let vip_row = app
-            .archive_tree_rows
-            .iter()
-            .position(|r| matches!(r, ArchiveTreeRow::FolderHeader { folder_name, .. } if folder_name == "VIP客户"))
-            .expect("VIP客户 header") as u16;
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Right),
-                column: arch_list.x + 3,
-                row: arch_list.y + vip_row,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
+        rig.draw();
+        let arch_list = rig.panel(PanelZone::SidebarArchiveList);
+        rig.right_click_at(arch_list.x + 3, rig.archive_folder_y("VIP客户"));
+        rig.click_archive_folder_menu(ArchiveFolderMenuAction::Delete);
+        assert!(!rig.archive_folders.contains(&"VIP客户".to_string()));
+        assert!(
+            rig.is_session_archived("sess-c")
+                && !rig.archived_session_folders.contains_key("sess-c")
         );
-        let del_idx = match &app.modal {
-            ModalState::PopupMenu(PopupMenuState {
-                kind: PopupMenuKind::ArchiveFolder { items, .. },
-                ..
-            }) => items
-                .iter()
-                .position(|a| *a == ArchiveFolderMenuAction::Delete)
-                .unwrap(),
-            other => panic!("expected ArchiveFolderContextMenu, got {other:?}"),
-        };
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let fmenu2 = app.hits.context_menu_items_inner.expect("folder menu");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: fmenu2.x + 2,
-                row: fmenu2.y + del_idx as u16,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(!app.archive_folders.contains(&"VIP客户".to_string()));
-        assert!(app.is_session_archived("sess-c"));
-        assert!(!app.archived_session_folders.contains_key("sess-c"));
 
         // 9. Moving into folder then unarchiving cleans up folder mapping
-        assert!(app.move_archived_session_to_folder("sess-c", Some("项目归档"), false));
+        assert!(rig.move_archived_session_to_folder("sess-c", Some("项目归档")));
         assert_eq!(
-            app.archived_session_folders
+            rig.archived_session_folders
                 .get("sess-c")
                 .map(String::as_str),
             Some("项目归档")
         );
-        assert!(!app.toggle_archive_session("sess-c", false));
-        assert!(!app.is_session_archived("sess-c"));
-        assert!(!app.archived_session_folders.contains_key("sess-c"));
+        assert!(!rig.toggle_archive_session("sess-c"));
+        assert!(
+            !rig.is_session_archived("sess-c")
+                && !rig.archived_session_folders.contains_key("sess-c")
+        );
     }
 
     #[test]
     fn agent_ask_question_modal_supports_single_multi_custom_background_queue_and_cancel() {
-        use crate::sessions::{
-            AgentQuestionAnswer, AgentQuestionItem, AskBridgeRequest, AskBridgeResponse,
-            IncomingAgentQuestion, SessionItem,
-        };
+        use crate::sessions::AgentQuestionAnswer;
         use std::sync::mpsc;
 
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new();
-        app.live_backend = false;
-        app.sessions = vec![
-            SessionItem {
-                id: "sess-fg".into(),
-                title: "前台主会话".into(),
-                preview: "".into(),
-                workspace: "/tmp/ws-ask".into(),
-                updated_at: "2026-12-02 15:00:00".into(),
-            },
-            SessionItem {
-                id: "sess-bg".into(),
-                title: "后台并行会话".into(),
-                preview: "".into(),
-                workspace: "/tmp/ws-ask".into(),
-                updated_at: "2026-12-02 14:00:00".into(),
-            },
-        ];
-        app.selected_session = 0;
-        app.archived_ids.clear();
-        app.collapsed_workspaces.clear();
-        app.rebuild_sidebar_tree();
-
-        let (ask_tx, ask_rx) = mpsc::channel::<IncomingAgentQuestion>();
-        app.attach_ask_question_rx(ask_rx);
+        let mut rig = UiTestRig::new().with_raw_sessions(vec![
+            sess_item(
+                "sess-fg",
+                "前台主会话",
+                "",
+                "/tmp/ws-ask",
+                "2026-12-02 15:00:00",
+            ),
+            sess_item(
+                "sess-bg",
+                "后台并行会话",
+                "",
+                "/tmp/ws-ask",
+                "2026-12-02 14:00:00",
+            ),
+        ]);
+        let (ask_tx, ask_rx) = mpsc::channel();
+        rig.attach_ask_question_rx(ask_rx);
 
         // 1. Background session question queues without interrupting foreground UI and shows `[?]` badge
-        let (bg_reply_tx, bg_reply_rx) = mpsc::channel::<AskBridgeResponse>();
-        ask_tx
-            .send(IncomingAgentQuestion {
-                request: AskBridgeRequest {
-                    request_id: "req-bg".into(),
-                    session_id: "sess-bg".into(),
-                    conversation_id: "sess-bg".into(),
-                    questions: vec![AgentQuestionItem {
-                        question: "后台任务是否覆盖输出目录？".into(),
-                        options: vec!["覆盖".into(), "保留".into()],
-                        is_multi_select: false,
-                    }],
-                },
-                reply_tx: bg_reply_tx,
-            })
-            .unwrap();
-        app.poll_incoming_agent_questions();
-        assert!(matches!(app.modal, ModalState::None));
-        assert!(app.has_pending_question_for_session("sess-bg"));
-
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let sb = app.hits.sidebar_inner.expect("sidebar_inner");
-        let mut bg_row_txt = String::new();
-        for x in sb.x..sb.right() {
-            bg_row_txt.push_str(terminal.backend().buffer()[(x, sb.y + 2)].symbol());
-        }
+        let bg_reply_rx = enqueue_question(
+            &ask_tx,
+            "req-bg",
+            "sess-bg",
+            &[("后台任务是否覆盖输出目录？", &["覆盖", "保留"], false)],
+        );
+        rig.poll_incoming_agent_questions();
         assert!(
-            bg_row_txt.contains("[?]"),
-            "expected [?] badge on background row: {bg_row_txt:?}"
+            matches!(rig.modal, ModalState::None)
+                && rig.has_pending_question_for_session("sess-bg")
         );
 
-        // 2. Foreground multi-question (single-select + multi-select with custom input) opens modal immediately
-        let (fg_reply_tx, fg_reply_rx) = mpsc::channel::<AskBridgeResponse>();
-        ask_tx
-            .send(IncomingAgentQuestion {
-                request: AskBridgeRequest {
-                    request_id: "req-fg".into(),
-                    session_id: "sess-fg".into(),
-                    conversation_id: "sess-fg".into(),
-                    questions: vec![
-                        AgentQuestionItem {
-                            question: "请选择数据库引擎".into(),
-                            options: vec!["SQLite".into(), "PostgreSQL".into()],
-                            is_multi_select: false,
-                        },
-                        AgentQuestionItem {
-                            question: "需要启用哪些特性？".into(),
-                            options: vec!["全文检索".into(), "审计日志".into()],
-                            is_multi_select: true,
-                        },
-                    ],
-                },
-                reply_tx: fg_reply_tx,
-            })
-            .unwrap();
-        app.poll_incoming_agent_questions();
-        assert!(matches!(
-            app.modal,
-            ModalState::AgentQuestion { ref session_key } if session_key == "sess-fg"
-        ));
+        rig.draw();
+        let sb = rig.panel(PanelZone::SidebarInner);
+        assert!(rig.row_slice(sb.x, sb.right(), sb.y + 2).contains("[?]"));
 
-        // Render modal & click option 2 ("PostgreSQL") on question 1, then press Enter to advance to question 2
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let opt2_rect = app.hits.agent_question_option_rows[1].0;
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: opt2_rect.x + 3,
-                row: opt2_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
+        // 2. Foreground multi-question opens modal immediately
+        let fg_reply_rx = enqueue_question(
+            &ask_tx,
+            "req-fg",
+            "sess-fg",
+            &[
+                ("请选择数据库引擎", &["SQLite", "PostgreSQL"], false),
+                ("需要启用哪些特性？", &["全文检索", "审计日志"], true),
+            ],
         );
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
-        assert_eq!(app.active_agent_question().unwrap().current_q, 1);
+        rig.poll_incoming_agent_questions();
+        assert!(
+            matches!(rig.modal, ModalState::AgentQuestion { ref session_key } if session_key == "sess-fg")
+        );
 
-        // On question 2 (multi-select): toggle option 1 ("全文检索"), then click "其他" and type "限流熔断"
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Char('1')), false);
-        let custom_rect = app
+        rig.draw();
+        let opt2_rect = rig.rect_for(UiHitAction::AgentQuestionOption(1));
+        rig.click_at(opt2_rect.x + 3, opt2_rect.y);
+        rig.press_key(KeyCode::Enter);
+        assert_eq!(rig.active_agent_question().unwrap().current_q, 1);
+
+        rig.draw();
+        rig.press_key(KeyCode::Char('1'));
+        let custom_rect = rig
             .hits
-            .agent_question_option_rows
-            .last()
-            .expect("custom row")
-            .0;
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: custom_rect.x + 3,
-                row: custom_rect.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(app.active_agent_question().unwrap().editing_custom);
-        for ch in "限流熔断".chars() {
-            handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Char(ch)), false);
-        }
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
+            .registry
+            .iter()
+            .rev()
+            .find_map(|e| matches!(e.action, UiHitAction::AgentQuestionOption(_)).then_some(e.rect))
+            .expect("custom row");
+        rig.click_at(custom_rect.x + 3, custom_rect.y);
+        assert!(rig.active_agent_question().unwrap().editing_custom);
+        rig.type_text("限流熔断");
+        rig.press_key(KeyCode::Enter);
 
-        assert!(matches!(app.modal, ModalState::None));
-        assert!(!app.has_pending_question_for_session("sess-fg"));
+        assert!(
+            matches!(rig.modal, ModalState::None)
+                && !rig.has_pending_question_for_session("sess-fg")
+        );
         let fg_resp = fg_reply_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(!fg_resp.cancelled);
         assert_eq!(
@@ -6786,43 +4322,44 @@ mod tests {
             vec![
                 AgentQuestionAnswer {
                     question: "请选择数据库引擎".into(),
-                    selected: vec!["PostgreSQL".into()],
+                    selected: vec!["PostgreSQL".into()]
                 },
                 AgentQuestionAnswer {
                     question: "需要启用哪些特性？".into(),
-                    selected: vec!["全文检索".into(), "限流熔断".into()],
+                    selected: vec!["全文检索".into(), "限流熔断".into()]
                 },
             ]
         );
 
         // 3. Switching to background session auto-opens its queued question; Esc cancels cleanly
-        app.select_session_index(1);
-        assert!(matches!(
-            app.modal,
-            ModalState::AgentQuestion { ref session_key } if session_key == "sess-bg"
-        ));
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Esc), false);
-        assert!(matches!(app.modal, ModalState::None));
-        assert!(!app.has_pending_question_for_session("sess-bg"));
-        let bg_resp = bg_reply_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert!(bg_resp.cancelled);
+        rig.select_session_index(1);
+        assert!(
+            matches!(rig.modal, ModalState::AgentQuestion { ref session_key } if session_key == "sess-bg")
+        );
+        rig.press_key(KeyCode::Esc);
+        assert!(
+            matches!(rig.modal, ModalState::None)
+                && !rig.has_pending_question_for_session("sess-bg")
+        );
+        assert!(
+            bg_reply_rx
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .cancelled
+        );
     }
 
     #[test]
     fn footer_bracketless_gear_settings_button_width_click_and_active_invert_work() {
-        let mut app = App::new();
-        app.live_backend = false;
-        app.logged_in_account = Some("dev@example.com".into());
+        let mut rig = UiTestRig::new();
+        rig.logged_in_account = Some("dev@example.com".into());
+        rig.draw();
 
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("terminal");
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-
-        let settings_btn = app.hits.settings_btn.expect("settings_btn hit rect");
+        let settings_btn = rig.rect_for(UiHitAction::OpenSettings);
         assert_eq!(settings_btn.width, 3);
         assert_eq!(settings_btn.height, 1);
 
-        let buf = terminal.backend().buffer();
+        let buf = rig.buf();
         let footer = row_line(buf, settings_btn.y, 160);
         assert!(footer.contains(" \u{F013} "), "footer={footer}");
         assert!(!footer.contains("[ \u{F013} ]"), "footer={footer}");
@@ -6834,28 +4371,19 @@ mod tests {
         assert_eq!(buf[(settings_btn.x + 2, settings_btn.y)].symbol(), " ");
         assert_eq!(
             buf[(settings_btn.x + 1, settings_btn.y)].fg,
-            app.theme.accent_amber
+            rig.theme.accent_amber
         );
         assert_eq!(
             buf[(settings_btn.x + 1, settings_btn.y)].bg,
-            app.theme.bg_base
+            rig.theme.bg_base
         );
 
         // Click opens Settings modal and active state inverts all 3 columns as one pill
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: settings_btn.x + 1,
-                row: settings_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(matches!(app.modal, ModalState::Settings { .. }));
+        rig.click_at(settings_btn.x + 1, settings_btn.y);
+        assert!(matches!(rig.modal, ModalState::Settings { .. }));
 
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let active_buf = terminal.backend().buffer();
+        rig.draw();
+        let active_buf = rig.buf();
         let adj_bg = active_buf[(settings_btn.x.saturating_sub(1), settings_btn.y)].bg;
         let active_fg = active_buf[(settings_btn.x, settings_btn.y)].fg;
         let active_bg = active_buf[(settings_btn.x, settings_btn.y)].bg;
@@ -6878,833 +4406,439 @@ mod tests {
 
     #[test]
     fn sidebar_session_filter_menu_working_empty_recent_flat_wheel_and_search_work() {
-        use crate::sessions::{
-            AgentQuestionItem, AskBridgeRequest, IncomingAgentQuestion, SessionItem,
-        };
         use std::sync::mpsc;
 
-        let mut app = App::new();
-        app.live_backend = false;
-        app.archived_ids.clear();
-        app.collapsed_workspaces.clear();
-        app.private_workspaces.clear();
-        app.private_session_ids.clear();
-        app.sessions = vec![
-            SessionItem {
-                id: "s-ws1-old".into(),
-                title: "旧任务日志".into(),
-                preview: "old log".into(),
-                workspace: "/tmp/ws-alpha".into(),
-                updated_at: "2026-12-01 10:00:00".into(),
-            },
-            SessionItem {
-                id: "s-ws1-run".into(),
-                title: "修复流式抖动".into(),
-                preview: "stream fix".into(),
-                workspace: "/tmp/ws-alpha".into(),
-                updated_at: "2026-12-05 18:00:00".into(),
-            },
-            SessionItem {
-                id: "s-ws2-ask".into(),
-                title: "架构方案确认".into(),
-                preview: "ask question".into(),
-                workspace: "/tmp/ws-secret".into(),
-                updated_at: "2026-12-04 12:00:00".into(),
-            },
-            SessionItem {
-                id: "s-ws2-ext".into(),
-                title: "外部终端会话".into(),
-                preview: "locked elsewhere".into(),
-                workspace: "/tmp/ws-secret".into(),
-                updated_at: "2026-12-06 09:00:00".into(),
-            },
-            SessionItem {
-                id: "s-ws3-arch".into(),
-                title: "已归档会话".into(),
-                preview: "archived".into(),
-                workspace: "/tmp/ws-gamma".into(),
-                updated_at: "2026-12-06 09:30:00".into(),
-            },
-        ];
-        app.archived_ids.insert("s-ws3-arch".into());
-        app.private_workspaces.insert("/tmp/ws-secret".into());
-        app.simulated_locked_sessions.insert("s-ws2-ext".into());
-        app.selected_session = 0;
-        app.rebuild_sidebar_tree();
+        let mut rig = UiTestRig::new().with_raw_sessions(vec![
+            sess_item(
+                "s-ws1-old",
+                "旧任务日志",
+                "old log",
+                "/tmp/ws-alpha",
+                "2026-12-01 10:00:00",
+            ),
+            sess_item(
+                "s-ws1-run",
+                "修复流式抖动",
+                "stream fix",
+                "/tmp/ws-alpha",
+                "2026-12-05 18:00:00",
+            ),
+            sess_item(
+                "s-ws2-ask",
+                "架构方案确认",
+                "ask question",
+                "/tmp/ws-secret",
+                "2026-12-04 12:00:00",
+            ),
+            sess_item(
+                "s-ws2-ext",
+                "外部终端会话",
+                "locked elsewhere",
+                "/tmp/ws-secret",
+                "2026-12-06 09:00:00",
+            ),
+            sess_item(
+                "s-ws3-arch",
+                "已归档会话",
+                "archived",
+                "/tmp/ws-gamma",
+                "2026-12-06 09:30:00",
+            ),
+        ]);
+        rig.archived_ids.insert("s-ws3-arch".into());
+        rig.private_workspaces.insert("/tmp/ws-secret".into());
+        rig.simulated_locked_sessions.insert("s-ws2-ext".into());
+        rig.rebuild_sidebar_tree();
+        rig.draw();
 
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("terminal");
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-
-        // 1. All 4 top-border buttons exist in order without overlapping
-        let s_btn = app.hits.sidebar_search_btn.expect("search btn");
-        let a_btn = app.hits.add_workspace_btn.expect("add btn");
-        let f_btn = app.hits.sidebar_filter_btn.expect("filter btn");
-        let fold_btn = app.hits.toggle_all_workspaces_btn.expect("fold btn");
-        assert_eq!(s_btn.y, a_btn.y);
-        assert_eq!(a_btn.y, f_btn.y);
-        assert_eq!(f_btn.y, fold_btn.y);
-        assert!(s_btn.right() <= a_btn.x);
-        assert!(a_btn.right() <= f_btn.x);
-        assert!(f_btn.right() <= fold_btn.x);
-        let hdr = row_line(terminal.backend().buffer(), f_btn.y, 38);
+        let s_btn = rig.rect_for(UiHitAction::ToggleSidebarSearch);
+        let a_btn = rig.rect_for(UiHitAction::OpenAddWorkspace);
+        let f_btn = rig.rect_for(UiHitAction::OpenSidebarFilterMenu);
+        let fold_btn = rig.rect_for(UiHitAction::ToggleAllWorkspaces);
+        assert!(s_btn.y == a_btn.y && a_btn.y == f_btn.y && f_btn.y == fold_btn.y);
         assert!(
-            hdr.contains("[🔍]")
-                && hdr.contains("[+]")
-                && hdr.contains("[\u{F0232}]")
-                && hdr.contains("[\u{F0236}]"),
-            "hdr={hdr}"
+            s_btn.right() <= a_btn.x && a_btn.right() <= f_btn.x && f_btn.right() <= fold_btn.x
         );
+        let hdr = rig.row_slice(0, 38, f_btn.y);
+        for icon in ["[🔍]", "[+]", "[\u{F0232}]", "[\u{F0236}]"] {
+            assert!(hdr.contains(icon), "hdr={hdr}");
+        }
 
-        // 2. Click `[󰈲]` opens dropdown menu with live counts; Esc closes cleanly
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: f_btn.x + 1,
-                row: f_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+        rig.click_action(UiHitAction::OpenSidebarFilterMenu);
         assert!(matches!(
-            app.modal,
+            rig.modal,
             ModalState::PopupMenu(PopupMenuState {
                 selected: 0,
                 kind: PopupMenuKind::SidebarFilter,
                 ..
             })
         ));
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let menu_screen: String = {
-            let b = terminal.backend().buffer();
-            (0..b.area.height)
-                .map(|y| row_line(b, y, b.area.width))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        assert!(menu_screen.contains("会话筛选"));
-        assert!(menu_screen.contains("✓ 全部"));
-        assert!(menu_screen.contains("正在工作 (0)"));
-        assert!(menu_screen.contains("最近活跃 (4)"));
+        rig.draw();
+        for k in ["会话筛选", "✓ 全部", "正在工作 (0)", "最近活跃 (4)"] {
+            rig.assert_contains(k);
+        }
+        rig.press_key(KeyCode::Esc);
+        assert!(matches!(rig.modal, ModalState::None));
 
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Esc), false);
-        assert!(matches!(app.modal, ModalState::None));
+        rig.click_action(UiHitAction::OpenSidebarFilterMenu);
+        rig.press_key(KeyCode::Down);
+        rig.press_key(KeyCode::Enter);
+        assert_eq!(rig.sidebar_filter, SidebarSessionFilter::Working);
+        assert!(rig.sidebar_tree_rows.is_empty());
 
-        // 3. Re-open & choose `正在工作` via keyboard -> empty state with `[显示全部]` button
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: f_btn.x + 1,
-                row: f_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Down), false);
-        handle_key_with_persistence(&mut app, KeyEvent::from(KeyCode::Enter), false);
-        assert_eq!(app.sidebar_filter, SidebarSessionFilter::Working);
-        assert!(app.sidebar_tree_rows.is_empty());
+        rig.draw();
+        rig.assert_contains("暂无正在工作的会话");
+        rig.assert_contains("[显示全部]");
+        rig.click_action(UiHitAction::ClearSidebarFilter);
+        assert_eq!(rig.sidebar_filter, SidebarSessionFilter::All);
 
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let empty_screen: String = {
-            let b = terminal.backend().buffer();
-            (0..b.area.height)
-                .map(|y| row_line(b, y, b.area.width))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        assert!(empty_screen.contains("暂无正在工作的会话"));
-        assert!(empty_screen.contains("[显示全部]"));
-        let show_all_btn = app
-            .hits
-            .sidebar_filter_show_all_btn
-            .expect("show_all_btn in empty Working state");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: show_all_btn.x + 2,
-                row: show_all_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.sidebar_filter, SidebarSessionFilter::All);
-
-        // 4. Inject 1 local running turn + 1 local pending ask_question -> Working shows ONLY those 2 (never external lock)
-        let _turn_tx = app.inject_mock_active_turn("s-ws1-run", "fix streaming");
+        let _turn_tx = rig.inject_mock_active_turn("s-ws1-run", "fix streaming");
         let (ask_tx, ask_rx) = mpsc::channel();
-        app.attach_ask_question_rx(ask_rx);
-        let (q_reply_tx, _q_reply_rx) = mpsc::channel();
-        ask_tx
-            .send(IncomingAgentQuestion {
-                request: AskBridgeRequest {
-                    request_id: "req-filter".into(),
-                    session_id: "s-ws2-ask".into(),
-                    conversation_id: "s-ws2-ask".into(),
-                    questions: vec![AgentQuestionItem {
-                        question: "选择方案".into(),
-                        options: vec!["A".into(), "B".into()],
-                        is_multi_select: false,
-                    }],
-                },
-                reply_tx: q_reply_tx,
-            })
-            .unwrap();
-        app.poll_incoming_agent_questions();
+        rig.attach_ask_question_rx(ask_rx);
+        let _q_rx = enqueue_question(
+            &ask_tx,
+            "req-filter",
+            "s-ws2-ask",
+            &[("选择方案", &["A", "B"], false)],
+        );
+        rig.poll_incoming_agent_questions();
 
-        // Open filter dropdown and click `正在工作 (2)` via mouse
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let f_btn = app.hits.sidebar_filter_btn.unwrap();
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: f_btn.x + 1,
-                row: f_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let menu_inner = app.hits.context_menu_items_inner.expect("menu inner");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: menu_inner.x + 2,
-                row: menu_inner.y + 1, // item 1: Working
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.sidebar_filter, SidebarSessionFilter::Working);
-        assert_eq!(app.sidebar_tree_rows.len(), 2);
+        rig.draw();
+        rig.click_action(UiHitAction::OpenSidebarFilterMenu);
+        rig.click_popup_row(1);
+        assert_eq!(rig.sidebar_filter, SidebarSessionFilter::Working);
+        assert_eq!(rig.sidebar_tree_rows.len(), 2);
         assert!(matches!(
-            app.sidebar_tree_rows[0],
+            rig.sidebar_tree_rows[0],
             SidebarTreeRow::FlatSession { session_idx: 2, .. }
         ));
         assert!(matches!(
-            app.sidebar_tree_rows[1],
+            rig.sidebar_tree_rows[1],
             SidebarTreeRow::FlatSession { session_idx: 1, .. }
         ));
 
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let work_buf = terminal.backend().buffer();
-        let f_btn = app.hits.sidebar_filter_btn.unwrap();
-        assert_eq!(work_buf[(f_btn.x + 1, f_btn.y)].bg, app.theme.accent_brand);
-        let fold_btn = app.hits.toggle_all_workspaces_btn.unwrap();
+        rig.draw();
+        let work_buf = rig.buf();
+        let f_btn = rig.rect_for(UiHitAction::OpenSidebarFilterMenu);
+        let fold_btn = rig.rect_for(UiHitAction::ToggleAllWorkspaces);
+        let clear_btn = rig.rect_for(UiHitAction::ClearSidebarFilter);
+        assert_eq!(work_buf[(f_btn.x + 1, f_btn.y)].bg, rig.theme.accent_brand);
         assert_eq!(
             work_buf[(fold_btn.x + 1, fold_btn.y)].fg,
-            app.theme.fg_muted
+            rig.theme.fg_muted
         );
-        let clear_btn = app.hits.sidebar_filter_clear_btn.expect("filter clear [×]");
         let banner = row_line(work_buf, clear_btn.y, 38);
-        assert!(
-            banner.contains("筛选: 正在工作 (2)") && banner.contains("[×]"),
-            "banner={banner}"
-        );
+        assert!(banner.contains("筛选: 正在工作 (2)") && banner.contains("[×]"));
 
-        // 5. Switch to `最近活跃`: unarchived sorted by updated_at desc, flat rows with right-aligned workspace badge (private masked), `[󰈶]` disabled
-        app.set_sidebar_filter(SidebarSessionFilter::RecentlyActive);
-        assert_eq!(app.sidebar_tree_rows.len(), 4);
-        let flat_ids: Vec<&str> = app
+        rig.set_sidebar_filter(SidebarSessionFilter::RecentlyActive);
+        let flat_ids: Vec<&str> = rig
             .sidebar_tree_rows
             .iter()
             .map(|r| match r {
                 SidebarTreeRow::FlatSession { session_idx, .. } => {
-                    app.sessions[*session_idx].id.as_str()
+                    rig.sessions[*session_idx].id.as_str()
                 }
                 other => panic!("expected FlatSession, got {other:?}"),
             })
             .collect();
         assert_eq!(
             flat_ids,
-            vec!["s-ws2-ext", "s-ws1-run", "s-ws2-ask", "s-ws1-old"]
-        );
-        // Private workspace badge is masked as asterisks (9 chars for "ws-secret")
-        if let SidebarTreeRow::FlatSession {
-            workspace_badge, ..
-        } = &app.sidebar_tree_rows[0]
-        {
-            assert_eq!(workspace_badge, "*********");
-        }
-        if let SidebarTreeRow::FlatSession {
-            workspace_badge, ..
-        } = &app.sidebar_tree_rows[1]
-        {
-            assert_eq!(workspace_badge, "ws-alpha");
-        }
-
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let fold_btn = app.hits.toggle_all_workspaces_btn.unwrap();
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: fold_btn.x + 1,
-                row: fold_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
+            ["s-ws2-ext", "s-ws1-run", "s-ws2-ask", "s-ws1-old"]
         );
         assert!(
-            app.collapsed_workspaces.is_empty(),
-            "fold button must be disabled in flat mode"
+            matches!(&rig.sidebar_tree_rows[0], SidebarTreeRow::FlatSession { workspace_badge, .. } if workspace_badge == "*********")
+        );
+        assert!(
+            matches!(&rig.sidebar_tree_rows[1], SidebarTreeRow::FlatSession { workspace_badge, .. } if workspace_badge == "ws-alpha")
         );
 
-        // Left-click flat row 1 (`s-ws1-run`) switches active session; right-click opens SessionContextMenu
-        let sb = app.hits.sidebar_inner.expect("sidebar_inner");
-        let row1_txt = row_line(terminal.backend().buffer(), sb.y + 1, 38);
-        assert!(row1_txt.contains("ws-alpha"), "row1_txt={row1_txt}");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: sb.x + 4,
-                row: sb.y + 1,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.active_session().unwrap().id, "s-ws1-run");
+        rig.draw();
+        rig.click_action(UiHitAction::ToggleAllWorkspaces);
+        assert!(rig.collapsed_workspaces.is_empty());
 
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Right),
-                column: sb.x + 4,
-                row: sb.y + 3,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
+        let sb = rig.panel(PanelZone::SidebarInner);
+        assert!(rig.row_slice(0, 38, sb.y + 1).contains("ws-alpha"));
+        rig.click_at(sb.x + 4, sb.y + 1);
+        assert_eq!(rig.active_session().unwrap().id, "s-ws1-run");
+
+        rig.right_click_at(sb.x + 4, sb.y + 3);
         assert!(matches!(
-            app.modal,
+            rig.modal,
             ModalState::PopupMenu(PopupMenuState { kind: PopupMenuKind::Session { ref session_id, .. }, .. }) if session_id == "s-ws1-old"
         ));
-        app.close_modal();
+        rig.close_modal();
 
-        // Up/Down navigation follows flat visual order (`s-ws1-run` -> `s-ws2-ask` -> `s-ws1-old`)
-        app.select_next_session();
-        assert_eq!(app.active_session().unwrap().id, "s-ws2-ask");
-        app.close_modal(); // close auto-opened AgentQuestion for s-ws2-ask
-        app.select_next_session();
-        assert_eq!(app.active_session().unwrap().id, "s-ws1-old");
+        rig.step_session(1);
+        assert_eq!(rig.active_session().unwrap().id, "s-ws2-ask");
+        rig.close_modal();
+        rig.step_session(1);
+        assert_eq!(rig.active_session().unwrap().id, "s-ws1-old");
 
-        // 6. AND stacking with `[🔍]` keyword search + `[×]` one-click clear
-        app.sidebar_search_query = InputBuffer::from_text("流式");
-        app.rebuild_sidebar_tree();
-        assert_eq!(app.sidebar_tree_rows.len(), 1);
+        rig.sidebar_search_query = InputBuffer::from_text("流式");
+        rig.rebuild_sidebar_tree();
+        assert_eq!(rig.sidebar_tree_rows.len(), 1);
         assert!(matches!(
-            app.sidebar_tree_rows[0],
+            rig.sidebar_tree_rows[0],
             SidebarTreeRow::FlatSession { session_idx: 1, .. }
         ));
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let clear_btn = app.hits.sidebar_filter_clear_btn.expect("clear btn");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: clear_btn.x + 1,
-                row: clear_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
+        rig.draw();
+        rig.click_action(UiHitAction::ClearSidebarFilter);
+        assert_eq!(
+            (rig.sidebar_filter, rig.sidebar_search_query.text.as_str()),
+            (SidebarSessionFilter::All, "流式")
         );
-        assert_eq!(app.sidebar_filter, SidebarSessionFilter::All);
-        assert_eq!(app.sidebar_search_query.text, "流式");
 
-        // 7. Mouse wheel scrolls flat list when rows exceed viewport height
-        app.clear_sidebar_search();
+        rig.clear_sidebar_search();
         for i in 0..30 {
-            app.sessions.push(SessionItem {
-                id: format!("s-extra-{i:02}"),
-                title: format!("额外会话 {i:02}"),
-                preview: String::new(),
-                workspace: "/tmp/ws-alpha".into(),
-                updated_at: format!("2026-11-{:02} 10:00:00", (i % 28) + 1),
-            });
+            rig.sessions.push(sess_item(
+                &format!("s-extra-{i:02}"),
+                &format!("额外会话 {i:02}"),
+                "",
+                "/tmp/ws-alpha",
+                &format!("2026-11-{:02} 10:00:00", (i % 28) + 1),
+            ));
         }
-        app.set_sidebar_filter(SidebarSessionFilter::RecentlyActive);
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let sb = app.hits.sidebar_inner.expect("sidebar_inner");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::ScrollDown,
-                column: sb.x + 4,
-                row: sb.y + 1,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        assert!(
-            app.sidebar_scroll_offset > 0,
-            "mouse wheel must scroll flat sidebar list"
-        );
+        rig.set_sidebar_filter(SidebarSessionFilter::RecentlyActive);
+        rig.draw();
+        let sb = rig.panel(PanelZone::SidebarInner);
+        rig.scroll_at(false, sb.x + 4, sb.y + 1);
+        rig.draw();
+        assert!(rig.sidebar_scroll_offset > 0);
     }
 
     #[test]
     fn center_chat_top_border_renders_waiting_working_idle_status_and_truncates_long_title_with_toast()
      {
-        use crate::sessions::{
-            AgentQuestionItem, AskBridgeRequest, IncomingAgentQuestion, SessionItem,
-        };
         use ratatui::style::Modifier;
         use std::sync::mpsc;
 
-        let mut app = App::new();
-        app.live_backend = false;
-        app.transcript_pending = false;
-        app.demo_anim = false;
-        app.local_pending_reply = None;
-        app.sessions = vec![SessionItem {
-            id: "s-chat-status".into(),
-            title: "常规会话".into(),
-            preview: String::new(),
-            workspace: "/tmp/ws-chat".into(),
-            updated_at: "2026-12-06 09:00:00".into(),
-        }];
-        app.selected_session = 0;
-        app.rebuild_sidebar_tree();
+        let mut rig = UiTestRig::new().with_raw_sessions(vec![sess_item(
+            "s-chat-status",
+            "常规会话",
+            "",
+            "/tmp/ws-chat",
+            "2026-12-06 09:00:00",
+        )]);
+        rig.transcript_pending = false;
+        rig.demo_anim = false;
+        rig.local_pending_reply = None;
 
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("terminal");
-
-        // 1. Idle state: `· Idle` in `fg_muted`
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let chat_inner = app.hits.chat_inner.expect("chat_inner");
+        rig.draw();
+        let chat_inner = rig.panel(PanelZone::ChatInner);
         let top_y = chat_inner.y.saturating_sub(1);
-        let buf = terminal.backend().buffer();
-        let top_row = row_line(buf, top_y, 160);
-        assert!(
-            top_row.contains("常规会话  · Idle "),
-            "expected idle status badge: {top_row}"
-        );
+        assert!(rig.row_text(top_y).contains("常规会话  · Idle "));
         let idle_x = (chat_inner.x..chat_inner.right())
-            .find(|&x| buf[(x, top_y)].symbol() == "·")
-            .expect("middle dot cell");
-        assert_eq!(buf[(idle_x, top_y)].fg, app.theme.fg_muted);
-
-        // 2. Working state: `<spinner> Working` in `accent_brand` + BOLD
-        let _turn_tx = app.inject_mock_active_turn("s-chat-status", "run work");
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let buf = terminal.backend().buffer();
-        let top_row = row_line(buf, top_y, 160);
-        assert!(
-            top_row.contains("Working "),
-            "expected Working status badge: {top_row}"
-        );
-        assert!(!top_row.contains("· Idle"));
-        let w_x = (chat_inner.x..chat_inner.right())
-            .find(|&x| buf[(x, top_y)].symbol() == "W")
-            .expect("W cell in Working");
-        assert_eq!(buf[(w_x, top_y)].fg, app.theme.accent_brand);
-        assert!(buf[(w_x, top_y)].modifier.contains(Modifier::BOLD));
-
-        // 3. Waiting state takes priority over Working when ask_question is pending: `● Waiting` in `accent_amber` + BOLD
-        let (ask_tx, ask_rx) = mpsc::channel();
-        app.attach_ask_question_rx(ask_rx);
-        let (reply_tx, _reply_rx) = mpsc::channel();
-        ask_tx
-            .send(IncomingAgentQuestion {
-                request: AskBridgeRequest {
-                    request_id: "req-status".into(),
-                    session_id: "s-chat-status".into(),
-                    conversation_id: "s-chat-status".into(),
-                    questions: vec![AgentQuestionItem {
-                        question: "确认部署？".into(),
-                        options: vec!["是".into(), "否".into()],
-                        is_multi_select: false,
-                    }],
-                },
-                reply_tx,
-            })
+            .find(|&x| rig.buf()[(x, top_y)].symbol() == "·")
             .unwrap();
-        app.poll_incoming_agent_questions();
-        app.modal = ModalState::None; // inspect un-scrimmed center panel border directly
+        assert_eq!(rig.buf()[(idle_x, top_y)].fg, rig.theme.fg_muted);
 
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let buf = terminal.backend().buffer();
-        let top_row = row_line(buf, top_y, 160);
-        assert!(
-            top_row.contains("● Waiting "),
-            "expected Waiting status badge taking priority over Working: {top_row}"
+        let _turn_tx = rig.inject_mock_active_turn("s-chat-status", "run work");
+        rig.draw();
+        let top_row = rig.row_text(top_y);
+        assert!(top_row.contains("Working ") && !top_row.contains("· Idle"));
+        let w_x = (chat_inner.x..chat_inner.right())
+            .find(|&x| rig.buf()[(x, top_y)].symbol() == "W")
+            .unwrap();
+        assert_eq!(rig.buf()[(w_x, top_y)].fg, rig.theme.accent_brand);
+        assert!(rig.buf()[(w_x, top_y)].modifier.contains(Modifier::BOLD));
+
+        let (ask_tx, ask_rx) = mpsc::channel();
+        rig.attach_ask_question_rx(ask_rx);
+        let _r_rx = enqueue_question(
+            &ask_tx,
+            "req-status",
+            "s-chat-status",
+            &[("确认部署？", &["是", "否"], false)],
         );
-        assert!(!top_row.contains("Working"));
-        let dot_x = (chat_inner.x..chat_inner.right())
-            .find(|&x| buf[(x, top_y)].symbol() == "●")
-            .expect("● cell in Waiting");
-        assert_eq!(buf[(dot_x, top_y)].fg, app.theme.accent_amber);
-        assert!(buf[(dot_x, top_y)].modifier.contains(Modifier::BOLD));
+        rig.poll_incoming_agent_questions();
+        rig.modal = ModalState::None;
 
-        // 4. Ultra-long title + active copy Toast: title truncates with `…`, status badge & Toast stay completely intact
-        app.sessions[0].title =
+        rig.draw();
+        let top_row = rig.row_text(top_y);
+        assert!(top_row.contains("● Waiting ") && !top_row.contains("Working"));
+        let dot_x = (chat_inner.x..chat_inner.right())
+            .find(|&x| rig.buf()[(x, top_y)].symbol() == "●")
+            .unwrap();
+        assert_eq!(rig.buf()[(dot_x, top_y)].fg, rig.theme.accent_amber);
+        assert!(rig.buf()[(dot_x, top_y)].modifier.contains(Modifier::BOLD));
+
+        rig.sessions[0].title =
             "这是一个非常非常非常非常非常非常非常非常非常非常非常非常非常非常非常长的会话标题用来验证防碰撞截断".into();
         let toast_str = " ✓ 复制全文（256 字符） ";
-        app.copy_toast = Some((
+        rig.copy_toast = Some((
             std::time::Instant::now() + Duration::from_secs(5),
             toast_str.into(),
         ));
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let buf = terminal.backend().buffer();
-        let top_row = row_line(buf, top_y, 160);
-        assert!(
-            top_row.contains("…  ● Waiting "),
-            "long title must truncate with ellipsis before intact status badge: {top_row}"
-        );
-        assert!(
-            top_row.contains(toast_str),
-            "copy toast must remain intact alongside truncated title & status badge: {top_row}"
-        );
+        rig.draw();
+        let top_row = rig.row_text(top_y);
+        assert!(top_row.contains("…  ● Waiting ") && top_row.contains(toast_str));
     }
 
     #[test]
     fn warm_pool_chip_icon_resident_filter_and_release_worker_context_menu_work() {
         use crate::app::SessionMenuAction;
-        use crate::sessions::{
-            AgentQuestionItem, AskBridgeRequest, IncomingAgentQuestion, SessionItem,
-        };
         use std::sync::mpsc;
 
-        let mut app = App::new();
-        app.live_backend = false;
-        app.transcript_pending = false;
-        app.demo_anim = false;
-        app.local_pending_reply = None;
-        app.archived_ids.clear();
-        app.collapsed_workspaces.clear();
-        app.private_workspaces.clear();
-        app.private_session_ids.clear();
-        app.resident_pool_session_ids.clear();
-        app.sessions = vec![
-            SessionItem {
-                id: "s-cold".into(),
-                title: "冷历史会话".into(),
-                preview: "cold".into(),
-                workspace: "/tmp/ws-alpha".into(),
-                updated_at: "2026-12-06 08:00:00".into(),
-            },
-            SessionItem {
-                id: "s-pool-old".into(),
-                title: "旧热池会话".into(),
-                preview: "pool old".into(),
-                workspace: "/tmp/ws-alpha".into(),
-                updated_at: "2026-12-03 10:00:00".into(),
-            },
-            SessionItem {
-                id: "s-pool-new".into(),
-                title: "新热池超长标题检验右对齐".into(),
-                preview: "pool new".into(),
-                workspace: "/tmp/ws-beta".into(),
-                updated_at: "2026-12-05 10:00:00".into(),
-            },
-            SessionItem {
-                id: "s-running".into(),
-                title: "运行中任务".into(),
-                preview: "running".into(),
-                workspace: "/tmp/ws-beta".into(),
-                updated_at: "2026-12-01 10:00:00".into(),
-            },
-            SessionItem {
-                id: "s-question".into(),
-                title: "待确认提问".into(),
-                preview: "ask".into(),
-                workspace: "/tmp/ws-gamma".into(),
-                updated_at: "2026-12-02 10:00:00".into(),
-            },
-            SessionItem {
-                id: "s-archived".into(),
-                title: "已归档热池".into(),
-                preview: "archived".into(),
-                workspace: "/tmp/ws-gamma".into(),
-                updated_at: "2026-12-06 09:00:00".into(),
-            },
-        ];
-        app.archived_ids.insert("s-archived".into());
-        app.selected_session = 0;
-
-        // Inject warm pool snapshot including running/question IDs to prove same-slot non-stacking
-        app.resident_pool_session_ids.insert("s-pool-old".into());
-        app.resident_pool_session_ids.insert("s-pool-new".into());
-        app.resident_pool_session_ids.insert("s-running".into());
-        app.resident_pool_session_ids.insert("s-question".into());
-        let _turn_tx = app.inject_mock_active_turn("s-running", "do work");
+        let mut rig = UiTestRig::new().with_raw_sessions(vec![
+            sess_item(
+                "s-cold",
+                "冷历史会话",
+                "cold",
+                "/tmp/ws-alpha",
+                "2026-12-06 08:00:00",
+            ),
+            sess_item(
+                "s-pool-old",
+                "旧热池会话",
+                "pool old",
+                "/tmp/ws-alpha",
+                "2026-12-03 10:00:00",
+            ),
+            sess_item(
+                "s-pool-new",
+                "新热池超长标题检验右对齐",
+                "pool new",
+                "/tmp/ws-beta",
+                "2026-12-05 10:00:00",
+            ),
+            sess_item(
+                "s-running",
+                "运行中任务",
+                "running",
+                "/tmp/ws-beta",
+                "2026-12-01 10:00:00",
+            ),
+            sess_item(
+                "s-question",
+                "待确认提问",
+                "ask",
+                "/tmp/ws-gamma",
+                "2026-12-02 10:00:00",
+            ),
+            sess_item(
+                "s-archived",
+                "已归档热池",
+                "archived",
+                "/tmp/ws-gamma",
+                "2026-12-06 09:00:00",
+            ),
+        ]);
+        rig.transcript_pending = false;
+        rig.demo_anim = false;
+        rig.local_pending_reply = None;
+        rig.archived_ids.insert("s-archived".into());
+        for id in ["s-pool-old", "s-pool-new", "s-running", "s-question"] {
+            rig.resident_pool_session_ids.insert(id.into());
+        }
+        let _turn_tx = rig.inject_mock_active_turn("s-running", "do work");
         let (ask_tx, ask_rx) = mpsc::channel();
-        app.attach_ask_question_rx(ask_rx);
-        let (q_reply_tx, _q_reply_rx) = mpsc::channel();
-        ask_tx
-            .send(IncomingAgentQuestion {
-                request: AskBridgeRequest {
-                    request_id: "req-res".into(),
-                    session_id: "s-question".into(),
-                    conversation_id: "s-question".into(),
-                    questions: vec![AgentQuestionItem {
-                        question: "是否继续".into(),
-                        options: vec!["是".into(), "否".into()],
-                        is_multi_select: false,
-                    }],
-                },
-                reply_tx: q_reply_tx,
-            })
-            .unwrap();
-        app.poll_incoming_agent_questions();
-        app.rebuild_sidebar_tree();
-
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).expect("terminal");
-
-        // 1. Tree view (`All`): idle pooled sessions render `\u{F035B}` in `accent_soft`; cold/running/question do not stack `\u{F035B}`
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let sb = app.hits.sidebar_inner.expect("sidebar_inner");
-        let buf = terminal.backend().buffer();
-        let find_tree_row_y = |app: &App, target_idx: usize| -> u16 {
-            let pos = app
-                .sidebar_tree_rows
-                .iter()
-                .position(|r| {
-                    matches!(
-                        r,
-                        SidebarTreeRow::SessionLeaf { session_idx, .. }
-                            | SidebarTreeRow::FlatSession { session_idx, .. }
-                            if *session_idx == target_idx
-                    )
-                })
-                .expect("target row in sidebar");
-            sb.y + (pos - app.sidebar_scroll_offset) as u16
-        };
-
-        let cold_row = row_line(buf, find_tree_row_y(&app, 0), 38);
-        assert!(!cold_row.contains('\u{F035B}'), "cold_row={cold_row}");
-
-        let pool_old_y = find_tree_row_y(&app, 1);
-        let pool_old_row = row_line(buf, pool_old_y, 38);
-        assert!(
-            pool_old_row.contains("\u{F035B} "),
-            "pool_old_row={pool_old_row}"
+        rig.attach_ask_question_rx(ask_rx);
+        let _q_rx = enqueue_question(
+            &ask_tx,
+            "req-res",
+            "s-question",
+            &[("是否继续", &["是", "否"], false)],
         );
+        rig.poll_incoming_agent_questions();
+        rig.rebuild_sidebar_tree();
+
+        rig.draw();
+        let sb = rig.panel(PanelZone::SidebarInner);
+        assert!(
+            !rig.row_slice(0, 38, rig.sidebar_leaf_y(0))
+                .contains('\u{F035B}')
+        );
+        let pool_old_y = rig.sidebar_leaf_y(1);
+        assert!(rig.row_slice(0, 38, pool_old_y).contains("\u{F035B} "));
         let chip_x = (sb.x..sb.right())
-            .find(|&x| buf[(x, pool_old_y)].symbol() == "\u{F035B}")
-            .expect("chip icon cell");
-        assert_eq!(buf[(chip_x, pool_old_y)].fg, app.theme.accent_soft);
-
-        let running_row = row_line(buf, find_tree_row_y(&app, 3), 38);
+            .find(|&x| rig.buf()[(x, pool_old_y)].symbol() == "\u{F035B}")
+            .unwrap();
+        assert_eq!(rig.buf()[(chip_x, pool_old_y)].fg, rig.theme.accent_soft);
         assert!(
-            !running_row.contains('\u{F035B}'),
-            "running must not stack chip: {running_row}"
+            !rig.row_slice(0, 38, rig.sidebar_leaf_y(3))
+                .contains('\u{F035B}')
         );
-        let question_row = row_line(buf, find_tree_row_y(&app, 4), 38);
-        assert!(question_row.contains("[?] "), "question_row={question_row}");
-        assert!(
-            !question_row.contains('\u{F035B}'),
-            "question must not stack chip: {question_row}"
-        );
+        let question_row = rig.row_slice(0, 38, rig.sidebar_leaf_y(4));
+        assert!(question_row.contains("[?] ") && !question_row.contains('\u{F035B}'));
 
-        // 2. Click `[󰈲]` -> 4-item dropdown menu with accurate live counts (`内存常驻 (4)`)
-        let f_btn = app.hits.sidebar_filter_btn.expect("filter btn");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: f_btn.x + 1,
-                row: f_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let menu_screen: String = {
-            let b = terminal.backend().buffer();
-            (0..b.area.height)
-                .map(|y| row_line(b, y, b.area.width))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        assert!(menu_screen.contains("✓ 全部"));
-        assert!(menu_screen.contains("正在工作 (2)"));
-        assert!(menu_screen.contains("内存常驻 (4)"));
-        assert!(menu_screen.contains("最近活跃 (5)"));
+        rig.click_action(UiHitAction::OpenSidebarFilterMenu);
+        rig.draw();
+        for k in ["✓ 全部", "正在工作 (2)", "内存常驻 (4)", "最近活跃 (5)"] {
+            rig.assert_contains(k);
+        }
+        assert_eq!(rig.panel(PanelZone::ContextMenuItemsInner).height, 4);
+        rig.click_popup_row(2);
+        assert_eq!(rig.sidebar_filter, SidebarSessionFilter::Resident);
 
-        // Click item 2 (`内存常驻`)
-        let menu_inner = app.hits.context_menu_items_inner.expect("menu inner");
-        assert_eq!(
-            menu_inner.height, 4,
-            "dropdown must show all 4 filter items"
-        );
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: menu_inner.x + 2,
-                row: menu_inner.y + 2,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.sidebar_filter, SidebarSessionFilter::Resident);
-
-        // 3. Resident flat view: strict order `[?] > running > pool(updated_at desc)`, chip + right-aligned badge, `[󰈶]` disabled
-        let res_ids: Vec<&str> = app
+        let res_ids: Vec<&str> = rig
             .sidebar_tree_rows
             .iter()
             .map(|r| match r {
                 SidebarTreeRow::FlatSession { session_idx, .. } => {
-                    app.sessions[*session_idx].id.as_str()
+                    rig.sessions[*session_idx].id.as_str()
                 }
                 other => panic!("expected FlatSession, got {other:?}"),
             })
             .collect();
         assert_eq!(
             res_ids,
-            vec!["s-question", "s-running", "s-pool-new", "s-pool-old"]
+            ["s-question", "s-running", "s-pool-new", "s-pool-old"]
         );
 
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let res_buf = terminal.backend().buffer();
-        let clear_btn = app.hits.sidebar_filter_clear_btn.expect("filter clear btn");
-        let banner = row_line(res_buf, clear_btn.y, 38);
-        assert!(
-            banner.contains("筛选: 内存常驻 (4)") && banner.contains("[×]"),
-            "banner={banner}"
+        rig.draw();
+        let clear_btn = rig.rect_for(UiHitAction::ClearSidebarFilter);
+        let banner = rig.row_slice(0, 38, clear_btn.y);
+        assert!(banner.contains("筛选: 内存常驻 (4)") && banner.contains("[×]"));
+        let fold_btn = rig.rect_for(UiHitAction::ToggleAllWorkspaces);
+        assert_eq!(
+            rig.buf()[(fold_btn.x + 1, fold_btn.y)].fg,
+            rig.theme.fg_muted
         );
-        let fold_btn = app.hits.toggle_all_workspaces_btn.expect("fold btn");
-        assert_eq!(res_buf[(fold_btn.x + 1, fold_btn.y)].fg, app.theme.fg_muted);
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: fold_btn.x + 1,
-                row: fold_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(app.collapsed_workspaces.is_empty());
+        rig.click_action(UiHitAction::ToggleAllWorkspaces);
+        assert!(rig.collapsed_workspaces.is_empty());
 
-        let sb = app.hits.sidebar_inner.expect("sidebar_inner in Resident");
-        let pool_new_flat_row = row_line(res_buf, sb.y + 2, 38);
+        let sb = rig.panel(PanelZone::SidebarInner);
+        let pool_new_flat_row = rig.row_slice(0, 38, sb.y + 2);
         assert!(
-            pool_new_flat_row.contains("\u{F035B} ") && pool_new_flat_row.contains("ws-beta"),
-            "flat row with chip must preserve right-aligned workspace badge: {pool_new_flat_row}"
-        );
-        assert!(
-            pool_new_flat_row.ends_with('│'),
-            "flat row with chip must not overflow sidebar border: {pool_new_flat_row}"
+            pool_new_flat_row.contains("\u{F035B} ")
+                && pool_new_flat_row.contains("ws-beta")
+                && pool_new_flat_row.ends_with('│')
         );
 
-        // 4. Right-click `ReleaseWorker` visibility & action
-        app.open_session_context_menu(0, 6, 6); // cold
-        match &app.modal {
-            ModalState::PopupMenu(PopupMenuState {
-                kind: PopupMenuKind::Session { items, .. },
-                ..
-            }) => {
-                assert!(!items.contains(&SessionMenuAction::ReleaseWorker));
-            }
-            other => panic!("expected SessionContextMenu for cold, got {other:?}"),
+        for idx in [0, 3] {
+            rig.open_session_context_menu(idx, 6, 6);
+            assert!(matches!(
+                &rig.modal,
+                ModalState::PopupMenu(PopupMenuState { kind: PopupMenuKind::Session { items, .. }, .. })
+                if !items.contains(&SessionMenuAction::ReleaseWorker)
+            ));
+            rig.close_modal();
         }
-        app.close_modal();
 
-        app.open_session_context_menu(3, 6, 6); // running
-        match &app.modal {
-            ModalState::PopupMenu(PopupMenuState {
-                kind: PopupMenuKind::Session { items, .. },
-                ..
-            }) => {
-                assert!(!items.contains(&SessionMenuAction::ReleaseWorker));
-            }
-            other => panic!("expected SessionContextMenu for running, got {other:?}"),
-        }
-        app.close_modal();
-
-        // Right-click row 2 (`s-pool-new`) in Resident flat list -> contains `释放内存进程`
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Right),
-                column: sb.x + 4,
-                row: sb.y + 2,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        let rel_idx = match &app.modal {
-            ModalState::PopupMenu(PopupMenuState {
-                kind:
-                    PopupMenuKind::Session {
-                        session_id, items, ..
-                    },
-                ..
-            }) => {
-                assert_eq!(session_id, "s-pool-new");
-                assert_eq!(SessionMenuAction::ReleaseWorker.label(), "释放内存进程");
-                items
-                    .iter()
-                    .position(|&it| it == SessionMenuAction::ReleaseWorker)
-                    .expect("ReleaseWorker must appear for idle pooled session")
-            }
-            other => panic!("expected SessionContextMenu for pooled session, got {other:?}"),
-        };
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let ctx_inner = app.hits.context_menu_items_inner.expect("ctx inner");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: ctx_inner.x + 2,
-                row: ctx_inner.y + rel_idx as u16,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert!(!app.is_session_in_memory_pool("s-pool-new"));
-        assert_eq!(app.sidebar_tree_rows.len(), 3);
-        assert!(app.sessions.iter().any(|s| s.id == "s-pool-new"));
+        rig.right_click_at(sb.x + 4, sb.y + 2);
+        assert_eq!(SessionMenuAction::ReleaseWorker.label(), "释放内存进程");
+        rig.click_session_menu(SessionMenuAction::ReleaseWorker);
+        assert!(!rig.is_session_in_memory_pool("s-pool-new") && rig.sidebar_tree_rows.len() == 3);
+        assert!(rig.sessions.iter().any(|s| s.id == "s-pool-new"));
         assert!(
-            app.active_copy_toast()
+            rig.active_copy_toast()
                 .is_some_and(|t| t.contains("已释放内存进程"))
         );
 
-        // Archiving an idle pooled session also evicts it from resident_pool_session_ids
-        assert!(app.is_session_in_memory_pool("s-pool-old"));
-        app.toggle_archive_session("s-pool-old", false);
-        assert!(!app.is_session_in_memory_pool("s-pool-old"));
+        assert!(rig.is_session_in_memory_pool("s-pool-old"));
+        rig.toggle_archive_session("s-pool-old");
+        assert!(!rig.is_session_in_memory_pool("s-pool-old"));
 
-        // 5. Resident empty state shows `"暂无常驻内存的会话"` + clickable `[显示全部]`
-        app.cancel_all_active_turns();
-        app.cancel_pending_question_for_session("s-question");
-        app.set_sidebar_filter(SidebarSessionFilter::Resident);
-        assert!(app.sidebar_tree_rows.is_empty());
+        rig.cancel_all_active_turns();
+        rig.cancel_pending_question_for_session("s-question");
+        rig.set_sidebar_filter(SidebarSessionFilter::Resident);
+        assert!(rig.sidebar_tree_rows.is_empty());
 
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let empty_screen: String = {
-            let b = terminal.backend().buffer();
-            (0..b.area.height)
-                .map(|y| row_line(b, y, b.area.width))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        assert!(empty_screen.contains("暂无常驻内存的会话"));
-        assert!(empty_screen.contains("[显示全部]"));
-        let show_all_btn = app
-            .hits
-            .sidebar_filter_show_all_btn
-            .expect("show_all_btn in empty Resident state");
-        handle_mouse_with_persistence(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: show_all_btn.x + 2,
-                row: show_all_btn.y,
-                modifiers: KeyModifiers::NONE,
-            },
-            false,
-        );
-        assert_eq!(app.sidebar_filter, SidebarSessionFilter::All);
+        rig.draw();
+        rig.assert_contains("暂无常驻内存的会话");
+        rig.assert_contains("[显示全部]");
+        rig.click_action(UiHitAction::ClearSidebarFilter);
+        assert_eq!(rig.sidebar_filter, SidebarSessionFilter::All);
     }
 
     fn collect_rs_files_recursively(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -7734,213 +4868,121 @@ mod tests {
 
     #[test]
     fn chat_render_cache_invalidates_across_same_index_sessions_and_streaming_edits() {
-        let mut app = App::new();
-        app.live_backend = false;
-        app.sessions = vec![
-            sessions::SessionItem {
-                id: "sess-alpha".into(),
-                title: "Alpha".into(),
-                workspace: "/tmp/ws".into(),
-                updated_at: "2026-12-06 12:00".into(),
-                preview: "hello alpha".into(),
-            },
-            sessions::SessionItem {
-                id: "sess-beta".into(),
-                title: "Beta".into(),
-                workspace: "/tmp/ws".into(),
-                updated_at: "2026-12-06 11:00".into(),
-                preview: "hello beta".into(),
-            },
+        let mut rig = UiTestRig::new();
+        rig.sessions = vec![
+            sess_item(
+                "sess-alpha",
+                "Alpha",
+                "hello alpha",
+                "/tmp/ws",
+                "2026-12-06 12:00",
+            ),
+            sess_item(
+                "sess-beta",
+                "Beta",
+                "hello beta",
+                "/tmp/ws",
+                "2026-12-06 11:00",
+            ),
         ];
-        app.selected_session = 0;
-        app.messages = vec![app::ChatMessage {
-            role: app::MessageRole::Assistant,
-            timestamp: "2026-12-06 12:00".into(),
-            thinking: None,
-            content: "UNIQUE_ALPHA_BODY".into(),
-        }];
-        app.invalidate_chat_cache();
-
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let frame1 = {
-            let b = terminal.backend().buffer();
-            (0..b.area.height)
-                .map(|y| row_line(b, y, b.area.width))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+        rig.selected_session = 0;
+        rig.messages = vec![test_msg(
+            app::MessageRole::Assistant,
+            "2026-12-06 12:00",
+            None,
+            "UNIQUE_ALPHA_BODY",
+        )];
+        rig.invalidate_chat_cache();
+        rig.draw();
+        let frame1 = rig.screen_text();
         assert!(frame1.contains("UNIQUE_ALPHA_BODY"));
 
         // Swap index 0 to a different session_id with identical message count WITHOUT calling invalidate_chat_cache()
-        app.sessions.swap(0, 1);
-        app.messages = vec![app::ChatMessage {
-            role: app::MessageRole::Assistant,
-            timestamp: "2026-12-06 11:00".into(),
-            thinking: None,
-            content: "UNIQUE_BETA_BODY".into(),
-        }];
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let frame2 = {
-            let b = terminal.backend().buffer();
-            (0..b.area.height)
-                .map(|y| row_line(b, y, b.area.width))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+        rig.sessions.swap(0, 1);
+        rig.messages = vec![test_msg(
+            app::MessageRole::Assistant,
+            "2026-12-06 11:00",
+            None,
+            "UNIQUE_BETA_BODY",
+        )];
+        rig.draw();
+        let frame2 = rig.screen_text();
         assert!(
             frame2.contains("UNIQUE_BETA_BODY") && !frame2.contains("UNIQUE_ALPHA_BODY"),
             "ChatRenderCache must auto-invalidate when session_id changes at same index"
         );
 
         // Mutate last message content length in place WITHOUT invalidating cache manually
-        app.messages[0].content.push_str(" STREAM_DELTA_42");
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let frame3 = {
-            let b = terminal.backend().buffer();
-            (0..b.area.height)
-                .map(|y| row_line(b, y, b.area.width))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+        rig.messages[0].content.push_str(" STREAM_DELTA_42");
+        rig.draw();
+        let frame3 = rig.screen_text();
         assert!(
             frame3.contains("STREAM_DELTA_42"),
             "ChatRenderCache must auto-invalidate when last message length grows"
         );
 
         // Toggling private mode must also invalidate cached key automatically
-        let prev_key = app.chat_cache.key.clone();
-        app.private_session_ids.insert("sess-beta".into());
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        assert_ne!(app.chat_cache.key, prev_key);
+        let prev_key = rig.chat_cache.key.clone();
+        rig.private_session_ids.insert("sess-beta".into());
+        rig.draw();
+        assert_ne!(rig.chat_cache.key, prev_key);
     }
 
     #[test]
     fn concurrent_same_session_ask_questions_queue_fifo_and_cancel_drains_all() {
-        let mut app = App::new();
-        app.live_backend = false;
-        app.sessions = vec![sessions::SessionItem {
-            id: "sess-ask-fifo".into(),
-            title: "Ask FIFO".into(),
-            workspace: "/tmp/ws".into(),
-            updated_at: "2026-12-06 12:00".into(),
-            preview: String::new(),
-        }];
-        app.selected_session = 0;
-        app.rebuild_sidebar_tree();
-        let sid = app.active_session().unwrap().id.clone();
+        let mut rig = UiTestRig::new().with_sessions(&[("sess-ask-fifo", "Ask FIFO", "/tmp/ws")]);
+        let sid = rig.active_session().unwrap().id.clone();
         let (tx, rx) = std::sync::mpsc::channel();
-        app.attach_ask_question_rx(rx);
+        rig.attach_ask_question_rx(rx);
 
-        let (reply_tx1, reply_rx1) = std::sync::mpsc::channel();
-        let (reply_tx2, reply_rx2) = std::sync::mpsc::channel();
-        tx.send(sessions::IncomingAgentQuestion {
-            request: sessions::AskBridgeRequest {
-                request_id: "req-1".into(),
-                session_id: sid.clone(),
-                conversation_id: sid.clone(),
-                questions: vec![sessions::AgentQuestionItem {
-                    question: "问题一：选择方案？".into(),
-                    options: vec!["方案 A".into(), "方案 B".into()],
-                    is_multi_select: false,
-                }],
-            },
-            reply_tx: reply_tx1,
-        })
-        .unwrap();
-        tx.send(sessions::IncomingAgentQuestion {
-            request: sessions::AskBridgeRequest {
-                request_id: "req-2".into(),
-                session_id: sid.clone(),
-                conversation_id: sid.clone(),
-                questions: vec![sessions::AgentQuestionItem {
-                    question: "问题二：确认发布？".into(),
-                    options: vec!["立刻发布".into(), "稍后".into()],
-                    is_multi_select: false,
-                }],
-            },
-            reply_tx: reply_tx2,
-        })
-        .unwrap();
+        let reply_rx1 = enqueue_question(
+            &tx,
+            "req-1",
+            &sid,
+            &[("问题一：选择方案？", &["方案 A", "方案 B"], false)],
+        );
+        let reply_rx2 = enqueue_question(
+            &tx,
+            "req-2",
+            &sid,
+            &[("问题二：确认发布？", &["立刻发布", "稍后"], false)],
+        );
 
-        app.poll_incoming_agent_questions();
-        assert_eq!(app.pending_question_count_for_session(&sid), 2);
-        // Q1 must NOT have been cancelled by Q2 arriving
+        rig.poll_incoming_agent_questions();
+        assert_eq!(rig.pending_question_count_for_session(&sid), 2);
         assert!(reply_rx1.try_recv().is_err());
-        assert!(matches!(
-            &app.modal,
-            app::ModalState::AgentQuestion { session_key } if session_key == &sid
-        ));
+        assert!(
+            matches!(&rig.modal, app::ModalState::AgentQuestion { session_key } if session_key == &sid)
+        );
+        rig.draw();
+        rig.assert_contains("(+1 待答)");
+        rig.assert_contains("问题一：选择方案？");
 
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let screen_q1 = {
-            let b = terminal.backend().buffer();
-            (0..b.area.height)
-                .map(|y| row_line(b, y, b.area.width))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        assert!(screen_q1.contains("(+1 待答)"));
-        assert!(screen_q1.contains("问题一：选择方案？"));
-
-        // Confirm Q1 -> delivers Q1 answer and seamlessly shows Q2
-        assert!(app.agent_question_confirm_or_advance());
+        assert!(rig.agent_question_confirm_or_advance());
         let resp1 = reply_rx1.try_recv().expect("Q1 reply delivered");
-        assert!(!resp1.cancelled);
-        assert_eq!(resp1.answers[0].selected, vec!["方案 A".to_string()]);
-        assert_eq!(app.pending_question_count_for_session(&sid), 1);
-        assert!(matches!(
-            &app.modal,
-            app::ModalState::AgentQuestion { session_key } if session_key == &sid
-        ));
+        assert!(!resp1.cancelled && resp1.answers[0].selected == ["方案 A"]);
+        assert_eq!(rig.pending_question_count_for_session(&sid), 1);
+        assert!(
+            matches!(&rig.modal, app::ModalState::AgentQuestion { session_key } if session_key == &sid)
+        );
 
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let screen_q2 = {
-            let b = terminal.backend().buffer();
-            (0..b.area.height)
-                .map(|y| row_line(b, y, b.area.width))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        assert!(screen_q2.contains("问题二：确认发布？"));
+        rig.draw();
+        rig.assert_contains("问题二：确认发布？");
 
-        // Confirm Q2 -> delivers Q2 answer and closes modal
-        assert!(app.agent_question_confirm_or_advance());
+        assert!(rig.agent_question_confirm_or_advance());
         let resp2 = reply_rx2.try_recv().expect("Q2 reply delivered");
-        assert!(!resp2.cancelled);
-        assert_eq!(resp2.answers[0].selected, vec!["立刻发布".to_string()]);
-        assert_eq!(app.pending_question_count_for_session(&sid), 0);
-        assert!(matches!(app.modal, app::ModalState::None));
+        assert!(!resp2.cancelled && resp2.answers[0].selected == ["立刻发布"]);
+        assert_eq!(rig.pending_question_count_for_session(&sid), 0);
+        assert!(matches!(rig.modal, app::ModalState::None));
 
-        // Enqueue 2 more questions and verify cancel_pending_question_for_session cancels ALL
-        let (c_tx1, c_rx1) = std::sync::mpsc::channel();
-        let (c_tx2, c_rx2) = std::sync::mpsc::channel();
-        for (req_id, rtx) in [("req-3", c_tx1), ("req-4", c_tx2)] {
-            tx.send(sessions::IncomingAgentQuestion {
-                request: sessions::AskBridgeRequest {
-                    request_id: req_id.into(),
-                    session_id: sid.clone(),
-                    conversation_id: sid.clone(),
-                    questions: vec![sessions::AgentQuestionItem {
-                        question: format!("问题 {req_id}"),
-                        options: vec!["是".into()],
-                        is_multi_select: false,
-                    }],
-                },
-                reply_tx: rtx,
-            })
-            .unwrap();
-        }
-        app.poll_incoming_agent_questions();
-        assert_eq!(app.pending_question_count_for_session(&sid), 2);
-        app.cancel_pending_question_for_session(&sid);
-        assert_eq!(app.pending_question_count_for_session(&sid), 0);
-        assert!(matches!(app.modal, app::ModalState::None));
-        assert!(c_rx1.try_recv().expect("req-3 cancelled").cancelled);
-        assert!(c_rx2.try_recv().expect("req-4 cancelled").cancelled);
+        let c_rx1 = enqueue_question(&tx, "req-3", &sid, &[("问题 req-3", &["是"], false)]);
+        let c_rx2 = enqueue_question(&tx, "req-4", &sid, &[("问题 req-4", &["是"], false)]);
+        rig.poll_incoming_agent_questions();
+        assert_eq!(rig.pending_question_count_for_session(&sid), 2);
+        rig.cancel_pending_question_for_session(&sid);
+        assert_eq!(rig.pending_question_count_for_session(&sid), 0);
+        assert!(matches!(rig.modal, app::ModalState::None));
+        assert!(c_rx1.try_recv().unwrap().cancelled && c_rx2.try_recv().unwrap().cancelled);
     }
 
     #[test]
@@ -7979,9 +5021,8 @@ mod tests {
         );
 
         // Also scan rendered 160x42 main frame + `/btw` drawer frame for `[<glyph>]`
-        let mut app = App::new();
-        app.live_backend = false;
-        app.btw_drawer = Some(app::BtwDrawerState {
+        let mut rig = UiTestRig::new();
+        rig.btw_drawer = Some(app::BtwDrawerState {
             question: "测试".into(),
             model_label: "Gemini".into(),
             answer: Some("回答正文".into()),
@@ -7990,10 +5031,8 @@ mod tests {
             scroll: 0,
             max_scroll: 0,
         });
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let buf = terminal.backend().buffer();
+        rig.draw();
+        let buf = rig.buf();
         for y in 0..buf.area.height {
             let line = row_line(buf, y, buf.area.width);
             for &g in AMBIG_GLYPHS {
@@ -8008,20 +5047,16 @@ mod tests {
 
     #[test]
     fn lint_ui_copy_invariants_across_views() {
-        let mut app = App::new();
-        app.live_backend = false;
-        app.left_bottom_tab = app::LeftBottomTab::FxRates;
-
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).unwrap();
+        let mut rig = UiTestRig::new();
+        rig.left_bottom_tab = app::LeftBottomTab::FxRates;
 
         for inverted in [false, true] {
-            app.fx_inverted = inverted;
-            terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-            let buf = terminal.backend().buffer();
+            rig.fx_inverted = inverted;
+            rig.draw();
+            let buf = rig.buf();
 
             // 1. ExchangeRates panel body rows must contain zero CJK ideographs
-            let fx_rect = app.hits.todo_panel_rect.expect("left bottom panel rect");
+            let fx_rect = rig.panel(PanelZone::TodoPanel);
             for y in (fx_rect.y + 1)..fx_rect.bottom().saturating_sub(1) {
                 let mut text = String::new();
                 for x in (fx_rect.x + 1)..fx_rect.right().saturating_sub(1) {
@@ -8039,7 +5074,7 @@ mod tests {
                 !bottom_row.contains("Token"),
                 "bottom status bar must not contain uppercase `Token`: `{bottom_row}`"
             );
-            if let Some(comp) = app.hits.composer_rect {
+            if let Some(comp) = rig.hits.panel(PanelZone::Composer) {
                 for y in comp.y..comp.bottom() {
                     let mut row_txt = String::new();
                     for x in comp.x..comp.right() {
@@ -8140,29 +5175,25 @@ mod tests {
 
     #[test]
     fn chat_viewport_virtualization_scrolls_past_u16_max_70k_lines_cleanly() {
-        let mut app = App::new();
-        app.live_backend = false;
-        app.sessions = vec![sessions::SessionItem {
-            id: "sess-70k".into(),
-            title: "Long Chat 70k".into(),
-            workspace: "/tmp/ws-70k".into(),
-            updated_at: "2026-12-06 12:00".into(),
-            preview: String::new(),
-        }];
-        app.selected_session = 0;
-        app.messages = vec![app::ChatMessage {
-            role: app::MessageRole::Assistant,
-            timestamp: "2026-12-06 12:00".into(),
-            thinking: None,
-            content: "placeholder".into(),
-        }];
-        app.auto_follow_chat = true;
-
-        let backend = TestBackend::new(160, 42);
-        let mut terminal = Terminal::new(backend).unwrap();
+        let mut rig = UiTestRig::new();
+        rig.sessions = vec![sess_item(
+            "sess-70k",
+            "Long Chat 70k",
+            "",
+            "/tmp/ws-70k",
+            "2026-12-06 12:00",
+        )];
+        rig.selected_session = 0;
+        rig.messages = vec![test_msg(
+            app::MessageRole::Assistant,
+            "2026-12-06 12:00",
+            None,
+            "placeholder",
+        )];
+        rig.auto_follow_chat = true;
         // First draw captures exact inner width & ChatCacheKey
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        let key = app.chat_cache.key.clone().expect("cache key populated");
+        rig.draw();
+        let key = rig.chat_cache.key.clone().expect("cache key populated");
 
         // Inject 70,000 pre-wrapped lines directly into the cache to test > u16::MAX virtualization
         let mut lines: Vec<ratatui::text::Line<'static>> = Vec::with_capacity(70_000);
@@ -8173,25 +5204,19 @@ mod tests {
                 lines.push(ratatui::text::Line::from("row"));
             }
         }
-        app.chat_cache.lines = std::sync::Arc::from(lines);
-        app.chat_cache.wrapped_height = 70_000;
-        app.chat_cache.key = Some(key);
+        rig.chat_cache.lines = std::sync::Arc::from(lines);
+        rig.chat_cache.wrapped_height = 70_000;
+        rig.chat_cache.key = Some(key);
 
-        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        rig.draw();
         assert!(
-            app.chat_max_scroll > u16::MAX as usize,
+            rig.chat_max_scroll > u16::MAX as usize,
             "expected chat_max_scroll > u16::MAX, got {}",
-            app.chat_max_scroll
+            rig.chat_max_scroll
         );
-        assert_eq!(app.chat_scroll, app.chat_max_scroll);
+        assert_eq!(rig.chat_scroll, rig.chat_max_scroll);
 
-        let screen = {
-            let b = terminal.backend().buffer();
-            (0..b.area.height)
-                .map(|y| row_line(b, y, b.area.width))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+        let screen = rig.screen_text();
         assert!(
             screen.contains("DEEP_LINE_70000_SENTINEL"),
             "virtualized viewport must render lines beyond 65,535"
@@ -8257,7 +5282,8 @@ mod tests {
         assert!(crate::runtime::antigravity_cli_dir().is_none());
         assert!(crate::runtime::antigravity_config_dir().is_none());
         let mut rig = UiTestRig::new();
-        assert!(!rig.app.live_backend);
+        use crate::runtime::RuntimePort;
+        assert!(!rig.app.runtime.is_live());
 
         // Exercise UiTestRig helpers cleanly (type, ctrl, click_rect, right_click_rect, screen_text)
         rig.draw();
@@ -8266,11 +5292,11 @@ mod tests {
         rig.ctrl('a');
         rig.key(KeyCode::Backspace);
         assert!(rig.app.input.text.is_empty());
-        if let Some(sb) = rig.app.hits.sidebar_inner {
+        if let Some(sb) = rig.app.hits.panel(PanelZone::SidebarInner) {
             rig.right_click_rect(Rect::new(sb.x, sb.y, 1, 1));
             rig.key(KeyCode::Esc);
         }
-        if let Some(settings_btn) = rig.app.hits.settings_btn {
+        if let Some(settings_btn) = rig.app.hits.rect_for(UiHitAction::OpenSettings) {
             rig.click_rect(settings_btn);
             rig.draw();
             assert!(rig.screen_text().contains("设置"));
@@ -8341,5 +5367,38 @@ mod tests {
         assert!(leftovers.is_empty(), "no stray .tmp files left behind");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn lint_no_persist_bool_threading_in_state() {
+        let state_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("state");
+        let mut rs_files = Vec::new();
+        collect_rs_files_recursively(&state_root, &mut rs_files);
+        assert!(!rs_files.is_empty());
+
+        let mut violations = Vec::new();
+        for file in &rs_files {
+            let content = std::fs::read_to_string(file).unwrap();
+            for (line_no, line) in prod_lines_before_mod_tests(&content) {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                if line.contains("persist: bool")
+                    || line.contains("_with_persistence")
+                    || line.contains("live_backend")
+                {
+                    violations.push(format!("{}:{}: {}", file.display(), line_no, trimmed));
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "src/state/ must route side effects via RuntimePort without `persist: bool` or `live_backend`:
+{}",
+            violations.join("\n")
+        );
     }
 }

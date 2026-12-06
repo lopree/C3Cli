@@ -1,819 +1,645 @@
 use super::*;
 
-pub(super) fn render_modal(frame: &mut Frame, app: &mut App, full_area: Rect) {
-    let blink_on = app.cursor_blink_visible();
-    match &app.modal {
-        ModalState::None => {}
-        ModalState::PopupMenu(menu) => {
-            let menu = menu.clone();
-            render_popup_menu(frame, app, full_area, &menu);
-        }
-        ModalState::Prompt(prompt) => {
-            let prompt = prompt.clone();
-            render_prompt_modal(frame, app, full_area, &prompt, blink_on);
-        }
-        ModalState::Confirm(kind) => {
-            let kind = kind.clone();
-            render_confirm_modal(frame, app, full_area, &kind);
-        }
-        ModalState::Settings {
-            tab,
-            font_cursor,
-            theme_cursor,
-            help_scroll,
-            catalog,
-            family_idx,
-            tier_indices,
-        } => {
-            render_settings_modal(
-                frame,
-                app,
-                full_area,
-                *tab,
-                *font_cursor,
-                *theme_cursor,
-                *help_scroll,
-                &catalog.clone(),
-                *family_idx,
-                &tier_indices.clone(),
-            );
-        }
-        ModalState::FilePicker {
-            all_files,
-            filter,
-            filtered,
-            selected,
-            list_scroll,
-            ..
-        } => {
-            let filter = filter.clone();
-            let filtered = filtered.clone();
-            let all_count = all_files.len();
-            let selected = *selected;
-            let list_scroll = *list_scroll;
+#[inline]
+fn hit(app: &mut App, r: Rect, a: UiHitAction) {
+    app.hits.register(HitLayer::Modal, r, a);
+}
 
-            let area = centered_rect(72, 16, full_area);
-            begin_frosted_modal_box(
-                frame.buffer_mut(),
-                &mut app.hits,
-                full_area,
-                area,
-                app.theme,
-            );
+fn fill_row_bg(spans: &mut Vec<Span<'static>>, width: u16, bg: Color) {
+    let used: usize = spans.iter().map(|s| s.content.width()).sum();
+    if let Some(pad) = (width as usize).checked_sub(used).filter(|&p| p > 0) {
+        spans.push(pad_sp(pad, bg));
+    }
+}
 
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(app.theme.border_accent))
-                .title(Span::styled(
-                    " 引用工作区文件 (@) ",
-                    Style::default()
-                        .fg(app.theme.accent_brand)
-                        .add_modifier(Modifier::BOLD),
-                ))
-                .padding(Padding::horizontal(1))
-                .style(Style::default().bg(app.theme.bg_panel));
-            let inner = block.inner(area);
-            frame.render_widget(block, area);
-            app.hits.file_picker_area = Some(area);
+#[allow(clippy::too_many_arguments)]
+fn render_header_badge_row(
+    frame: &mut Frame,
+    r: Rect,
+    pfx: (&str, Color),
+    val: (&str, Color, bool),
+    badge: (&str, Color),
+    bg: Color,
+) {
+    let max_v = (r.width as usize)
+        .saturating_sub(pfx.0.width() + badge.0.width() + 2)
+        .max(6);
+    let disp = truncate_str(val.0, max_v);
+    let gap = (r.width as usize)
+        .saturating_sub(pfx.0.width() + disp.width() + badge.0.width())
+        .max(1);
+    let vs = if val.2 {
+        spb(disp, val.1, bg)
+    } else {
+        sp(disp, val.1, bg)
+    };
+    let hdr = vec![
+        spb(pfx.0.to_string(), pfx.1, bg),
+        vs,
+        pad_sp(gap, bg),
+        sp(badge.0.to_string(), badge.1, bg),
+    ];
+    frame.render_widget(Paragraph::new(Line::from(hdr)), r);
+}
 
-            if inner.height < 3 || inner.width == 0 {
-                return;
-            }
+fn selector_mark_and_style(cur: bool, act: bool, t: Theme) -> (&'static str, Style) {
+    if cur {
+        ("▸ ", sty_bg_bold(t.accent_brand, t.bg_highlight))
+    } else if act {
+        ("* ", sty_bg_bold(t.accent_green, t.bg_panel))
+    } else {
+        ("  ", sty_bg(t.fg_primary, t.bg_panel))
+    }
+}
 
-            let rows = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(1),
-                    Constraint::Length(1),
-                    Constraint::Min(1),
-                ])
-                .split(inner);
+struct ModalBodyFrame {
+    header: Rect,
+    top_sep: Rect,
+    body: Rect,
+    bot_sep: Rect,
+    footer: Rect,
+}
 
-            let count_lbl = format!(" {}/{} ", filtered.len(), all_count);
-            let count_w = count_lbl.width();
-            let filter_max = (rows[0].width as usize).saturating_sub(8 + count_w);
-            let filter_disp = truncate_str(&filter.text, filter_max);
-            let filter_disp_w = filter_disp.width();
-            let mut f_spans = vec![
-                Span::styled(
-                    "过滤: ",
-                    Style::default()
-                        .fg(app.theme.accent_soft)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(filter_disp, Style::default().fg(app.theme.fg_primary)),
-            ];
-            if blink_on {
-                f_spans.push(Span::styled(
-                    "▁",
-                    Style::default()
-                        .fg(app.theme.accent_brand)
-                        .add_modifier(Modifier::BOLD),
-                ));
-            }
-            let used_w: usize = f_spans.iter().map(|s| s.content.width()).sum();
-            let pad = (rows[0].width as usize).saturating_sub(used_w + count_w);
-            if pad > 0 {
-                f_spans.push(Span::raw(" ".repeat(pad)));
-            }
-            f_spans.push(Span::styled(
-                count_lbl,
-                Style::default().fg(app.theme.fg_muted),
-            ));
-            frame.render_widget(Paragraph::new(Line::from(f_spans)), rows[0]);
-            if rows[0].width > 6 && rows[0].height >= 1 {
-                let cx = rows[0]
-                    .x
-                    .saturating_add(
-                        ("过滤: ".width() + filter.cursor_display_width().min(filter_disp_w))
-                            as u16,
-                    )
-                    .min(rows[0].right().saturating_sub(1));
-                frame.set_cursor_position((cx, rows[0].y));
-            }
-
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    "─".repeat(rows[1].width as usize),
-                    Style::default().fg(app.theme.border_dim),
-                )),
-                rows[1],
-            );
-
-            let list_area = rows[2];
-            app.hits.file_picker_list_inner = Some(Rect {
-                x: area.x.saturating_add(1),
-                y: list_area.y,
-                width: area.width.saturating_sub(2),
-                height: list_area.height,
-            });
-
-            if filtered.is_empty() {
-                frame.render_widget(
-                    Paragraph::new(Line::from(Span::styled(
-                        "未找到匹配的工作区文件",
-                        Style::default().fg(app.theme.fg_muted),
-                    ))),
-                    list_area,
-                );
-            } else {
-                let win = list_area.height as usize;
-                let end = (list_scroll + win).min(filtered.len());
-                let file_lines: Vec<Line<'static>> = filtered[list_scroll..end]
-                    .iter()
-                    .enumerate()
-                    .map(|(offset, rel)| {
-                        let idx = list_scroll + offset;
-                        let is_sel = idx == selected;
-                        let pfx = if is_sel { "▸ @" } else { "  @" };
-                        let st = if is_sel {
-                            Style::default()
-                                .fg(app.theme.accent_brand)
-                                .bg(app.theme.bg_highlight)
-                                .add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default().fg(app.theme.fg_primary)
-                        };
-                        Line::from(Span::styled(
-                            pad_or_truncate(&format!("{pfx}{rel}"), list_area.width as usize),
-                            st,
-                        ))
-                    })
-                    .collect();
-                frame.render_widget(Paragraph::new(file_lines), list_area);
-            }
-        }
-        ModalState::McpPlaceholder => {
-            let w = 58u16.min(full_area.width.saturating_sub(4)).max(32);
-            let h = 9u16.min(full_area.height.saturating_sub(4)).max(7);
-            let (area, inner) = render_centered_dialog_box(
-                frame,
-                app,
-                full_area,
-                w,
-                h,
-                " MCP 服务管理 (功能布局预留) ",
-            );
-            app.hits.center_modal_area = Some(area);
-
-            if inner.width < 10 || inner.height < 3 {
-                return;
-            }
-            let body_h = inner.height.saturating_sub(2);
-            let body_rect = Rect {
-                x: inner.x,
-                y: inner.y,
-                width: inner.width,
-                height: body_h,
-            };
-            let bw = body_rect.width as usize;
-            let info_lines = vec![
-                Line::from(Span::styled(
-                    truncate_str("· MCP 按钮与弹窗入口已就位，具体管理功能待后续实现", bw),
-                    Style::default().fg(app.theme.fg_primary),
-                )),
-                Line::from(Span::styled(
-                    truncate_str("· 后续将支持查看服务状态、启用/禁用与增删配置", bw),
-                    Style::default().fg(app.theme.fg_secondary),
-                )),
-            ];
-            frame.render_widget(Paragraph::new(info_lines), body_rect);
-
-            let sep_rect = Rect {
-                x: inner.x,
-                y: inner.y + body_h,
-                width: inner.width,
-                height: 1,
-            };
-            let foot_rect = Rect {
-                x: inner.x,
-                y: inner.y + body_h + 1,
-                width: inner.width,
-                height: 1,
-            };
-            render_centered_dialog_footer(frame, app, sep_rect, foot_rect, "当前：仅界面占位");
-        }
-        ModalState::Btw => {
-            let Some(drawer) = app.btw_drawer.clone() else {
-                return;
-            };
-            let q = drawer.question;
-            let model_badge = drawer.model_label;
-            let ans_opt = drawer.answer;
-            let has_ans = ans_opt.is_some();
-            let err_opt = drawer.error;
-            let cur_scroll = drawer.scroll as usize;
-
-            let w = 82u16.min(full_area.width.saturating_sub(4)).max(36);
-            let h = 24u16.min(full_area.height.saturating_sub(4)).max(12);
-            let (area, inner) =
-                render_centered_dialog_box(frame, app, full_area, w, h, " 顺便问一下 (/btw) ");
-            app.hits.center_modal_area = Some(area);
-
-            if inner.width < 12 || inner.height < 6 {
-                return;
-            }
-
-            // Row 0: Question + active model badge
-            let q_rect = Rect {
-                x: inner.x,
-                y: inner.y,
-                width: inner.width,
-                height: 1,
-            };
-            let badge_txt = format!("[{model_badge}]");
-            let badge_w = badge_txt.width();
-            let q_prefix = "Q: ";
-            let max_q_w = (inner.width as usize)
-                .saturating_sub(q_prefix.width() + badge_w + 2)
-                .max(6);
-            let q_disp = truncate_str(&q, max_q_w);
-            let q_gap = (inner.width as usize)
-                .saturating_sub(q_prefix.width() + q_disp.width() + badge_w)
-                .max(1);
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(
-                        q_prefix,
-                        Style::default()
-                            .fg(app.theme.accent_brand)
-                            .bg(app.theme.bg_panel)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        q_disp,
-                        Style::default()
-                            .fg(app.theme.fg_primary)
-                            .bg(app.theme.bg_panel)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(" ".repeat(q_gap), Style::default().bg(app.theme.bg_panel)),
-                    Span::styled(
-                        badge_txt,
-                        Style::default()
-                            .fg(app.theme.accent_amber)
-                            .bg(app.theme.bg_panel),
-                    ),
-                ])),
-                q_rect,
-            );
-
-            // Row 1: top divider
-            let top_sep = Rect {
-                x: inner.x,
-                y: inner.y + 1,
-                width: inner.width,
-                height: 1,
-            };
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    "─".repeat(top_sep.width as usize),
-                    Style::default()
-                        .fg(app.theme.border_dim)
-                        .bg(app.theme.bg_panel),
-                )),
-                top_sep,
-            );
-
-            // Middle body (Markdown answer / error / live spinner)
-            let body_h = inner.height.saturating_sub(4);
-            let body_rect = Rect {
-                x: inner.x,
-                y: inner.y + 2,
-                width: inner.width,
-                height: body_h,
-            };
-
-            let mut max_s_out = 0usize;
-            let mut clamped_scroll_out = 0usize;
-
-            if let Some(err) = err_opt {
-                let err_lines: Vec<Line<'static>> = wrap_plain_width(&err, inner.width as usize)
-                    .into_iter()
-                    .take(body_h as usize)
-                    .map(|l| {
-                        Line::from(Span::styled(
-                            l,
-                            Style::default()
-                                .fg(app.theme.accent_red)
-                                .bg(app.theme.bg_panel),
-                        ))
-                    })
-                    .collect();
-                frame.render_widget(Paragraph::new(err_lines), body_rect);
-            } else if let Some(ans) = ans_opt {
-                let mut md_lines = crate::markdown::render_markdown_with_meta(
-                    &ans,
-                    inner.width.max(12),
-                    app.theme,
-                )
-                .0;
-                let has_sb = md_lines.len() > body_h as usize && body_h > 0 && inner.width > 16;
-                let content_w = if has_sb {
-                    inner.width.saturating_sub(1).max(12)
-                } else {
-                    inner.width
-                };
-                if has_sb {
-                    md_lines =
-                        crate::markdown::render_markdown_with_meta(&ans, content_w, app.theme).0;
-                }
-                max_s_out = md_lines.len().saturating_sub(body_h as usize);
-                clamped_scroll_out = cur_scroll.min(max_s_out);
-                let end = (clamped_scroll_out + body_h as usize).min(md_lines.len());
-                let slice_rect = Rect {
-                    x: body_rect.x,
-                    y: body_rect.y,
-                    width: content_w,
-                    height: body_rect.height,
-                };
-                frame.render_widget(
-                    Paragraph::new(md_lines[clamped_scroll_out..end].to_vec())
-                        .style(Style::default().bg(app.theme.bg_panel)),
-                    slice_rect,
-                );
-                if has_sb {
-                    let _ = render_panel_scrollbar(
-                        frame,
-                        app,
-                        area,
-                        body_rect,
-                        max_s_out,
-                        clamped_scroll_out,
-                    );
-                }
-            } else {
-                const BTW_SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-                let spin = BTW_SPINNER[app.global_spinner_frame() % BTW_SPINNER.len()];
-                let elapsed = app.btw_elapsed_secs();
-                let wait_lines = vec![
-                    Line::default(),
-                    Line::from(vec![
-                        Span::styled(
-                            format!("  {spin} "),
-                            Style::default()
-                                .fg(app.theme.accent_green)
-                                .bg(app.theme.bg_panel)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!(
-                                "正在基于当前会话上下文独立思考（不打断主任务）… {elapsed:.1}s"
-                            ),
-                            Style::default()
-                                .fg(app.theme.fg_primary)
-                                .bg(app.theme.bg_panel),
-                        ),
-                    ]),
-                    Line::from(Span::styled(
-                        "    答案仅显示在此浮窗，不会写入主对话记录；按 Esc 或 Ctrl+X 可取消",
-                        Style::default()
-                            .fg(app.theme.fg_muted)
-                            .bg(app.theme.bg_panel),
-                    )),
-                ];
-                frame.render_widget(
-                    Paragraph::new(wait_lines).style(Style::default().bg(app.theme.bg_panel)),
-                    body_rect,
-                );
-            }
-
-            if let Some(d_mut) = &mut app.btw_drawer {
-                d_mut.scroll = clamped_scroll_out.min(u16::MAX as usize) as u16;
-                d_mut.max_scroll = max_s_out.min(u16::MAX as usize) as u16;
-            }
-
-            // Bottom separator & footer action row
-            let sep_rect = Rect {
-                x: inner.x,
-                y: inner.y + 2 + body_h,
-                width: inner.width,
-                height: 1,
-            };
-            let foot_rect = Rect {
-                x: inner.x,
-                y: inner.y + 3 + body_h,
-                width: inner.width,
-                height: 1,
-            };
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    "─".repeat(sep_rect.width as usize),
-                    Style::default()
-                        .fg(app.theme.border_dim)
-                        .bg(app.theme.bg_panel),
-                )),
-                sep_rect,
-            );
-
-            let copy_lbl = "[ 复制回答 ]";
-            let close_lbl = "[ 收回 Esc ]";
-            let copy_w = if has_ans { copy_lbl.width() as u16 } else { 0 };
-            let close_w = close_lbl.width() as u16;
-            let btns_w = if has_ans {
-                copy_w + 1 + close_w
-            } else {
-                close_w
-            };
-            let left_hint = "独立侧问 · 不写入主对话";
-            let max_left_w = (foot_rect.width.saturating_sub(btns_w + 2)) as usize;
-            let left_shown = truncate_str(left_hint, max_left_w);
-            let gap = (foot_rect.width as usize)
-                .saturating_sub(left_shown.width() + btns_w as usize)
-                .max(1);
-
-            let mut foot_spans = vec![
-                Span::styled(
-                    left_shown,
-                    Style::default()
-                        .fg(app.theme.fg_muted)
-                        .bg(app.theme.bg_panel),
-                ),
-                Span::styled(" ".repeat(gap), Style::default().bg(app.theme.bg_panel)),
-            ];
-            if has_ans {
-                foot_spans.push(Span::styled(
-                    copy_lbl,
-                    Style::default()
-                        .fg(app.theme.accent_green)
-                        .bg(app.theme.bg_panel)
-                        .add_modifier(Modifier::BOLD),
-                ));
-                foot_spans.push(Span::styled(" ", Style::default().bg(app.theme.bg_panel)));
-            }
-            foot_spans.push(Span::styled(
-                close_lbl,
-                Style::default()
-                    .fg(app.theme.fg_secondary)
-                    .bg(app.theme.bg_panel),
-            ));
-            frame.render_widget(Paragraph::new(Line::from(foot_spans)), foot_rect);
-
-            let close_x = foot_rect.right().saturating_sub(close_w);
-            app.hits.modal_cancel_btn = Some(Rect {
-                x: close_x,
-                y: foot_rect.y,
-                width: close_w,
-                height: 1,
-            });
-            if has_ans {
-                app.hits.btw_copy_btn = Some(Rect {
-                    x: close_x.saturating_sub(1 + copy_w),
-                    y: foot_rect.y,
-                    width: copy_w,
-                    height: 1,
-                });
-            }
-        }
-        ModalState::AgentQuestion { session_key } => {
-            let sk = session_key.clone();
-            render_agent_question_modal(frame, app, full_area, &sk, blink_on);
-        }
-        ModalState::GlobalConfigDoc { .. } => {
-            render_global_config_doc_modal(frame, app, full_area);
-        }
-        ModalState::SkillsCatalog { .. } => {
-            render_skills_catalog_modal(frame, app, full_area);
+impl ModalBodyFrame {
+    fn from_inner(r: Rect) -> Self {
+        let bh = r.height.saturating_sub(4);
+        Self {
+            header: Rect::new(r.x, r.y, r.width, 1),
+            top_sep: Rect::new(r.x, r.y + 1, r.width, 1),
+            body: Rect::new(r.x, r.y + 2, r.width, bh),
+            bot_sep: Rect::new(r.x, r.y + 2 + bh, r.width, 1),
+            footer: Rect::new(r.x, r.y + 3 + bh, r.width, 1),
         }
     }
 }
 
-fn render_popup_menu(frame: &mut Frame, app: &mut App, full_area: Rect, menu: &PopupMenuState) {
-    let anchor = (menu.anchor_x, menu.anchor_y);
-    match &menu.kind {
-        PopupMenuKind::Workspace {
-            workspace_label,
-            items,
-            ..
-        } => {
-            let entries: Vec<(&str, bool)> = items.iter().map(|it| (it.label(), false)).collect();
-            render_flat_context_menu(
-                frame,
-                app,
-                full_area,
-                &truncate_str(workspace_label, 22),
-                app.theme.accent_amber,
-                anchor,
-                (22, 38),
-                &entries,
-                menu.selected,
-            );
+pub(super) fn render_modal(frame: &mut Frame, app: &mut App, full: Rect) {
+    let blink = app.cursor_blink_visible();
+    match app.modal.clone() {
+        ModalState::None => {}
+        ModalState::PopupMenu(m) => render_popup_menu(frame, app, full, &m),
+        ModalState::Prompt(p) => render_prompt_modal(frame, app, full, &p, blink),
+        ModalState::Confirm(k) => render_confirm_modal(frame, app, full, &k),
+        ModalState::Settings { .. } => render_settings_modal(frame, app, full),
+        ModalState::FilePicker { .. } => render_file_picker_modal(frame, app, full, blink),
+        ModalState::McpPlaceholder => render_mcp_placeholder_modal(frame, app, full),
+        ModalState::Btw => render_btw_modal(frame, app, full),
+        ModalState::AgentQuestion { session_key } => {
+            render_agent_question_modal(frame, app, full, &session_key, blink);
         }
-        PopupMenuKind::SidebarFilter => {
-            let working_cnt = app.working_sessions_count();
-            let resident_cnt = app.resident_sessions_count();
-            let recent_cnt = app.unarchived_sessions_count();
-            let owned = [
-                format!(
-                    "{}全部",
-                    if app.sidebar_filter == SidebarSessionFilter::All {
-                        "✓ "
-                    } else {
-                        "  "
-                    }
-                ),
-                format!(
-                    "{}正在工作 ({working_cnt})",
-                    if app.sidebar_filter == SidebarSessionFilter::Working {
-                        "✓ "
-                    } else {
-                        "  "
-                    }
-                ),
-                format!(
-                    "{}内存常驻 ({resident_cnt})",
-                    if app.sidebar_filter == SidebarSessionFilter::Resident {
-                        "✓ "
-                    } else {
-                        "  "
-                    }
-                ),
-                format!(
-                    "{}最近活跃 ({recent_cnt})",
-                    if app.sidebar_filter == SidebarSessionFilter::RecentlyActive {
-                        "✓ "
-                    } else {
-                        "  "
-                    }
-                ),
-            ];
-            let entries: Vec<(&str, bool)> = owned.iter().map(|s| (s.as_str(), false)).collect();
-            render_flat_context_menu(
-                frame,
-                app,
-                full_area,
-                "会话筛选",
-                app.theme.accent_brand,
-                anchor,
-                (20, 26),
-                &entries,
-                menu.selected,
-            );
-        }
-        PopupMenuKind::Session {
-            session_title,
-            items,
-            ..
-        } => {
-            let entries: Vec<(&str, bool)> = items
-                .iter()
-                .map(|it| (it.label(), matches!(it, SessionMenuAction::Delete)))
-                .collect();
-            render_flat_context_menu(
-                frame,
-                app,
-                full_area,
-                &truncate_str(session_title, 20),
-                app.theme.accent_soft,
-                anchor,
-                (20, 34),
-                &entries,
-                menu.selected,
-            );
-        }
-        PopupMenuKind::ArchiveHeader { items } => {
-            let entries: Vec<(&str, bool)> = items.iter().map(|it| (it.label(), false)).collect();
-            render_flat_context_menu(
-                frame,
-                app,
-                full_area,
-                "归档",
-                app.theme.accent_soft,
-                anchor,
-                (20, 32),
-                &entries,
-                menu.selected,
-            );
-        }
-        PopupMenuKind::ArchiveFolder { folder_name, items } => {
-            let entries: Vec<(&str, bool)> = items
-                .iter()
-                .map(|it| (it.label(), matches!(it, ArchiveFolderMenuAction::Delete)))
-                .collect();
-            render_flat_context_menu(
-                frame,
-                app,
-                full_area,
-                &truncate_str(folder_name, 20),
-                app.theme.accent_amber,
-                anchor,
-                (20, 32),
-                &entries,
-                menu.selected,
-            );
-        }
-        PopupMenuKind::MoveArchiveSession { session_id, items } => {
-            let cur_folder = app.archived_session_folders.get(session_id).cloned();
-            let owned_labels: Vec<String> = items
-                .iter()
-                .map(|t| match t {
-                    ArchiveMoveTarget::ArchiveRoot => "归档根目录".to_string(),
-                    ArchiveMoveTarget::ExistingFolder(name) => {
-                        if cur_folder.as_deref() == Some(name.as_str()) {
-                            format!("✓ {name}")
-                        } else {
-                            name.clone()
-                        }
-                    }
-                    ArchiveMoveTarget::CreateNewFolder => "+ 新建虚拟文件夹...".to_string(),
-                })
-                .collect();
-            let entries: Vec<(&str, bool)> =
-                owned_labels.iter().map(|s| (s.as_str(), false)).collect();
-            render_flat_context_menu(
-                frame,
-                app,
-                full_area,
-                "移动到...",
-                app.theme.accent_brand,
-                anchor,
-                (22, 36),
-                &entries,
-                menu.selected,
-            );
-        }
-        PopupMenuKind::RightFile { title, items, .. } => {
-            let entries: Vec<(&str, bool)> = items.iter().map(|it| (it.label(), false)).collect();
-            render_flat_context_menu(
-                frame,
-                app,
-                full_area,
-                &truncate_str(title, 20),
-                app.theme.accent_soft,
-                anchor,
-                (20, 34),
-                &entries,
-                menu.selected,
-            );
-        }
-        PopupMenuKind::Todo {
-            todo_title, items, ..
-        } => {
-            let entries: Vec<(&str, bool)> = items
-                .iter()
-                .map(|it| (it.label(), matches!(it, TodoMenuAction::Delete)))
-                .collect();
-            render_flat_context_menu(
-                frame,
-                app,
-                full_area,
-                &truncate_str(todo_title, 20),
-                app.theme.accent_soft,
-                anchor,
-                (18, 30),
-                &entries,
-                menu.selected,
-            );
-        }
-        PopupMenuKind::Composer { items } => {
-            let entries: Vec<(&str, bool)> = items.iter().map(|it| (it.label(), false)).collect();
-            render_flat_context_menu(
-                frame,
-                app,
-                full_area,
-                "输入框",
-                app.theme.accent_brand,
-                anchor,
-                (14, 24),
-                &entries,
-                menu.selected,
-            );
-        }
-        PopupMenuKind::Outline { title, items, .. } => {
-            let entries: Vec<(&str, bool)> = items
-                .iter()
-                .map(|it| (it.label(), matches!(it, OutlineMenuAction::Reset)))
-                .collect();
-            render_flat_context_menu(
-                frame,
-                app,
-                full_area,
-                &truncate_str(title, 18),
-                app.theme.accent_brand,
-                anchor,
-                (18, 28),
-                &entries,
-                menu.selected,
-            );
+        ModalState::GlobalConfigDoc { .. } => render_global_config_doc_modal(frame, app, full),
+        ModalState::SkillsCatalog { .. } => render_skills_catalog_modal(frame, app, full),
+    }
+}
+
+fn open_modal_box(
+    frame: &mut Frame,
+    app: &mut App,
+    full: Rect,
+    size: (u16, u16),
+    title: &str,
+    colors: (Color, Color),
+    top_close: bool,
+) -> (Rect, Rect) {
+    let t = app.theme;
+    let area = centered_rect(size.0, size.1, full);
+    begin_frosted_modal_box(frame.buffer_mut(), &mut app.hits, full, area, t);
+    app.hits.set_panel(PanelZone::CenterModal, area);
+    let shown = if top_close {
+        truncate_str(title, area.width.saturating_sub(10) as usize)
+    } else {
+        title.to_string()
+    };
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(sty(colors.1))
+        .title(Span::styled(shown, sty_bold(colors.0)))
+        .padding(Padding::horizontal(1))
+        .style(Style::new().bg(t.bg_panel));
+    if top_close && area.width >= 36 {
+        block =
+            block.title_top(Line::from(sp(" [×] ", t.fg_secondary, t.bg_panel)).right_aligned());
+    }
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    (area, inner)
+}
+
+fn dialog_box(
+    frame: &mut Frame,
+    app: &mut App,
+    full: Rect,
+    size: (u16, u16),
+    title: &str,
+) -> (Rect, Rect) {
+    let c = (app.theme.accent_brand, app.theme.border_accent);
+    open_modal_box(frame, app, full, size, title, c, true)
+}
+
+fn render_scrollable_lines<F>(
+    frame: &mut Frame,
+    app: &mut App,
+    modal_area: Rect,
+    pane: Rect,
+    scroll: usize,
+    min_w_and_sb: (u16, bool),
+    mut build: F,
+) -> (usize, usize)
+where
+    F: FnMut(u16) -> Vec<Line<'static>>,
+{
+    let (min_w, register_sb) = min_w_and_sb;
+    let mut lines = build(pane.width.max(min_w));
+    let has_sb = lines.len() > pane.height as usize && pane.height > 0 && pane.width > 16;
+    let cw = if has_sb {
+        pane.width.saturating_sub(1).max(min_w)
+    } else {
+        pane.width
+    };
+    if has_sb {
+        lines = build(cw);
+    }
+    let max_s = lines.len().saturating_sub(pane.height as usize);
+    let clamped = scroll.min(max_s);
+    let end = (clamped + pane.height as usize).min(lines.len());
+    let bg = Style::new().bg(app.theme.bg_panel);
+    let slice_r = Rect::new(pane.x, pane.y, cw, pane.height);
+    frame.render_widget(
+        Paragraph::new(lines[clamped..end].to_vec()).style(bg),
+        slice_r,
+    );
+    if has_sb {
+        let sb = render_panel_scrollbar(frame, app, modal_area, pane, max_s, clamped);
+        if register_sb {
+            app.hits.set_panel(PanelZone::ModalBodyScrollbar, sb);
         }
     }
+    (max_s, clamped)
+}
+
+fn render_footer_bar(
+    frame: &mut Frame,
+    app: &mut App,
+    rects: (Rect, Rect),
+    left: (&str, Style),
+    btns: &[(&str, Style, UiHitAction)],
+    sep_gap: &str,
+) {
+    let (sep, foot) = rects;
+    let bg = app.theme.bg_panel;
+    render_hdiv(frame, sep, app.theme);
+    let sw = sep_gap.width() as u16;
+    let bw_sum: u16 = btns.iter().map(|(l, _, _)| l.width() as u16).sum::<u16>()
+        + sw * btns.len().saturating_sub(1) as u16;
+    let left_s = truncate_str(left.0, foot.width.saturating_sub(bw_sum + 2) as usize);
+    let gap = (foot.width as usize)
+        .saturating_sub(left_s.width() + bw_sum as usize)
+        .max(usize::from(!sep_gap.is_empty()));
+    let mut spans = vec![Span::styled(left_s, left.1), pad_sp(gap, bg)];
+    for (i, (lbl, st, _)) in btns.iter().enumerate() {
+        if i > 0 && !sep_gap.is_empty() {
+            spans.push(Span::styled(sep_gap.to_string(), Style::new().bg(bg)));
+        }
+        spans.push(Span::styled((*lbl).to_string(), *st));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), foot);
+    if foot.width >= bw_sum {
+        let mut rx = foot.right();
+        for (i, (lbl, _, act)) in btns.iter().enumerate().rev() {
+            let w = lbl.width() as u16;
+            rx = rx.saturating_sub(w);
+            hit(app, Rect::new(rx, foot.y, w, 1), *act);
+            if i > 0 {
+                rx = rx.saturating_sub(sw);
+            }
+        }
+    }
+}
+
+fn render_close_footer(frame: &mut Frame, app: &mut App, sep: Rect, foot: Rect, left: &str) {
+    let t = app.theme;
+    let bg = t.bg_panel;
+    render_hdiv(frame, sep, t);
+    let cw = "[Esc 关闭]".width() as u16;
+    let left_s = pad_or_truncate(left, foot.width.saturating_sub(cw + 2) as usize);
+    let line = Line::from(vec![
+        spb(left_s, t.accent_soft, bg),
+        pad_sp(2, bg),
+        sp("[", t.border_dim, bg),
+        sp("Esc 关闭", t.fg_secondary, bg),
+        sp("]", t.border_dim, bg),
+    ]);
+    frame.render_widget(Paragraph::new(line), foot);
+    if foot.width > cw {
+        let r = Rect::new(foot.right().saturating_sub(cw), foot.y, cw, 1);
+        hit(app, r, UiHitAction::ModalCancel);
+    }
+}
+
+fn render_action_footer(
+    frame: &mut Frame,
+    app: &mut App,
+    rects: (Rect, Rect),
+    hint: &str,
+    primary: &str,
+    secondary: &str,
+) {
+    let (t, bg) = (app.theme, app.theme.bg_panel);
+    let btns = [
+        (
+            primary,
+            sty_bg_bold(t.accent_green, bg),
+            UiHitAction::ModalPrimary,
+        ),
+        (
+            secondary,
+            sty_bg(t.accent_soft, bg),
+            UiHitAction::ModalSecondary,
+        ),
+        (
+            "[ 关闭 ]",
+            sty_bg(t.fg_secondary, bg),
+            UiHitAction::ModalCancel,
+        ),
+    ];
+    render_footer_bar(
+        frame,
+        app,
+        rects,
+        (hint, sty_bg(t.fg_muted, bg)),
+        &btns,
+        " ",
+    );
+}
+
+fn render_pill_tabs(
+    app: &mut App,
+    area: Rect,
+    tabs: &[(String, bool, UiHitAction)],
+) -> (Vec<Span<'static>>, u16) {
+    let (t, bg) = (app.theme, app.theme.bg_panel);
+    let mut spans = Vec::new();
+    let mut cx = area.x;
+    for (i, (lbl, active, act)) in tabs.iter().enumerate() {
+        if i > 0 {
+            spans.push(pad_sp(1, bg));
+            cx = cx.saturating_add(1);
+        }
+        let lw = (lbl.width() + 2) as u16;
+        if cx + lw <= area.right() {
+            hit(app, Rect::new(cx, area.y, lw, 1), *act);
+        }
+        cx = cx.saturating_add(lw);
+        if *active {
+            spans.push(spb(format!("[{lbl}]"), t.bg_base, t.accent_brand));
+        } else {
+            spans.push(sp("[", t.border_dim, bg));
+            spans.push(sp(lbl.clone(), t.fg_secondary, bg));
+            spans.push(sp("]", t.border_dim, bg));
+        }
+    }
+    (spans, cx)
+}
+
+fn render_file_picker_modal(frame: &mut Frame, app: &mut App, full: Rect, blink: bool) {
+    let ModalState::FilePicker {
+        all_files,
+        filter,
+        filtered,
+        selected,
+        list_scroll,
+        ..
+    } = app.modal.clone()
+    else {
+        return;
+    };
+    let t = app.theme;
+    let c = (t.accent_brand, t.border_accent);
+    let (area, inner) =
+        open_modal_box(frame, app, full, (72, 16), " 引用工作区文件 (@) ", c, false);
+    app.hits.set_panel(PanelZone::FilePickerArea, area);
+    if inner.height < 3 || inner.width == 0 {
+        return;
+    }
+    let r0 = Rect::new(inner.x, inner.y, inner.width, 1);
+    let r1 = Rect::new(inner.x, inner.y + 1, inner.width, 1);
+    let list_r = Rect::new(inner.x, inner.y + 2, inner.width, inner.height - 2);
+
+    let cnt = format!(" {}/{} ", filtered.len(), all_files.len());
+    let f_disp = truncate_str(
+        &filter.text,
+        (r0.width as usize).saturating_sub(8 + cnt.width()),
+    );
+    let f_w = f_disp.width();
+    let mut f_spans = vec![
+        Span::styled("过滤: ", sty_bold(t.accent_soft)),
+        Span::styled(f_disp, sty(t.fg_primary)),
+    ];
+    if blink {
+        f_spans.push(Span::styled("▁", sty_bold(t.accent_brand)));
+    }
+    let used: usize = f_spans.iter().map(|s| s.content.width()).sum();
+    let pad = (r0.width as usize).saturating_sub(used + cnt.width());
+    if pad > 0 {
+        f_spans.push(Span::raw(" ".repeat(pad)));
+    }
+    f_spans.push(Span::styled(cnt, sty(t.fg_muted)));
+    frame.render_widget(Paragraph::new(Line::from(f_spans)), r0);
+    if r0.width > 6 {
+        let off = ("过滤: ".width() + filter.cursor_display_width().min(f_w)) as u16;
+        frame.set_cursor_position((r0.x.saturating_add(off).min(r0.right() - 1), r0.y));
+    }
+
+    render_hdiv(frame, r1, t);
+    let hit_r = Rect::new(
+        area.x + 1,
+        list_r.y,
+        area.width.saturating_sub(2),
+        list_r.height,
+    );
+    app.hits.set_panel(PanelZone::FilePickerListInner, hit_r);
+
+    if filtered.is_empty() {
+        let msg = Line::from(Span::styled("未找到匹配的工作区文件", sty(t.fg_muted)));
+        frame.render_widget(Paragraph::new(msg), list_r);
+    } else {
+        let end = (list_scroll + list_r.height as usize).min(filtered.len());
+        let rows: Vec<Line<'static>> = filtered[list_scroll..end]
+            .iter()
+            .enumerate()
+            .map(|(off, rel)| {
+                let sel = list_scroll + off == selected;
+                let pfx = if sel { "▸ @" } else { "  @" };
+                let st = if sel {
+                    sty_bg_bold(t.accent_brand, t.bg_highlight)
+                } else {
+                    sty(t.fg_primary)
+                };
+                let txt = pad_or_truncate(&format!("{pfx}{rel}"), list_r.width as usize);
+                Line::from(Span::styled(txt, st))
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(rows), list_r);
+    }
+}
+
+fn render_mcp_placeholder_modal(frame: &mut Frame, app: &mut App, full: Rect) {
+    let w = 58u16.min(full.width.saturating_sub(4)).max(32);
+    let h = 9u16.min(full.height.saturating_sub(4)).max(7);
+    let (_, inner) = dialog_box(frame, app, full, (w, h), " MCP 服务管理 (功能布局预留) ");
+    if inner.width < 10 || inner.height < 3 {
+        return;
+    }
+    let (bh, bw, t) = (
+        inner.height.saturating_sub(2),
+        inner.width as usize,
+        app.theme,
+    );
+    let l1 = truncate_str("· MCP 按钮与弹窗入口已就位，具体管理功能待后续实现", bw);
+    let l2 = truncate_str("· 后续将支持查看服务状态、启用/禁用与增删配置", bw);
+    let body = vec![
+        Line::from(Span::styled(l1, sty(t.fg_primary))),
+        Line::from(Span::styled(l2, sty(t.fg_secondary))),
+    ];
+    frame.render_widget(
+        Paragraph::new(body),
+        Rect::new(inner.x, inner.y, inner.width, bh),
+    );
+    let sep = Rect::new(inner.x, inner.y + bh, inner.width, 1);
+    let foot = Rect::new(inner.x, inner.y + bh + 1, inner.width, 1);
+    render_close_footer(frame, app, sep, foot, "当前：仅界面占位");
+}
+
+fn render_btw_modal(frame: &mut Frame, app: &mut App, full: Rect) {
+    let Some(drawer) = app.btw_drawer.clone() else {
+        return;
+    };
+    let w = 82u16.min(full.width.saturating_sub(4)).max(36);
+    let h = 24u16.min(full.height.saturating_sub(4)).max(12);
+    let (area, inner) = dialog_box(frame, app, full, (w, h), " 顺便问一下 (/btw) ");
+    if inner.width < 12 || inner.height < 6 {
+        return;
+    }
+    let mf = ModalBodyFrame::from_inner(inner);
+    let (t, bg) = (app.theme, app.theme.bg_panel);
+    let badge = format!("[{}]", drawer.model_label);
+    render_header_badge_row(
+        frame,
+        mf.header,
+        ("Q: ", t.accent_brand),
+        (&drawer.question, t.fg_primary, true),
+        (&badge, t.accent_amber),
+        bg,
+    );
+    render_hdiv(frame, mf.top_sep, t);
+
+    let has_ans = drawer.answer.is_some();
+    let (max_s, clamped) = if let Some(err) = drawer.error {
+        let lines: Vec<Line<'static>> = wrap_plain_width(&err, inner.width as usize)
+            .into_iter()
+            .take(mf.body.height as usize)
+            .map(|l| Line::from(sp(l, t.accent_red, bg)))
+            .collect();
+        frame.render_widget(Paragraph::new(lines), mf.body);
+        (0, 0)
+    } else if let Some(ans) = drawer.answer {
+        render_scrollable_lines(
+            frame,
+            app,
+            area,
+            mf.body,
+            drawer.scroll as usize,
+            (12, false),
+            |cw| crate::markdown::render_markdown_with_meta(&ans, cw, t).0,
+        )
+    } else {
+        let spin = SPINNER[app.global_spinner_frame() % SPINNER.len()];
+        let wait = format!(
+            "正在基于当前会话上下文独立思考（不打断主任务）… {:.1}s",
+            app.btw_elapsed_secs()
+        );
+        let hint = "    答案仅显示在此浮窗，不会写入主对话记录；按 Esc 或 Ctrl+X 可取消";
+        let lines = vec![
+            Line::default(),
+            Line::from(vec![
+                spb(format!("  {spin} "), t.accent_green, bg),
+                sp(wait, t.fg_primary, bg),
+            ]),
+            Line::from(sp(hint, t.fg_muted, bg)),
+        ];
+        frame.render_widget(Paragraph::new(lines).style(Style::new().bg(bg)), mf.body);
+        (0, 0)
+    };
+    if let Some(d) = &mut app.btw_drawer {
+        d.scroll = clamped.min(u16::MAX as usize) as u16;
+        d.max_scroll = max_s.min(u16::MAX as usize) as u16;
+    }
+    let mut btns = Vec::with_capacity(2);
+    if has_ans {
+        btns.push((
+            "[ 复制回答 ]",
+            sty_bg_bold(t.accent_green, bg),
+            UiHitAction::BtwCopy,
+        ));
+    }
+    btns.push((
+        "[ 收回 Esc ]",
+        sty_bg(t.fg_secondary, bg),
+        UiHitAction::ModalCancel,
+    ));
+    let left = ("独立侧问 · 不写入主对话", sty_bg(t.fg_muted, bg));
+    render_footer_bar(frame, app, (mf.bot_sep, mf.footer), left, &btns, " ");
+}
+
+fn render_popup_menu(frame: &mut Frame, app: &mut App, full: Rect, menu: &PopupMenuState) {
+    let (t, bg) = (app.theme, app.theme.bg_panel);
+    let counts = (
+        app.working_sessions_count(),
+        app.resident_sessions_count(),
+        app.unarchived_sessions_count(),
+    );
+    let (title, tone, bounds, entries) =
+        menu.kind
+            .display_rows(app.sidebar_filter, counts, &app.archived_session_folders);
+    let title_fg = match tone {
+        1 => t.accent_amber,
+        2 => t.accent_soft,
+        _ => t.accent_brand,
+    };
+
+    let max_w = entries
+        .iter()
+        .map(|(l, _)| l.width() + 4)
+        .max()
+        .unwrap_or(16);
+    let w = ((title.width() + 4).max(max_w) as u16)
+        .clamp(bounds.0, bounds.1)
+        .min(full.width.saturating_sub(2));
+    let h = (entries.len() as u16 + 2)
+        .max(3)
+        .min(full.height.saturating_sub(2));
+    let x = menu
+        .anchor_x
+        .min(full.right().saturating_sub(w))
+        .max(full.x);
+    let y = menu
+        .anchor_y
+        .min(full.bottom().saturating_sub(h))
+        .max(full.y);
+    let area = Rect::new(x, y, w, h);
+
+    prepare_overlay_area(frame.buffer_mut(), area, bg);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(sty(t.border_accent))
+        .title(spb(format!(" {title} "), title_fg, bg))
+        .padding(Padding::horizontal(1))
+        .style(Style::new().bg(bg));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    app.hits.set_panel(PanelZone::ContextMenuArea, area);
+    let hit_r = Rect::new(
+        area.x + 1,
+        inner.y,
+        area.width.saturating_sub(2),
+        inner.height,
+    );
+    app.hits.set_panel(PanelZone::ContextMenuItemsInner, hit_r);
+    let rows: Vec<Line<'static>> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, (lbl, danger))| {
+            let fg = if *danger {
+                t.accent_red
+            } else if i == menu.selected {
+                t.accent_brand
+            } else {
+                t.fg_primary
+            };
+            let st = if i == menu.selected {
+                sty_bg_bold(fg, t.bg_highlight)
+            } else {
+                sty_bg(fg, bg)
+            };
+            Line::from(Span::styled(
+                pad_or_truncate(&format!(" {lbl}"), inner.width as usize),
+                st,
+            ))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(rows), inner);
 }
 
 fn render_prompt_modal(
     frame: &mut Frame,
     app: &mut App,
-    full_area: Rect,
-    prompt: &PromptModalState,
-    blink_on: bool,
+    full: Rect,
+    p: &PromptModalState,
+    blink: bool,
 ) {
-    let spec = match &prompt.kind {
-        PromptKind::RenameSession { .. } => TextInputModalSpec {
-            width: 58,
-            title: " 编辑会话名称 ",
-            title_color: app.theme.accent_brand,
-            hint: "输入新的会话标题，按 Enter 确认保存",
-            confirm_label: " [Enter 保存] ",
-            confirm_color: app.theme.accent_green,
-        },
-        PromptKind::AddWorkspace => TextInputModalSpec {
-            width: 64,
-            title: " 添加工作区（挂载本地文件夹） ",
-            title_color: app.theme.accent_green,
-            hint: "输入绝对路径或 ~/ 路径，确认后将自动新建首条会话",
-            confirm_label: " [Enter 添加] ",
-            confirm_color: app.theme.accent_green,
-        },
-        PromptKind::CreateArchiveFolder { move_session_id } => TextInputModalSpec {
-            width: 60,
-            title: " 新建归档虚拟文件夹 ",
-            title_color: app.theme.accent_green,
-            hint: if move_session_id.is_some() {
-                "输入虚拟文件夹名称，创建后将立即移入当前会话"
-            } else {
-                "输入新建归档虚拟文件夹名称，按 Enter 确认创建"
-            },
-            confirm_label: " [Enter 创建] ",
-            confirm_color: app.theme.accent_green,
-        },
-        PromptKind::RenameArchiveFolder { .. } => TextInputModalSpec {
-            width: 60,
-            title: " 重命名归档文件夹 ",
-            title_color: app.theme.accent_brand,
-            hint: "输入新的虚拟文件夹名称，按 Enter 确认保存",
-            confirm_label: " [Enter 保存] ",
-            confirm_color: app.theme.accent_brand,
-        },
-        PromptKind::RenameArtifact { .. } => TextInputModalSpec {
-            width: 60,
-            title: " 重命名产物 ",
-            title_color: app.theme.accent_brand,
-            hint: "直接修改文件名（含扩展名），按 Enter 确认保存",
-            confirm_label: " [Enter 重命名] ",
-            confirm_color: app.theme.accent_brand,
-        },
-        PromptKind::EditOutlineItem { .. } => TextInputModalSpec {
-            width: 60,
-            title: " 编辑大纲内容 ",
-            title_color: app.theme.accent_brand,
-            hint: "输入自定义大纲标题（留空保存可恢复默认自动摘要）",
-            confirm_label: " [Enter 保存] ",
-            confirm_color: app.theme.accent_green,
-        },
+    let t = app.theme;
+    let (w, title, g_title, hint, ok_lbl, g_ok) = p.kind.ui_meta();
+    let tfg = if g_title {
+        t.accent_green
+    } else {
+        t.accent_brand
     };
-    render_text_input_modal(
+    let ok_fg = if g_ok { t.accent_green } else { t.accent_brand };
+    let (_, inner) = open_modal_box(
         frame,
         app,
-        full_area,
-        blink_on,
-        spec,
-        &prompt.input,
-        prompt.error.as_deref(),
+        full,
+        (w, 8),
+        title,
+        (tfg, t.border_accent),
+        false,
     );
+    let r0 = Rect::new(inner.x, inner.y, inner.width, inner.height.min(3));
+    let field = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(sty(t.border_dim))
+        .padding(Padding::horizontal(1))
+        .style(Style::new().bg(t.bg_base));
+    let fi = field.inner(r0);
+    frame.render_widget(field, r0);
+
+    let mut spans = vec![Span::styled(p.input.text.clone(), sty(t.fg_primary))];
+    if blink && p.input.char_cursor >= p.input.text.chars().count() {
+        spans.push(Span::styled("▁", sty_bold(t.accent_brand)));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), fi);
+    if fi.width > 1 && fi.height >= 1 {
+        let cx =
+            fi.x.saturating_add(p.input.cursor_display_width() as u16)
+                .min(fi.right() - 1);
+        frame.set_cursor_position((cx, fi.y));
+    }
+    if inner.height >= 4 {
+        let (msg, fg) = p
+            .error
+            .as_deref()
+            .map_or((hint, t.fg_muted), |e| (e, t.accent_red));
+        let line = Line::from(Span::styled(
+            truncate_str(msg, inner.width as usize),
+            sty(fg),
+        ));
+        frame.render_widget(
+            Paragraph::new(line),
+            Rect::new(inner.x, inner.y + 3, inner.width, 1),
+        );
+    }
+    if inner.height >= 5 {
+        let row = Rect::new(inner.x, inner.y + 4, inner.width, 1);
+        render_modal_buttons(frame, app, row, ok_lbl, ok_fg, " [Esc 取消] ");
+    }
 }
 
-fn render_confirm_modal(frame: &mut Frame, app: &mut App, full_area: Rect, kind: &ConfirmKind) {
-    let (w, title_text, show_top_close, confirm_label, msg) = match kind {
+fn render_confirm_modal(frame: &mut Frame, app: &mut App, full: Rect, kind: &ConfirmKind) {
+    let (t, bg) = (app.theme, app.theme.bg_panel);
+    let (w, title, close, ok_lbl, msg) = match kind {
         ConfirmKind::DeleteSession { title, .. } => (
             60,
             " 确认删除会话 ",
@@ -821,21 +647,13 @@ fn render_confirm_modal(frame: &mut Frame, app: &mut App, full_area: Rect, kind:
             " [Enter 确认删除] ",
             vec![
                 Line::from(vec![
-                    Span::styled(
-                        "确认永久删除会话：",
-                        Style::default().fg(app.theme.fg_primary),
-                    ),
-                    Span::styled(
-                        format!("「{title}」"),
-                        Style::default()
-                            .fg(app.theme.accent_amber)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled("？", Style::default().fg(app.theme.fg_primary)),
+                    sf("确认永久删除会话：", t.fg_primary),
+                    sfb(format!("「{title}」"), t.accent_amber),
+                    sf("？", t.fg_primary),
                 ]),
-                Line::from(Span::styled(
+                Line::from(sf(
                     "将同步清理本地对话记录与数据库索引，删除后不可恢复。",
-                    Style::default().fg(app.theme.fg_muted),
+                    t.fg_muted,
                 )),
             ],
         ),
@@ -845,559 +663,146 @@ fn render_confirm_modal(frame: &mut Frame, app: &mut App, full_area: Rect, kind:
             true,
             " [Enter 确认退出] ",
             vec![
-                Line::from(Span::styled(
-                    "确认退出 AntiGravity 吗？",
-                    Style::default()
-                        .fg(app.theme.fg_primary)
-                        .bg(app.theme.bg_panel)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Line::from(Span::styled(
-                    "当前窗口尺寸与会话状态已自动保存。",
-                    Style::default()
-                        .fg(app.theme.fg_muted)
-                        .bg(app.theme.bg_panel),
-                )),
+                Line::from(spb("确认退出 AntiGravity 吗？", t.fg_primary, bg)),
+                Line::from(sp("当前窗口尺寸与会话状态已自动保存。", t.fg_muted, bg)),
             ],
         ),
     };
-    let area = centered_rect(w, 7, full_area);
-    begin_frosted_modal_box(
-        frame.buffer_mut(),
-        &mut app.hits,
-        full_area,
-        area,
-        app.theme,
+    let (_, inner) = open_modal_box(
+        frame,
+        app,
+        full,
+        (w, 7),
+        title,
+        (t.accent_red, t.accent_red),
+        close,
     );
-    app.hits.center_modal_area = Some(area);
-
-    let mut block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(app.theme.accent_red))
-        .title(Span::styled(
-            title_text,
-            Style::default()
-                .fg(app.theme.accent_red)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .padding(Padding::horizontal(1))
-        .style(Style::default().bg(app.theme.bg_panel));
-    if show_top_close && area.width >= 36 {
-        block = block.title_top(
-            Line::from(Span::styled(
-                " [×] ",
-                Style::default()
-                    .fg(app.theme.fg_secondary)
-                    .bg(app.theme.bg_panel),
-            ))
-            .right_aligned(),
-        );
-    }
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
     if inner.width < 10 || inner.height < 3 {
         return;
     }
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
-        .split(inner);
-
-    frame.render_widget(Paragraph::new(msg).wrap(Wrap { trim: true }), rows[0]);
-    if rows.len() > 2 && rows[2].height >= 1 {
+    frame.render_widget(
+        Paragraph::new(msg).wrap(Wrap { trim: true }),
+        Rect::new(inner.x, inner.y, inner.width, inner.height.min(3)),
+    );
+    if inner.height >= 5 {
         render_modal_buttons(
             frame,
             app,
-            rows[2],
-            confirm_label,
-            app.theme.accent_red,
+            Rect::new(inner.x, inner.y + 4, inner.width, 1),
+            ok_lbl,
+            t.accent_red,
             " [Esc 取消] ",
         );
     }
 }
 
-fn render_centered_dialog_box(
-    frame: &mut Frame,
-    app: &mut App,
-    full_area: Rect,
-    w: u16,
-    h: u16,
-    title: &str,
-) -> (Rect, Rect) {
-    let area = centered_rect(w, h, full_area);
-    begin_frosted_modal_box(
-        frame.buffer_mut(),
-        &mut app.hits,
-        full_area,
-        area,
-        app.theme,
-    );
-
-    let mut block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(app.theme.border_accent))
-        .title(Span::styled(
-            truncate_str(title, area.width.saturating_sub(10) as usize),
-            Style::default()
-                .fg(app.theme.accent_brand)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .padding(Padding::horizontal(1))
-        .style(Style::default().bg(app.theme.bg_panel));
-    if area.width >= 36 {
-        block = block.title_top(
-            Line::from(Span::styled(
-                " [×] ",
-                Style::default()
-                    .fg(app.theme.fg_secondary)
-                    .bg(app.theme.bg_panel),
-            ))
-            .right_aligned(),
-        );
-    }
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    (area, inner)
-}
-
-fn render_agent_question_modal(
-    frame: &mut Frame,
-    app: &mut App,
-    full_area: Rect,
-    session_key: &str,
-    blink_on: bool,
-) {
-    let Some(pq) = app
-        .pending_agent_questions
-        .get(session_key)
-        .and_then(|q| q.front())
-        .cloned()
-    else {
-        return;
-    };
-    if pq.questions.is_empty() {
-        return;
-    }
-    let extra_queued = app
-        .pending_question_count_for_session(session_key)
-        .saturating_sub(1);
+#[rustfmt::skip]
+fn render_agent_question_modal(frame: &mut Frame, app: &mut App, full: Rect, sk: &str, blink: bool) {
+    let Some(pq) = app.pending_agent_questions.get(sk).and_then(|q| q.front()).cloned() else { return; };
+    if pq.questions.is_empty() { return; }
+    let (t, bg) = (app.theme, app.theme.bg_panel);
+    let extra = app.pending_question_count_for_session(sk).saturating_sub(1);
     let total_q = pq.questions.len();
-    let q_idx = pq.current_q.min(total_q - 1);
-    let q_item = &pq.questions[q_idx];
-    let opt_count = q_item.options.len();
-    let cur_row = pq.cursors.get(q_idx).copied().unwrap_or(0).min(opt_count);
-    let selected_set = pq.selected_options.get(q_idx).cloned().unwrap_or_default();
-    let custom_buf = pq.custom_inputs.get(q_idx).cloned().unwrap_or_default();
+    let qi = pq.current_q.min(total_q - 1);
+    let q_item = &pq.questions[qi];
+    let opt_n = q_item.options.len();
+    let cur_row = pq.cursors.get(qi).copied().unwrap_or(0).min(opt_n);
+    let sel_set = pq.selected_options.get(qi).cloned().unwrap_or_default();
+    let custom = pq.custom_inputs.get(qi).cloned().unwrap_or_default();
 
-    let w = 76u16.min(full_area.width.saturating_sub(4)).max(46);
-    let inner_w = w.saturating_sub(4).max(20) as usize;
-    let q_wrapped = wrap_plain_width(&q_item.question, inner_w.saturating_sub(8).max(16));
-    let tab_rows = if total_q > 1 { 2u16 } else { 0u16 };
-    let desired_h = (5 + tab_rows + q_wrapped.len() as u16 + (opt_count as u16 + 1) + 2)
-        .clamp(15, 24)
-        .min(full_area.height.saturating_sub(4))
-        .max(10);
-
-    let title = match (total_q > 1, extra_queued > 0) {
-        (true, true) => format!(
-            " 请选择 · 问题 {}/{} (+{} 待答) ",
-            q_idx + 1,
-            total_q,
-            extra_queued
-        ),
-        (true, false) => format!(" 请选择 · 问题 {}/{} ", q_idx + 1, total_q),
-        (false, true) => format!(" 请选择 · 交互提问 (+{} 待答) ", extra_queued),
-        (false, false) => " 请选择 · 交互提问 ".to_string(),
+    let w = 76u16.min(full.width.saturating_sub(4)).max(46);
+    let q_wrap = wrap_plain_width(&q_item.question, w.saturating_sub(12).max(16) as usize);
+    let h = (5 + if total_q > 1 { 2 } else { 0 } + q_wrap.len() as u16 + opt_n as u16 + 3)
+        .clamp(15, 24).min(full.height.saturating_sub(4)).max(10);
+    let title = match (total_q > 1, extra > 0) {
+        (true, true) => format!(" 请选择 · 问题 {}/{} (+{} 待答) ", qi + 1, total_q, extra),
+        (true, false) => format!(" 请选择 · 问题 {}/{} ", qi + 1, total_q),
+        (false, true) => format!(" 请选择 · 交互提问 (+{} 待答) ", extra),
+        (false, false) => " 请选择 · 交互提问 ".into(),
     };
-    let (area, inner) = render_centered_dialog_box(frame, app, full_area, w, desired_h, &title);
-    app.hits.center_modal_area = Some(area);
-    app.hits.agent_question_tab_btns.clear();
-    app.hits.agent_question_option_rows.clear();
-
-    if inner.width < 12 || inner.height < 6 {
-        return;
-    }
+    let (_, inner) = dialog_box(frame, app, full, (w, h), &title);
+    if inner.width < 12 || inner.height < 6 { return; }
 
     let mut y = inner.y;
     if total_q > 1 && y + 2 < inner.bottom() {
-        let mut tab_spans: Vec<Span<'static>> = Vec::new();
-        let mut tab_rects: Vec<(Rect, usize)> = Vec::new();
-        let mut cx = inner.x;
+        let (mut spans, mut cx) = (Vec::new(), inner.x);
         for idx in 0..total_q {
             let lbl = format!(" 问题 {} ", idx + 1);
             let lw = lbl.width() as u16;
-            if cx + lw > inner.right() {
-                break;
-            }
-            let is_cur = idx == q_idx;
-            let st = if is_cur {
-                Style::default()
-                    .fg(app.theme.bg_base)
-                    .bg(app.theme.accent_brand)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-                    .fg(app.theme.fg_secondary)
-                    .bg(app.theme.bg_panel)
-            };
-            tab_spans.push(Span::styled(lbl, st));
-            tab_rects.push((
-                Rect {
-                    x: cx,
-                    y,
-                    width: lw,
-                    height: 1,
-                },
-                idx,
-            ));
+            if cx + lw > inner.right() { break; }
+            spans.push(if idx == qi { spb(lbl, t.bg_base, t.accent_brand) } else { sp(lbl, t.fg_secondary, bg) });
+            hit(app, Rect::new(cx, y, lw, 1), UiHitAction::AgentQuestionTab(idx));
             cx += lw + 1;
-            if idx + 1 < total_q && cx <= inner.right() {
-                tab_spans.push(Span::styled(" ", Style::default().bg(app.theme.bg_panel)));
-            }
+            if idx + 1 < total_q && cx <= inner.right() { spans.push(pad_sp(1, bg)); }
         }
-        frame.render_widget(
-            Paragraph::new(Line::from(tab_spans)),
-            Rect {
-                x: inner.x,
-                y,
-                width: inner.width,
-                height: 1,
-            },
-        );
-        app.hits.agent_question_tab_btns = tab_rects;
-        y += 1;
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                "─".repeat(inner.width as usize),
-                Style::default().fg(app.theme.border_dim),
-            )),
-            Rect {
-                x: inner.x,
-                y,
-                width: inner.width,
-                height: 1,
-            },
-        );
-        y += 1;
+        frame.render_widget(Paragraph::new(Line::from(spans)), Rect::new(inner.x, y, inner.width, 1));
+        render_hdiv(frame, Rect::new(inner.x, y + 1, inner.width, 1), t);
+        y += 2;
     }
 
-    let footer_start_y = inner.bottom().saturating_sub(2);
-    let mode_badge = if q_item.is_multi_select {
-        "（多选）"
-    } else {
-        "（单选）"
+    let foot_y = inner.bottom().saturating_sub(2);
+    let badge = if q_item.is_multi_select { " （多选）" } else { " （单选）" };
+    for (i, txt) in q_wrap.iter().enumerate() {
+        if y >= foot_y.saturating_sub(2) { break; }
+        let mut spans = vec![spb(txt.clone(), t.fg_primary, bg)];
+        if i == 0 { spans.push(sp(badge, t.accent_amber, bg)); }
+        frame.render_widget(Paragraph::new(Line::from(spans)), Rect::new(inner.x, y, inner.width, 1));
+        y += 1;
+    }
+    if y < foot_y.saturating_sub(1) { y += 1; }
+
+    let avail = foot_y.saturating_sub(y) as usize;
+    let total_rows = opt_n + 1;
+    let start = if total_rows <= avail || cur_row < avail { 0 } else { (cur_row + 1).saturating_sub(avail) };
+    let marker_of = |multi, on| match (multi, on) {
+        (true, true) => "☑ ", (true, false) => "☐ ", (false, true) => "● ", (false, false) => "○ ",
     };
-    for (line_i, line_txt) in q_wrapped.iter().enumerate() {
-        if y >= footer_start_y.saturating_sub(2) {
-            break;
-        }
-        let mut spans = vec![Span::styled(
-            line_txt.clone(),
-            Style::default()
-                .fg(app.theme.fg_primary)
-                .bg(app.theme.bg_panel)
-                .add_modifier(Modifier::BOLD),
-        )];
-        if line_i == 0 {
-            spans.push(Span::styled(
-                format!(" {mode_badge}"),
-                Style::default()
-                    .fg(app.theme.accent_amber)
-                    .bg(app.theme.bg_panel),
-            ));
-        }
-        frame.render_widget(
-            Paragraph::new(Line::from(spans)),
-            Rect {
-                x: inner.x,
-                y,
-                width: inner.width,
-                height: 1,
-            },
-        );
-        y += 1;
-    }
-    if y < footer_start_y.saturating_sub(1) {
-        y += 1;
-    }
 
-    let options_avail_h = footer_start_y.saturating_sub(y) as usize;
-    let total_rows = opt_count + 1;
-    let scroll_start = if total_rows <= options_avail_h || cur_row < options_avail_h {
-        0
-    } else {
-        (cur_row + 1).saturating_sub(options_avail_h)
-    };
-    let visible_end = (scroll_start + options_avail_h).min(total_rows);
-
-    for row_idx in scroll_start..visible_end {
-        if y >= footer_start_y {
-            break;
-        }
+    for row_idx in start..(start + avail).min(total_rows) {
+        if y >= foot_y { break; }
         let is_cur = row_idx == cur_row;
-        let row_rect = Rect {
-            x: inner.x,
-            y,
-            width: inner.width,
-            height: 1,
-        };
-        let row_bg = if is_cur {
-            app.theme.bg_highlight
-        } else {
-            app.theme.bg_panel
-        };
-        let pfx = if is_cur { "▸ " } else { "  " };
-        let pfx_st = Style::default()
-            .fg(if is_cur {
-                app.theme.accent_brand
-            } else {
-                app.theme.fg_muted
-            })
-            .bg(row_bg)
-            .add_modifier(Modifier::BOLD);
+        let row_r = Rect::new(inner.x, y, inner.width, 1);
+        let rbg = if is_cur { t.bg_highlight } else { bg };
+        let mut spans = vec![spb(if is_cur { "▸ " } else { "  " }, if is_cur { t.accent_brand } else { t.fg_muted }, rbg)];
 
-        if row_idx < opt_count {
-            let is_checked = selected_set.contains(&row_idx);
-            let marker = if q_item.is_multi_select {
-                if is_checked { "☑ " } else { "☐ " }
-            } else if is_checked {
-                "● "
-            } else {
-                "○ "
-            };
-            let marker_fg = if is_checked {
-                app.theme.accent_green
-            } else {
-                app.theme.fg_muted
-            };
-            let num_hint = if row_idx < 9 {
-                format!("{}. ", row_idx + 1)
-            } else {
-                "   ".to_string()
-            };
-            let label_max = (inner.width as usize).saturating_sub(8);
-            let label_disp = truncate_str(&q_item.options[row_idx], label_max);
-            let text_fg = if is_cur || is_checked {
-                app.theme.fg_primary
-            } else {
-                app.theme.fg_secondary
-            };
-            let used = 2 + marker.width() + num_hint.width() + label_disp.width();
-            let pad = (inner.width as usize).saturating_sub(used);
-            let line = Line::from(vec![
-                Span::styled(pfx, pfx_st),
-                Span::styled(marker, Style::default().fg(marker_fg).bg(row_bg)),
-                Span::styled(num_hint, Style::default().fg(app.theme.fg_muted).bg(row_bg)),
-                Span::styled(label_disp, Style::default().fg(text_fg).bg(row_bg)),
-                Span::styled(" ".repeat(pad), Style::default().bg(row_bg)),
+        if row_idx < opt_n {
+            let on = sel_set.contains(&row_idx);
+            let m = marker_of(q_item.is_multi_select, on);
+            let num = if row_idx < 9 { format!("{}. ", row_idx + 1) } else { "   ".into() };
+            let lbl = truncate_str(&q_item.options[row_idx], (inner.width as usize).saturating_sub(8));
+            spans.extend([
+                sp(m, if on { t.accent_green } else { t.fg_muted }, rbg),
+                sp(num, t.fg_muted, rbg),
+                sp(lbl, if is_cur || on { t.fg_primary } else { t.fg_secondary }, rbg),
             ]);
-            frame.render_widget(Paragraph::new(line), row_rect);
         } else {
-            let has_custom = !custom_buf.text.trim().is_empty();
-            let marker = if q_item.is_multi_select {
-                if has_custom { "☑ " } else { "☐ " }
-            } else if is_cur && (pq.editing_custom || has_custom) {
-                "● "
-            } else {
-                "○ "
-            };
-            let marker_fg = if has_custom || (is_cur && pq.editing_custom) {
-                app.theme.accent_green
-            } else {
-                app.theme.fg_muted
-            };
-            let prefix_txt = "其他: ";
-            let input_max = (inner.width as usize).saturating_sub(12);
-            let disp_input = if pq.editing_custom || has_custom {
-                truncate_str(&custom_buf.text, input_max)
-            } else {
-                "点击或按 Enter 自定义输入".to_string()
-            };
-            let input_fg = if pq.editing_custom || has_custom {
-                app.theme.fg_primary
-            } else {
-                app.theme.fg_muted
-            };
-            let mut spans = vec![
-                Span::styled(pfx, pfx_st),
-                Span::styled(marker, Style::default().fg(marker_fg).bg(row_bg)),
-                Span::styled(
-                    prefix_txt,
-                    Style::default()
-                        .fg(app.theme.accent_amber)
-                        .bg(row_bg)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(disp_input.clone(), Style::default().fg(input_fg).bg(row_bg)),
-            ];
-            let mut extra_blink = 0usize;
-            if pq.editing_custom && blink_on {
-                spans.push(Span::styled(
-                    "▁",
-                    Style::default()
-                        .fg(app.theme.accent_brand)
-                        .bg(row_bg)
-                        .add_modifier(Modifier::BOLD),
-                ));
-                extra_blink = 1;
-            }
-            let used = 2 + marker.width() + prefix_txt.width() + disp_input.width() + extra_blink;
-            let pad = (inner.width as usize).saturating_sub(used);
-            if pad > 0 {
-                spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
-            }
-            frame.render_widget(Paragraph::new(Line::from(spans)), row_rect);
-            if pq.editing_custom && row_rect.width > 12 {
-                let caret_x = row_rect
-                    .x
-                    .saturating_add(
-                        (2 + marker.width()
-                            + prefix_txt.width()
-                            + custom_buf.cursor_display_width().min(input_max))
-                            as u16,
-                    )
-                    .min(row_rect.right().saturating_sub(1));
-                frame.set_cursor_position((caret_x, row_rect.y));
+            let has_c = !custom.text.trim().is_empty();
+            let on = has_c || (is_cur && pq.editing_custom);
+            let m = marker_of(q_item.is_multi_select, if q_item.is_multi_select { has_c } else { on });
+            let max_in = (inner.width as usize).saturating_sub(12);
+            let show_val = pq.editing_custom || has_c;
+            let disp = if show_val { truncate_str(&custom.text, max_in) } else { "点击或按 Enter 自定义输入".into() };
+            spans.extend([
+                sp(m, if on { t.accent_green } else { t.fg_muted }, rbg),
+                spb("其他: ", t.accent_amber, rbg),
+                sp(disp, if show_val { t.fg_primary } else { t.fg_muted }, rbg),
+            ]);
+            if pq.editing_custom && blink { spans.push(spb("▁", t.accent_brand, rbg)); }
+            if pq.editing_custom && row_r.width > 12 {
+                let off = (2 + m.width() + "其他: ".width() + custom.cursor_display_width().min(max_in)) as u16;
+                frame.set_cursor_position((row_r.x.saturating_add(off).min(row_r.right() - 1), row_r.y));
             }
         }
-        app.hits
-            .agent_question_option_rows
-            .push((row_rect, row_idx));
+        fill_row_bg(&mut spans, inner.width, rbg);
+        frame.render_widget(Paragraph::new(Line::from(spans)), row_r);
+        hit(app, row_r, UiHitAction::AgentQuestionOption(row_idx));
         y += 1;
     }
 
-    let sep_rect = Rect {
-        x: inner.x,
-        y: footer_start_y,
-        width: inner.width,
-        height: 1,
-    };
-    let foot_rect = Rect {
-        x: inner.x,
-        y: footer_start_y.saturating_add(1),
-        width: inner.width,
-        height: 1,
-    };
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            "─".repeat(sep_rect.width as usize),
-            Style::default().fg(app.theme.border_dim),
-        )),
-        sep_rect,
-    );
-
-    let confirm_lbl = if q_idx + 1 < total_q {
-        " [Enter 下一题] "
-    } else {
-        " [Enter 提交] "
-    };
-    let cancel_lbl = " [Esc 跳过] ";
-    let confirm_w = confirm_lbl.width() as u16;
-    let cancel_w = cancel_lbl.width() as u16;
-    let hint_txt = if q_item.is_multi_select {
-        "↑↓/1-9 移动 · Space 勾选 · Enter 确认"
-    } else {
-        "↑↓/1-9 选择 · Enter 确认"
-    };
-    let max_hint_w = (foot_rect.width as usize).saturating_sub((confirm_w + cancel_w + 2) as usize);
-    let shown_hint = truncate_str(hint_txt, max_hint_w);
-    let gap = (foot_rect.width as usize)
-        .saturating_sub(shown_hint.width() + confirm_w as usize + cancel_w as usize);
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                shown_hint,
-                Style::default()
-                    .fg(app.theme.fg_muted)
-                    .bg(app.theme.bg_panel),
-            ),
-            Span::styled(" ".repeat(gap), Style::default().bg(app.theme.bg_panel)),
-            Span::styled(
-                confirm_lbl,
-                Style::default()
-                    .fg(app.theme.accent_green)
-                    .bg(app.theme.bg_panel)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                cancel_lbl,
-                Style::default()
-                    .fg(app.theme.fg_secondary)
-                    .bg(app.theme.bg_panel),
-            ),
-        ])),
-        foot_rect,
-    );
-    app.hits.modal_confirm_btn = Some(Rect {
-        x: foot_rect.right().saturating_sub(confirm_w + cancel_w),
-        y: foot_rect.y,
-        width: confirm_w,
-        height: 1,
-    });
-    app.hits.modal_cancel_btn = Some(Rect {
-        x: foot_rect.right().saturating_sub(cancel_w),
-        y: foot_rect.y,
-        width: cancel_w,
-        height: 1,
-    });
-}
-
-fn render_centered_dialog_footer(
-    frame: &mut Frame,
-    app: &mut App,
-    sep_rect: Rect,
-    foot_rect: Rect,
-    left_label: &str,
-) {
-    let row_bg = Style::default().bg(app.theme.bg_panel);
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            "─".repeat(sep_rect.width as usize),
-            Style::default()
-                .fg(app.theme.border_dim)
-                .bg(app.theme.bg_panel),
-        )),
-        sep_rect,
-    );
-
-    let close_lbl = "[Esc 关闭]";
-    let close_w = close_lbl.width() as u16;
-    let max_left_w = (foot_rect.width.saturating_sub(close_w + 2)) as usize;
-    let bracket_st = Style::default()
-        .fg(app.theme.border_dim)
-        .bg(app.theme.bg_panel);
-    let close_text_st = Style::default()
-        .fg(app.theme.fg_secondary)
-        .bg(app.theme.bg_panel);
-    let foot_line = Line::from(vec![
-        Span::styled(
-            pad_or_truncate(left_label, max_left_w),
-            Style::default()
-                .fg(app.theme.accent_soft)
-                .bg(app.theme.bg_panel)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("  ", row_bg),
-        Span::styled("[", bracket_st),
-        Span::styled("Esc 关闭", close_text_st),
-        Span::styled("]", bracket_st),
-    ]);
-    frame.render_widget(Paragraph::new(foot_line), foot_rect);
-    if foot_rect.width > close_w {
-        app.hits.modal_cancel_btn = Some(Rect {
-            x: foot_rect.right().saturating_sub(close_w),
-            y: foot_rect.y,
-            width: close_w,
-            height: 1,
-        });
-    }
+    let ok_lbl = if qi + 1 < total_q { " [Enter 下一题] " } else { " [Enter 提交] " };
+    let hint = if q_item.is_multi_select { "↑↓/1-9 移动 · Space 勾选 · Enter 确认" } else { "↑↓/1-9 选择 · Enter 确认" };
+    let btns = [(ok_lbl, sty_bg_bold(t.accent_green, bg), UiHitAction::ModalConfirm), (" [Esc 跳过] ", sty_bg(t.fg_secondary, bg), UiHitAction::ModalCancel)];
+    render_footer_bar(frame, app, (Rect::new(inner.x, foot_y, inner.width, 1), Rect::new(inner.x, foot_y + 1, inner.width, 1)), (hint, sty_bg(t.fg_muted, bg)), &btns, "");
 }
 
 fn shorten_home_display_path(path: &std::path::Path) -> String {
@@ -1411,96 +816,101 @@ fn shorten_home_display_path(path: &std::path::Path) -> String {
     raw.to_string()
 }
 
-fn render_action_dialog_footer(
-    frame: &mut Frame,
-    app: &mut App,
-    sep_rect: Rect,
-    foot_rect: Rect,
-    left_hint: &str,
-    primary_label: &str,
-    secondary_label: &str,
-) {
-    let row_bg = Style::default().bg(app.theme.bg_panel);
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            "─".repeat(sep_rect.width as usize),
-            Style::default()
-                .fg(app.theme.border_dim)
-                .bg(app.theme.bg_panel),
-        )),
-        sep_rect,
-    );
-
-    let close_lbl = "[ 关闭 ]";
-    let prim_w = primary_label.width() as u16;
-    let sec_w = secondary_label.width() as u16;
-    let close_w = close_lbl.width() as u16;
-    let btns_w = prim_w + 1 + sec_w + 1 + close_w;
-
-    let max_left_w = foot_rect.width.saturating_sub(btns_w + 2) as usize;
-    let left_shown = truncate_str(left_hint, max_left_w);
-    let gap = (foot_rect.width as usize)
-        .saturating_sub(left_shown.width() + btns_w as usize)
-        .max(1);
-
-    let foot_line = Line::from(vec![
-        Span::styled(
-            left_shown,
-            Style::default()
-                .fg(app.theme.fg_muted)
-                .bg(app.theme.bg_panel),
-        ),
-        Span::styled(" ".repeat(gap), row_bg),
-        Span::styled(
-            primary_label.to_string(),
-            Style::default()
-                .fg(app.theme.accent_green)
-                .bg(app.theme.bg_panel)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" ", row_bg),
-        Span::styled(
-            secondary_label.to_string(),
-            Style::default()
-                .fg(app.theme.accent_soft)
-                .bg(app.theme.bg_panel),
-        ),
-        Span::styled(" ", row_bg),
-        Span::styled(
-            close_lbl,
-            Style::default()
-                .fg(app.theme.fg_secondary)
-                .bg(app.theme.bg_panel),
-        ),
-    ]);
-    frame.render_widget(Paragraph::new(foot_line), foot_rect);
-
-    if foot_rect.width >= btns_w {
-        let close_x = foot_rect.right().saturating_sub(close_w);
-        let sec_x = close_x.saturating_sub(1 + sec_w);
-        let prim_x = sec_x.saturating_sub(1 + prim_w);
-        app.hits.modal_cancel_btn = Some(Rect {
-            x: close_x,
-            y: foot_rect.y,
-            width: close_w,
-            height: 1,
-        });
-        app.hits.modal_secondary_btn = Some(Rect {
-            x: sec_x,
-            y: foot_rect.y,
-            width: sec_w,
-            height: 1,
-        });
-        app.hits.modal_primary_btn = Some(Rect {
-            x: prim_x,
-            y: foot_rect.y,
-            width: prim_w,
-            height: 1,
-        });
-    }
+struct SplitPaneCfg<'a> {
+    left_bounds: (u16, u16),
+    left_header: &'a str,
+    left_items: &'a [(String, Color)],
+    sel_idx: usize,
+    left_scroll: u16,
+    right_scroll: usize,
+    min_rw: u16,
 }
 
-fn render_global_config_doc_modal(frame: &mut Frame, app: &mut App, full_area: Rect) {
+fn render_split_pane_body<F>(
+    frame: &mut Frame,
+    app: &mut App,
+    modal_area: Rect,
+    body: Rect,
+    cfg: SplitPaneCfg<'_>,
+    build_right: F,
+) -> (u16, usize, usize)
+where
+    F: FnMut(u16) -> Vec<Line<'static>>,
+{
+    let (t, bg) = (app.theme, app.theme.bg_panel);
+    let lw = (body.width / 3).clamp(cfg.left_bounds.0, cfg.left_bounds.1);
+    let lp = Rect::new(body.x, body.y, lw, body.height);
+    let sp_r = Rect::new(body.x + lw + 1, body.y, 1, body.height);
+    let rp = Rect::new(
+        sp_r.x + 2,
+        body.y,
+        body.width.saturating_sub(lw + 3),
+        body.height,
+    );
+    app.hits.set_panel(PanelZone::ModalLeftPane, lp);
+    app.hits.set_panel(PanelZone::ModalRightPane, rp);
+
+    let sep_lines: Vec<Line<'static>> = (0..sp_r.height)
+        .map(|_| Line::from(sp("│", t.border_dim, bg)))
+        .collect();
+    frame.render_widget(Paragraph::new(sep_lines), sp_r);
+
+    let lh = lp.height.saturating_sub(1) as usize;
+    let mut ls = cfg.left_scroll as usize;
+    if cfg.sel_idx < ls {
+        ls = cfg.sel_idx;
+    } else if lh > 0 && cfg.sel_idx >= ls + lh {
+        ls = cfg.sel_idx + 1 - lh;
+    }
+    ls = ls.min(cfg.left_items.len().saturating_sub(lh.max(1)));
+
+    let mut left_lines = Vec::with_capacity(lp.height as usize);
+    let hdr = pad_or_truncate(cfg.left_header, lw as usize);
+    left_lines.push(Line::from(spb(hdr, t.accent_soft, bg)));
+    let end = (ls + lh).min(cfg.left_items.len());
+    for (off, (txt, col)) in cfg.left_items[ls..end].iter().enumerate() {
+        let idx = ls + off;
+        let st = if idx == cfg.sel_idx {
+            sty_bg_bold(*col, t.bg_highlight)
+        } else {
+            sty_bg(t.fg_secondary, bg)
+        };
+        left_lines.push(Line::from(Span::styled(txt.clone(), st)));
+        hit(
+            app,
+            Rect::new(lp.x, lp.y + 1 + off as u16, lp.width, 1),
+            UiHitAction::ModalLeftRow(idx),
+        );
+    }
+    frame.render_widget(Paragraph::new(left_lines).style(Style::new().bg(bg)), lp);
+    let (ms, cs) = render_scrollable_lines(
+        frame,
+        app,
+        modal_area,
+        rp,
+        cfg.right_scroll,
+        (cfg.min_rw, true),
+        build_right,
+    );
+    (ls.min(u16::MAX as usize) as u16, ms, cs)
+}
+
+fn open_large_modal(
+    frame: &mut Frame,
+    app: &mut App,
+    full: Rect,
+    title: &str,
+) -> Option<(Rect, ModalBodyFrame)> {
+    let w = 108u16.min(full.width.saturating_sub(4)).max(50);
+    let h = 30u16.min(full.height.saturating_sub(4)).max(14);
+    let (area, inner) = dialog_box(frame, app, full, (w, h), title);
+    if inner.width < 16 || inner.height < 6 {
+        return None;
+    }
+    Some((area, ModalBodyFrame::from_inner(inner)))
+}
+
+fn render_global_config_doc_modal(frame: &mut Frame, app: &mut App, full: Rect) {
     let ModalState::GlobalConfigDoc {
         item,
         title,
@@ -1515,584 +925,226 @@ fn render_global_config_doc_modal(frame: &mut Frame, app: &mut App, full_area: R
     else {
         return;
     };
-
-    let w = 108u16.min(full_area.width.saturating_sub(4)).max(50);
-    let h = 30u16.min(full_area.height.saturating_sub(4)).max(14);
-    let (area, inner) = render_centered_dialog_box(frame, app, full_area, w, h, &title);
-    app.hits.center_modal_area = Some(area);
-
-    if inner.width < 16 || inner.height < 6 {
+    let Some((area, mf)) = open_large_modal(frame, app, full, &title) else {
         return;
-    }
-
-    let header_rect = Rect {
-        x: inner.x,
-        y: inner.y,
-        width: inner.width,
-        height: 1,
     };
-    let top_sep_rect = Rect {
-        x: inner.x,
-        y: inner.y + 1,
-        width: inner.width,
-        height: 1,
-    };
-    let body_h = inner.height.saturating_sub(4);
-    let body_rect = Rect {
-        x: inner.x,
-        y: inner.y + 2,
-        width: inner.width,
-        height: body_h,
-    };
-    let bot_sep_rect = Rect {
-        x: inner.x,
-        y: inner.y + 2 + body_h,
-        width: inner.width,
-        height: 1,
-    };
-    let foot_rect = Rect {
-        x: inner.x,
-        y: inner.y + 3 + body_h,
-        width: inner.width,
-        height: 1,
-    };
-
-    let clamped_sec = if sections.is_empty() {
+    let (t, bg) = (app.theme, app.theme.bg_panel);
+    let sec_i = if sections.is_empty() {
         0
     } else {
         selected_section.min(sections.len() - 1)
     };
-    let count_badge = if sections.is_empty() {
-        "空文件".to_string()
+    let badge = if sections.is_empty() {
+        "空文件".into()
     } else {
-        format!("第 {}/{} 节", clamped_sec + 1, sections.len())
+        format!("第 {}/{} 节", sec_i + 1, sections.len())
     };
-    let path_disp = shorten_home_display_path(&file_path);
-    let prefix_lbl = match item {
+    let pfx = match item {
         TopConfigItem::Rules => "规则文件: ",
         TopConfigItem::AboutMe => "个人档案: ",
-        TopConfigItem::Skills | TopConfigItem::Mcp => "路径: ",
+        _ => "路径: ",
     };
-    let max_path_w = (inner.width as usize)
-        .saturating_sub(prefix_lbl.width() + count_badge.width() + 2)
-        .max(6);
-    let shown_path = truncate_str(&path_disp, max_path_w);
-    let header_gap = (inner.width as usize)
-        .saturating_sub(prefix_lbl.width() + shown_path.width() + count_badge.width())
-        .max(1);
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                prefix_lbl,
-                Style::default()
-                    .fg(app.theme.accent_soft)
-                    .bg(app.theme.bg_panel)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                shown_path,
-                Style::default()
-                    .fg(app.theme.fg_secondary)
-                    .bg(app.theme.bg_panel),
-            ),
-            Span::styled(
-                " ".repeat(header_gap),
-                Style::default().bg(app.theme.bg_panel),
-            ),
-            Span::styled(
-                count_badge,
-                Style::default()
-                    .fg(app.theme.fg_muted)
-                    .bg(app.theme.bg_panel),
-            ),
-        ])),
-        header_rect,
+    let short_p = shorten_home_display_path(&file_path);
+    render_header_badge_row(
+        frame,
+        mf.header,
+        (pfx, t.accent_soft),
+        (&short_p, t.fg_secondary, false),
+        (&badge, t.fg_muted),
+        bg,
     );
+    render_hdiv(frame, mf.top_sep, t);
 
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            "─".repeat(top_sep_rect.width as usize),
-            Style::default()
-                .fg(app.theme.border_dim)
-                .bg(app.theme.bg_panel),
-        )),
-        top_sep_rect,
-    );
-
-    let two_pane = !sections.is_empty() && body_rect.width >= 50 && body_rect.height >= 4;
-    let (next_outline_scroll, max_s_out, clamped_scroll_out) = if content.trim().is_empty() {
+    let (next_ol, max_s, clamped_s) = if content.trim().is_empty() {
+        let empty = Line::from(sp(
+            "（文件内容为空，点击右下角「编辑」按钮开始编写）",
+            t.fg_muted,
+            bg,
+        ));
         frame.render_widget(
-            Paragraph::new(vec![Line::from(Span::styled(
-                "（文件内容为空，点击右下角「编辑」按钮开始编写）",
-                Style::default()
-                    .fg(app.theme.fg_muted)
-                    .bg(app.theme.bg_panel),
-            ))])
-            .style(Style::default().bg(app.theme.bg_panel)),
-            body_rect,
+            Paragraph::new(vec![empty]).style(Style::new().bg(bg)),
+            mf.body,
         );
-        (0u16, 0usize, 0usize)
-    } else if two_pane {
-        let left_w = (body_rect.width / 3).clamp(22, 32);
-        let left_pane = Rect {
-            x: body_rect.x,
-            y: body_rect.y,
-            width: left_w,
-            height: body_rect.height,
-        };
-        let sep_pane = Rect {
-            x: body_rect.x + left_w + 1,
-            y: body_rect.y,
-            width: 1,
-            height: body_rect.height,
-        };
-        let right_pane = Rect {
-            x: sep_pane.x + 2,
-            y: body_rect.y,
-            width: body_rect.width.saturating_sub(left_w + 3),
-            height: body_rect.height,
-        };
-        app.hits.modal_left_pane_rect = Some(left_pane);
-        app.hits.modal_right_pane_rect = Some(right_pane);
-
-        // Vertical divider
-        let sep_lines: Vec<Line<'static>> = (0..sep_pane.height)
-            .map(|_| {
-                Line::from(Span::styled(
-                    "│",
-                    Style::default()
-                        .fg(app.theme.border_dim)
-                        .bg(app.theme.bg_panel),
-                ))
+        (0, 0, 0)
+    } else if !sections.is_empty() && mf.body.width >= 50 && mf.body.height >= 4 {
+        let lw = (mf.body.width / 3).clamp(22, 32) as usize;
+        let items: Vec<(String, Color)> = sections
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                (
+                    pad_or_truncate(
+                        &format!("{}{}", if i == sec_i { "· " } else { "  " }, s.title),
+                        lw,
+                    ),
+                    t.accent_brand,
+                )
             })
             .collect();
-        frame.render_widget(Paragraph::new(sep_lines), sep_pane);
-
-        // Left outline pane (row 0 = header, rows 1.. = clickable section list)
-        let list_h = left_pane.height.saturating_sub(1) as usize;
-        let mut ol_scroll = outline_scroll as usize;
-        if clamped_sec < ol_scroll {
-            ol_scroll = clamped_sec;
-        } else if list_h > 0 && clamped_sec >= ol_scroll + list_h {
-            ol_scroll = clamped_sec + 1 - list_h;
-        }
-        ol_scroll = ol_scroll.min(sections.len().saturating_sub(list_h.max(1)));
-
-        let mut left_lines: Vec<Line<'static>> = Vec::with_capacity(left_pane.height as usize);
-        left_lines.push(Line::from(Span::styled(
-            pad_or_truncate("大纲目录", left_w as usize),
-            Style::default()
-                .fg(app.theme.accent_soft)
-                .bg(app.theme.bg_panel)
-                .add_modifier(Modifier::BOLD),
-        )));
-        let end_sec = (ol_scroll + list_h).min(sections.len());
-        for (offset, sec) in sections[ol_scroll..end_sec].iter().enumerate() {
-            let sec_idx = ol_scroll + offset;
-            let is_sel = sec_idx == clamped_sec;
-            let marker = if is_sel { "· " } else { "  " };
-            let txt = pad_or_truncate(&format!("{marker}{}", sec.title), left_w as usize);
-            let st = if is_sel {
-                Style::default()
-                    .fg(app.theme.accent_brand)
-                    .bg(app.theme.bg_highlight)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-                    .fg(app.theme.fg_secondary)
-                    .bg(app.theme.bg_panel)
-            };
-            left_lines.push(Line::from(Span::styled(txt, st)));
-            app.hits.modal_left_rows.push((
-                Rect {
-                    x: left_pane.x,
-                    y: left_pane.y + 1 + offset as u16,
-                    width: left_pane.width,
-                    height: 1,
-                },
-                sec_idx,
-            ));
-        }
-        frame.render_widget(
-            Paragraph::new(left_lines).style(Style::default().bg(app.theme.bg_panel)),
-            left_pane,
-        );
-
-        // Right Markdown content pane for selected section
-        let sec_md = &sections[clamped_sec].markdown;
-        let mut md_lines =
-            crate::markdown::render_markdown_with_meta(sec_md, right_pane.width.max(12), app.theme)
-                .0;
-        let has_sb = md_lines.len() > right_pane.height as usize
-            && right_pane.height > 0
-            && right_pane.width > 16;
-        let content_w = if has_sb {
-            right_pane.width.saturating_sub(1).max(12)
-        } else {
-            right_pane.width
+        let cfg = SplitPaneCfg {
+            left_bounds: (22, 32),
+            left_header: "大纲目录",
+            left_items: &items,
+            sel_idx: sec_i,
+            left_scroll: outline_scroll,
+            right_scroll: scroll as usize,
+            min_rw: 12,
         };
-        if has_sb {
-            md_lines = crate::markdown::render_markdown_with_meta(sec_md, content_w, app.theme).0;
-        }
-        let max_s = md_lines.len().saturating_sub(right_pane.height as usize);
-        let clamped = (scroll as usize).min(max_s);
-        let end = (clamped + right_pane.height as usize).min(md_lines.len());
-        let slice_rect = Rect {
-            x: right_pane.x,
-            y: right_pane.y,
-            width: content_w,
-            height: right_pane.height,
-        };
-        frame.render_widget(
-            Paragraph::new(md_lines[clamped..end].to_vec())
-                .style(Style::default().bg(app.theme.bg_panel)),
-            slice_rect,
-        );
-        if has_sb {
-            let sb_rect = render_panel_scrollbar(frame, app, area, right_pane, max_s, clamped);
-            app.hits.modal_body_scrollbar = Some(sb_rect);
-        }
-        (ol_scroll.min(u16::MAX as usize) as u16, max_s, clamped)
+        let md = &sections[sec_i].markdown;
+        render_split_pane_body(frame, app, area, mf.body, cfg, |cw| {
+            crate::markdown::render_markdown_with_meta(md, cw, t).0
+        })
     } else {
-        app.hits.modal_right_pane_rect = Some(body_rect);
-        let mut md_lines =
-            crate::markdown::render_markdown_with_meta(&content, inner.width.max(12), app.theme).0;
-        let has_sb = md_lines.len() > body_h as usize && body_h > 0 && inner.width > 16;
-        let content_w = if has_sb {
-            inner.width.saturating_sub(1).max(12)
-        } else {
-            inner.width
-        };
-        if has_sb {
-            md_lines = crate::markdown::render_markdown_with_meta(&content, content_w, app.theme).0;
-        }
-        let max_s = md_lines.len().saturating_sub(body_h as usize);
-        let clamped = (scroll as usize).min(max_s);
-        let end = (clamped + body_h as usize).min(md_lines.len());
-        let slice_rect = Rect {
-            x: body_rect.x,
-            y: body_rect.y,
-            width: content_w,
-            height: body_rect.height,
-        };
-        frame.render_widget(
-            Paragraph::new(md_lines[clamped..end].to_vec())
-                .style(Style::default().bg(app.theme.bg_panel)),
-            slice_rect,
+        let (ms, cs) = render_scrollable_lines(
+            frame,
+            app,
+            area,
+            mf.body,
+            scroll as usize,
+            (12, true),
+            |cw| crate::markdown::render_markdown_with_meta(&content, cw, t).0,
         );
-        if has_sb {
-            let sb_rect = render_panel_scrollbar(frame, app, area, body_rect, max_s, clamped);
-            app.hits.modal_body_scrollbar = Some(sb_rect);
-        }
-        (0u16, max_s, clamped)
+        (0, ms, cs)
     };
-
     if let ModalState::GlobalConfigDoc {
-        selected_section: ss_mut,
-        outline_scroll: os_mut,
-        scroll: s_mut,
-        max_scroll: ms_mut,
+        selected_section: ss,
+        outline_scroll: os,
+        scroll: s,
+        max_scroll: ms,
         ..
     } = &mut app.modal
     {
-        *ss_mut = clamped_sec;
-        *os_mut = next_outline_scroll;
-        *s_mut = clamped_scroll_out.min(u16::MAX as usize) as u16;
-        *ms_mut = max_s_out.min(u16::MAX as usize) as u16;
+        *ss = sec_i;
+        *os = next_ol;
+        *s = clamped_s.min(u16::MAX as usize) as u16;
+        *ms = max_s.min(u16::MAX as usize) as u16;
     }
-
-    render_action_dialog_footer(
+    let hint = "点击左侧大纲直达 · ←/→ 切章节 · E 编辑";
+    render_action_footer(
         frame,
         app,
-        bot_sep_rect,
-        foot_rect,
-        "点击左侧大纲直达 · ←/→ 切章节 · E 编辑",
+        (mf.bot_sep, mf.footer),
+        hint,
         "[ 编辑 ]",
         "[ 刷新 ]",
     );
 }
 
-fn skill_category_accent(cat: SkillCategory, theme: Theme) -> Color {
+fn skill_cat_color(cat: SkillCategory, t: Theme) -> Color {
     match cat {
-        SkillCategory::Builtin => theme.accent_brand,
-        SkillCategory::ThirdParty => theme.accent_green,
-        SkillCategory::Workspace => theme.accent_amber,
+        SkillCategory::Builtin => t.accent_brand,
+        SkillCategory::ThirdParty => t.accent_green,
+        SkillCategory::Workspace => t.accent_amber,
     }
 }
 
-fn skill_category_location_hint(cat: SkillCategory, skills_dir: &std::path::Path) -> String {
+fn skill_cat_loc(cat: SkillCategory, skills_dir: &std::path::Path) -> String {
     match cat {
-        SkillCategory::Builtin => "~/.gemini/antigravity-cli/builtin/skills".to_string(),
+        SkillCategory::Builtin => "~/.gemini/antigravity-cli/builtin/skills".into(),
         SkillCategory::ThirdParty => shorten_home_display_path(skills_dir),
-        SkillCategory::Workspace => "当前工作区 .agents/skills".to_string(),
+        SkillCategory::Workspace => "当前工作区 .agents/skills".into(),
     }
 }
 
-fn append_skill_entry_lines(
-    sk: &CategorizedSkillEntry,
-    cat_color: Color,
-    content_w: usize,
-    desc_w: usize,
-    theme: Theme,
+#[allow(clippy::too_many_arguments)]
+fn push_skill_group_block(
     lines: &mut Vec<Line<'static>>,
+    title: &str,
+    cat: SkillCategory,
+    list: &[&CategorizedSkillEntry],
+    skills_dir: &std::path::Path,
+    cw: usize,
+    t: Theme,
+    show_empty: bool,
 ) {
-    let bg = Style::default().bg(theme.bg_panel);
-    let mut badge = String::new();
-    if sk.is_symlink {
-        if let Some(hint) = &sk.source_hint {
-            badge = format!("  [链接: {hint}]");
+    let bg = t.bg_panel;
+    let col = skill_cat_color(cat, t);
+    let head = format!("── {title} ({} 项) ", list.len());
+    let loc = skill_cat_loc(cat, skills_dir);
+    let shown = truncate_str(&loc, cw.saturating_sub(head.width() + 1));
+    lines.push(Line::from(vec![
+        spb(head, col, bg),
+        sp(shown, t.fg_muted, bg),
+    ]));
+    if list.is_empty() && show_empty {
+        let msg = truncate_str(&format!("  当前分类暂无技能（目录：{loc}）"), cw);
+        lines.push(Line::from(sp(msg, t.fg_muted, bg)));
+        return;
+    }
+    let desc_w = cw.saturating_sub(4).max(12);
+    for sk in list {
+        let badge = if sk.is_symlink {
+            sk.source_hint
+                .as_ref()
+                .map_or_else(|| "  [软链]".into(), |h| format!("  [链接: {h}]"))
         } else {
-            badge = "  [软链]".to_string();
+            String::new()
+        };
+        let nm = truncate_str(&sk.name, cw.saturating_sub(4 + badge.width()).max(8));
+        let mut ts = vec![spb("  · ", col, bg), spb(nm, t.fg_primary, bg)];
+        if !badge.is_empty() {
+            ts.push(sp(badge, t.fg_muted, bg));
+        }
+        lines.push(Line::from(ts));
+        for dl in wrap_plain_width(&sk.description, desc_w)
+            .into_iter()
+            .take(2)
+        {
+            lines.push(Line::from(vec![pad_sp(4, bg), sp(dl, t.fg_secondary, bg)]));
         }
     }
-    let max_name_w = content_w.saturating_sub(4 + badge.width()).max(8);
-    let name_disp = truncate_str(&sk.name, max_name_w);
-    let mut title_spans = vec![
-        Span::styled(
-            "  · ",
-            Style::default()
-                .fg(cat_color)
-                .bg(theme.bg_panel)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            name_disp,
-            Style::default()
-                .fg(theme.fg_primary)
-                .bg(theme.bg_panel)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ];
-    if !badge.is_empty() {
-        title_spans.push(Span::styled(
-            badge,
-            Style::default().fg(theme.fg_muted).bg(theme.bg_panel),
-        ));
-    }
-    lines.push(Line::from(title_spans));
-
-    for dline in wrap_plain_width(&sk.description, desc_w)
-        .into_iter()
-        .take(2)
-    {
-        lines.push(Line::from(vec![
-            Span::styled("    ", bg),
-            Span::styled(
-                dline,
-                Style::default().fg(theme.fg_secondary).bg(theme.bg_panel),
-            ),
-        ]));
-    }
-}
-
-fn build_skills_group_lines(
-    entries: &[CategorizedSkillEntry],
-    group: &SkillRepoGroup,
-    skills_dir: &std::path::Path,
-    content_w: usize,
-    theme: Theme,
-) -> Vec<Line<'static>> {
-    let cat_color = skill_category_accent(group.category, theme);
-    let matching: Vec<&CategorizedSkillEntry> = entries
-        .iter()
-        .filter(|e| {
-            e.category == group.category
-                && group.repo_key.as_ref().is_none_or(|rk| &e.repo_group == rk)
-        })
-        .collect();
-
-    let head_title = format!("── {} ({} 项) ", group.label, matching.len());
-    let loc_hint = skill_category_location_hint(group.category, skills_dir);
-    let remain_w = content_w.saturating_sub(head_title.width() + 1);
-    let shown_loc = truncate_str(&loc_hint, remain_w);
-    let mut lines = vec![Line::from(vec![
-        Span::styled(
-            head_title,
-            Style::default()
-                .fg(cat_color)
-                .bg(theme.bg_panel)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            shown_loc,
-            Style::default().fg(theme.fg_muted).bg(theme.bg_panel),
-        ),
-    ])];
-
-    let desc_w = content_w.saturating_sub(4).max(12);
-    for sk in matching {
-        append_skill_entry_lines(sk, cat_color, content_w, desc_w, theme, &mut lines);
-    }
-    lines
 }
 
 fn build_skills_catalog_lines(
     entries: &[CategorizedSkillEntry],
     active_tab: SkillsFilterTab,
     skills_dir: &std::path::Path,
-    content_w: usize,
-    theme: Theme,
+    cw: usize,
+    t: Theme,
 ) -> Vec<Line<'static>> {
-    let bg = Style::default().bg(theme.bg_panel);
-    let categories: Vec<SkillCategory> = match active_tab {
-        SkillsFilterTab::All => {
-            let has_ws = entries
-                .iter()
-                .any(|e| e.category == SkillCategory::Workspace);
-            if has_ws {
-                vec![
-                    SkillCategory::Builtin,
-                    SkillCategory::ThirdParty,
-                    SkillCategory::Workspace,
-                ]
-            } else {
-                vec![SkillCategory::Builtin, SkillCategory::ThirdParty]
-            }
-        }
-        SkillsFilterTab::Builtin => vec![SkillCategory::Builtin],
-        SkillsFilterTab::ThirdParty => vec![SkillCategory::ThirdParty],
-        SkillsFilterTab::Workspace => vec![SkillCategory::Workspace],
-    };
-
+    let bg = t.bg_panel;
     if active_tab == SkillsFilterTab::All && entries.is_empty() {
+        let dir = shorten_home_display_path(skills_dir);
+        let hint = format!("  可将技能目录放入 {dir}，点击右下角「打开文件夹」即可直达。");
         return vec![
             Line::default(),
-            Line::from(Span::styled(
-                "  暂未发现已安装技能",
-                Style::default()
-                    .fg(theme.fg_primary)
-                    .bg(theme.bg_panel)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(
-                format!(
-                    "  可将技能目录放入 {}，点击右下角「打开文件夹」即可直达。",
-                    shorten_home_display_path(skills_dir)
-                ),
-                Style::default().fg(theme.fg_muted).bg(theme.bg_panel),
-            )),
+            Line::from(spb("  暂未发现已安装技能", t.fg_primary, bg)),
+            Line::from(sp(hint, t.fg_muted, bg)),
         ];
     }
-
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let desc_w = content_w.saturating_sub(4).max(12);
-
-    for (sec_idx, cat) in categories.iter().copied().enumerate() {
-        let group: Vec<&CategorizedSkillEntry> =
+    let cats: &[SkillCategory] = match active_tab {
+        SkillsFilterTab::All
+            if entries
+                .iter()
+                .any(|e| e.category == SkillCategory::Workspace) =>
+        {
+            &[
+                SkillCategory::Builtin,
+                SkillCategory::ThirdParty,
+                SkillCategory::Workspace,
+            ]
+        }
+        SkillsFilterTab::All => &[SkillCategory::Builtin, SkillCategory::ThirdParty],
+        SkillsFilterTab::Builtin => &[SkillCategory::Builtin],
+        SkillsFilterTab::ThirdParty => &[SkillCategory::ThirdParty],
+        SkillsFilterTab::Workspace => &[SkillCategory::Workspace],
+    };
+    let mut lines = Vec::new();
+    for (i, &cat) in cats.iter().enumerate() {
+        let grp: Vec<&CategorizedSkillEntry> =
             entries.iter().filter(|e| e.category == cat).collect();
-        if active_tab == SkillsFilterTab::All && group.is_empty() {
+        if active_tab == SkillsFilterTab::All && grp.is_empty() {
             continue;
         }
-        if sec_idx > 0 && !lines.is_empty() {
-            lines.push(Line::from(Span::styled("", bg)));
+        if i > 0 && !lines.is_empty() {
+            lines.push(Line::from(pad_sp(0, bg)));
         }
-
-        let cat_color = skill_category_accent(cat, theme);
-        let head_title = format!("── {} ({} 项) ", cat.title(), group.len());
-        let loc_hint = skill_category_location_hint(cat, skills_dir);
-        let remain_w = content_w.saturating_sub(head_title.width() + 1);
-        let shown_loc = truncate_str(&loc_hint, remain_w);
-        lines.push(Line::from(vec![
-            Span::styled(
-                head_title,
-                Style::default()
-                    .fg(cat_color)
-                    .bg(theme.bg_panel)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                shown_loc,
-                Style::default().fg(theme.fg_muted).bg(theme.bg_panel),
-            ),
-        ]));
-
-        if group.is_empty() {
-            lines.push(Line::from(Span::styled(
-                truncate_str(
-                    &format!("  当前分类暂无技能（目录：{}）", loc_hint),
-                    content_w,
-                ),
-                Style::default().fg(theme.fg_muted).bg(theme.bg_panel),
-            )));
-            continue;
-        }
-
-        for sk in group {
-            append_skill_entry_lines(sk, cat_color, content_w, desc_w, theme, &mut lines);
-        }
+        push_skill_group_block(&mut lines, cat.title(), cat, &grp, skills_dir, cw, t, true);
     }
-
     lines
 }
 
-fn render_skills_filter_tab_bar(
-    frame: &mut Frame,
-    app: &mut App,
-    area: Rect,
-    active_tab: SkillsFilterTab,
-    counts: [usize; 4],
-) {
-    let row_bg = Style::default().bg(app.theme.bg_panel);
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    let mut cur_x = area.x;
-    for (idx, tab) in SkillsFilterTab::ALL.iter().copied().enumerate() {
-        if idx > 0 {
-            spans.push(Span::styled(" ", row_bg));
-            cur_x = cur_x.saturating_add(1);
-        }
-        let is_active = tab == active_tab;
-        let label = format!("{} {}({})", idx + 1, tab.title(), counts[idx]);
-        let lw = (label.width() + 2) as u16;
-        if cur_x + lw <= area.right() {
-            app.hits.skills_tab_btns.push((
-                Rect {
-                    x: cur_x,
-                    y: area.y,
-                    width: lw,
-                    height: 1,
-                },
-                tab,
-            ));
-        }
-        cur_x = cur_x.saturating_add(lw);
-        if is_active {
-            spans.push(Span::styled(
-                format!("[{label}]"),
-                Style::default()
-                    .fg(app.theme.bg_base)
-                    .bg(app.theme.accent_brand)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        } else {
-            spans.push(Span::styled(
-                "[",
-                Style::default()
-                    .fg(app.theme.border_dim)
-                    .bg(app.theme.bg_panel),
-            ));
-            spans.push(Span::styled(
-                label,
-                Style::default()
-                    .fg(app.theme.fg_secondary)
-                    .bg(app.theme.bg_panel),
-            ));
-            spans.push(Span::styled(
-                "]",
-                Style::default()
-                    .fg(app.theme.border_dim)
-                    .bg(app.theme.bg_panel),
-            ));
-        }
-    }
-    let used_w: usize = spans.iter().map(|s| s.content.width()).sum();
-    let pad = (area.width as usize).saturating_sub(used_w);
-    if pad > 0 {
-        spans.push(Span::styled(" ".repeat(pad), row_bg));
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
-}
-
-fn render_skills_catalog_modal(frame: &mut Frame, app: &mut App, full_area: Rect) {
+fn render_skills_catalog_modal(frame: &mut Frame, app: &mut App, full: Rect) {
     let ModalState::SkillsCatalog {
         skills_dir,
         entries,
@@ -2105,80 +1157,33 @@ fn render_skills_catalog_modal(frame: &mut Frame, app: &mut App, full_area: Rect
     else {
         return;
     };
-
-    let w = 108u16.min(full_area.width.saturating_sub(4)).max(50);
-    let h = 30u16.min(full_area.height.saturating_sub(4)).max(14);
-    let (area, inner) = render_centered_dialog_box(frame, app, full_area, w, h, " 技能列表 ");
-    app.hits.center_modal_area = Some(area);
-
-    if inner.width < 16 || inner.height < 6 {
+    let Some((area, mf)) = open_large_modal(frame, app, full, " 技能列表 ") else {
         return;
-    }
-
-    let tab_rect = Rect {
-        x: inner.x,
-        y: inner.y,
-        width: inner.width,
-        height: 1,
     };
-    let top_sep_rect = Rect {
-        x: inner.x,
-        y: inner.y + 1,
-        width: inner.width,
-        height: 1,
-    };
-    let body_h = inner.height.saturating_sub(4);
-    let body_rect = Rect {
-        x: inner.x,
-        y: inner.y + 2,
-        width: inner.width,
-        height: body_h,
-    };
-    let bot_sep_rect = Rect {
-        x: inner.x,
-        y: inner.y + 2 + body_h,
-        width: inner.width,
-        height: 1,
-    };
-    let foot_rect = Rect {
-        x: inner.x,
-        y: inner.y + 3 + body_h,
-        width: inner.width,
-        height: 1,
-    };
-
-    let builtin_n = entries
+    let t = app.theme;
+    let cnt = |c| entries.iter().filter(|e| e.category == c).count();
+    let counts = [
+        entries.len(),
+        cnt(SkillCategory::Builtin),
+        cnt(SkillCategory::ThirdParty),
+        cnt(SkillCategory::Workspace),
+    ];
+    let tabs: Vec<_> = SkillsFilterTab::ALL
         .iter()
-        .filter(|e| e.category == SkillCategory::Builtin)
-        .count();
-    let third_n = entries
-        .iter()
-        .filter(|e| e.category == SkillCategory::ThirdParty)
-        .count();
-    let ws_n = entries
-        .iter()
-        .filter(|e| e.category == SkillCategory::Workspace)
-        .count();
-    render_skills_filter_tab_bar(
-        frame,
-        app,
-        tab_rect,
-        active_tab,
-        [entries.len(), builtin_n, third_n, ws_n],
-    );
-
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            "─".repeat(top_sep_rect.width as usize),
-            Style::default()
-                .fg(app.theme.border_dim)
-                .bg(app.theme.bg_panel),
-        )),
-        top_sep_rect,
-    );
+        .copied()
+        .enumerate()
+        .map(|(i, tab)| {
+            let lbl = format!("{} {}({})", i + 1, tab.title(), counts[i]);
+            (lbl, tab == active_tab, UiHitAction::SkillsTab(tab))
+        })
+        .collect();
+    let (mut t_spans, _) = render_pill_tabs(app, mf.header, &tabs);
+    fill_row_bg(&mut t_spans, mf.header.width, t.bg_panel);
+    frame.render_widget(Paragraph::new(Line::from(t_spans)), mf.header);
+    render_hdiv(frame, mf.top_sep, t);
 
     let groups = compute_skill_repo_groups(&entries, active_tab);
-    let clamped_group = if groups.is_empty() {
+    let gi = if groups.is_empty() {
         0
     } else {
         selected_group.min(groups.len() - 1)
@@ -2187,599 +1192,298 @@ fn render_skills_catalog_modal(frame: &mut Frame, app: &mut App, full_area: Rect
         active_tab,
         SkillsFilterTab::All | SkillsFilterTab::ThirdParty
     ) && !groups.is_empty()
-        && body_rect.width >= 54
-        && body_rect.height >= 4;
+        && mf.body.width >= 54
+        && mf.body.height >= 4;
 
-    let (next_group_scroll, max_s_out, clamped_scroll_out) = if two_pane {
-        let left_w = (body_rect.width / 3).clamp(26, 36);
-        let left_pane = Rect {
-            x: body_rect.x,
-            y: body_rect.y,
-            width: left_w,
-            height: body_rect.height,
-        };
-        let sep_pane = Rect {
-            x: body_rect.x + left_w + 1,
-            y: body_rect.y,
-            width: 1,
-            height: body_rect.height,
-        };
-        let right_pane = Rect {
-            x: sep_pane.x + 2,
-            y: body_rect.y,
-            width: body_rect.width.saturating_sub(left_w + 3),
-            height: body_rect.height,
-        };
-        app.hits.modal_left_pane_rect = Some(left_pane);
-        app.hits.modal_right_pane_rect = Some(right_pane);
-
-        let sep_lines: Vec<Line<'static>> = (0..sep_pane.height)
-            .map(|_| {
-                Line::from(Span::styled(
-                    "│",
-                    Style::default()
-                        .fg(app.theme.border_dim)
-                        .bg(app.theme.bg_panel),
-                ))
+    let (next_gs, max_s, clamped_s) = if two_pane {
+        let lw = (mf.body.width / 3).clamp(26, 36) as usize;
+        let left_items: Vec<(String, Color)> = groups
+            .iter()
+            .enumerate()
+            .map(|(i, g)| {
+                let c = format!(" ({})", g.count);
+                let m = if i == gi { "· " } else { "  " };
+                let lbl = truncate_str(&g.label, lw.saturating_sub(m.width() + c.width()).max(6));
+                let gap = lw.saturating_sub(m.width() + lbl.width() + c.width());
+                (
+                    format!("{m}{lbl}{}{c}", " ".repeat(gap)),
+                    skill_cat_color(g.category, t),
+                )
             })
             .collect();
-        frame.render_widget(Paragraph::new(sep_lines), sep_pane);
-
-        let list_h = left_pane.height.saturating_sub(1) as usize;
-        let mut g_scroll = group_scroll as usize;
-        if clamped_group < g_scroll {
-            g_scroll = clamped_group;
-        } else if list_h > 0 && clamped_group >= g_scroll + list_h {
-            g_scroll = clamped_group + 1 - list_h;
-        }
-        g_scroll = g_scroll.min(groups.len().saturating_sub(list_h.max(1)));
-
-        let mut left_lines: Vec<Line<'static>> = Vec::with_capacity(left_pane.height as usize);
-        left_lines.push(Line::from(Span::styled(
-            pad_or_truncate("来源仓库 / 分类", left_w as usize),
-            Style::default()
-                .fg(app.theme.accent_soft)
-                .bg(app.theme.bg_panel)
-                .add_modifier(Modifier::BOLD),
-        )));
-        let end_g = (g_scroll + list_h).min(groups.len());
-        for (offset, grp) in groups[g_scroll..end_g].iter().enumerate() {
-            let g_idx = g_scroll + offset;
-            let is_sel = g_idx == clamped_group;
-            let cnt_str = format!(" ({})", grp.count);
-            let marker = if is_sel { "· " } else { "  " };
-            let name_budget = (left_w as usize)
-                .saturating_sub(marker.width() + cnt_str.width())
-                .max(6);
-            let label_shown = truncate_str(&grp.label, name_budget);
-            let gap = (left_w as usize)
-                .saturating_sub(marker.width() + label_shown.width() + cnt_str.width());
-            let row_txt = format!("{marker}{label_shown}{}{cnt_str}", " ".repeat(gap));
-            let cat_color = skill_category_accent(grp.category, app.theme);
-            let st = if is_sel {
-                Style::default()
-                    .fg(cat_color)
-                    .bg(app.theme.bg_highlight)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-                    .fg(app.theme.fg_secondary)
-                    .bg(app.theme.bg_panel)
-            };
-            left_lines.push(Line::from(Span::styled(row_txt, st)));
-            app.hits.modal_left_rows.push((
-                Rect {
-                    x: left_pane.x,
-                    y: left_pane.y + 1 + offset as u16,
-                    width: left_pane.width,
-                    height: 1,
-                },
-                g_idx,
-            ));
-        }
-        frame.render_widget(
-            Paragraph::new(left_lines).style(Style::default().bg(app.theme.bg_panel)),
-            left_pane,
-        );
-
-        let sel_group = &groups[clamped_group];
-        let mut lines = build_skills_group_lines(
-            &entries,
-            sel_group,
-            &skills_dir,
-            right_pane.width.max(16) as usize,
-            app.theme,
-        );
-        let has_sb = lines.len() > right_pane.height as usize
-            && right_pane.height > 0
-            && right_pane.width > 16;
-        let content_w = if has_sb {
-            right_pane.width.saturating_sub(1).max(16)
-        } else {
-            right_pane.width
+        let sg = &groups[gi];
+        let matched: Vec<&CategorizedSkillEntry> = entries
+            .iter()
+            .filter(|e| {
+                e.category == sg.category
+                    && sg.repo_key.as_ref().is_none_or(|rk| &e.repo_group == rk)
+            })
+            .collect();
+        let cfg = SplitPaneCfg {
+            left_bounds: (26, 36),
+            left_header: "来源仓库 / 分类",
+            left_items: &left_items,
+            sel_idx: gi,
+            left_scroll: group_scroll,
+            right_scroll: scroll as usize,
+            min_rw: 16,
         };
-        if has_sb {
-            lines = build_skills_group_lines(
-                &entries,
-                sel_group,
+        render_split_pane_body(frame, app, area, mf.body, cfg, |cw| {
+            let mut lines = Vec::new();
+            push_skill_group_block(
+                &mut lines,
+                &sg.label,
+                sg.category,
+                &matched,
                 &skills_dir,
-                content_w as usize,
-                app.theme,
+                cw as usize,
+                t,
+                false,
             );
-        }
-        let max_s = lines.len().saturating_sub(right_pane.height as usize);
-        let clamped = (scroll as usize).min(max_s);
-        let end = (clamped + right_pane.height as usize).min(lines.len());
-        let slice_rect = Rect {
-            x: right_pane.x,
-            y: right_pane.y,
-            width: content_w,
-            height: right_pane.height,
-        };
-        frame.render_widget(
-            Paragraph::new(lines[clamped..end].to_vec())
-                .style(Style::default().bg(app.theme.bg_panel)),
-            slice_rect,
-        );
-        if has_sb {
-            let sb_rect = render_panel_scrollbar(frame, app, area, right_pane, max_s, clamped);
-            app.hits.modal_body_scrollbar = Some(sb_rect);
-        }
-        (g_scroll.min(u16::MAX as usize) as u16, max_s, clamped)
+            lines
+        })
     } else {
-        app.hits.modal_right_pane_rect = Some(body_rect);
-        let mut lines = build_skills_catalog_lines(
-            &entries,
-            active_tab,
-            &skills_dir,
-            inner.width.max(16) as usize,
-            app.theme,
+        let (ms, cs) = render_scrollable_lines(
+            frame,
+            app,
+            area,
+            mf.body,
+            scroll as usize,
+            (16, true),
+            |cw| build_skills_catalog_lines(&entries, active_tab, &skills_dir, cw as usize, t),
         );
-        let has_sb = lines.len() > body_h as usize && body_h > 0 && inner.width > 16;
-        let content_w = if has_sb {
-            inner.width.saturating_sub(1).max(16)
-        } else {
-            inner.width
-        };
-        if has_sb {
-            lines = build_skills_catalog_lines(
-                &entries,
-                active_tab,
-                &skills_dir,
-                content_w as usize,
-                app.theme,
-            );
-        }
-
-        let max_s = lines.len().saturating_sub(body_h as usize);
-        let clamped = (scroll as usize).min(max_s);
-        let end = (clamped + body_h as usize).min(lines.len());
-        let slice_rect = Rect {
-            x: body_rect.x,
-            y: body_rect.y,
-            width: content_w,
-            height: body_rect.height,
-        };
-        frame.render_widget(
-            Paragraph::new(lines[clamped..end].to_vec())
-                .style(Style::default().bg(app.theme.bg_panel)),
-            slice_rect,
-        );
-        if has_sb {
-            let sb_rect = render_panel_scrollbar(frame, app, area, body_rect, max_s, clamped);
-            app.hits.modal_body_scrollbar = Some(sb_rect);
-        }
-        (0u16, max_s, clamped)
+        (0, ms, cs)
     };
-
     if let ModalState::SkillsCatalog {
-        selected_group: sg_mut,
-        group_scroll: gs_mut,
-        scroll: s_mut,
-        max_scroll: ms_mut,
+        selected_group: sg,
+        group_scroll: gs,
+        scroll: s,
+        max_scroll: ms,
         ..
     } = &mut app.modal
     {
-        *sg_mut = clamped_group;
-        *gs_mut = next_group_scroll;
-        *s_mut = clamped_scroll_out.min(u16::MAX as usize) as u16;
-        *ms_mut = max_s_out.min(u16::MAX as usize) as u16;
+        *sg = gi;
+        *gs = next_gs;
+        *s = clamped_s.min(u16::MAX as usize) as u16;
+        *ms = max_s.min(u16::MAX as usize) as u16;
     }
-
-    render_action_dialog_footer(
+    let hint = "点击左侧仓库筛选 · 1-4 切分类 · O 打开目录";
+    render_action_footer(
         frame,
         app,
-        bot_sep_rect,
-        foot_rect,
-        "点击左侧仓库筛选 · 1-4 切分类 · O 打开目录",
+        (mf.bot_sep, mf.footer),
+        hint,
         "[ 打开文件夹 ]",
         "[ 刷新 ]",
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_settings_modal(
-    frame: &mut Frame,
-    app: &mut App,
-    full_area: Rect,
-    tab: SettingsTab,
-    font_cursor: usize,
-    theme_cursor: usize,
-    help_scroll: u16,
-    catalog: &[crate::sessions::ModelFamilySpec],
-    family_idx: usize,
-    tier_indices: &[usize],
-) {
-    let w = 82u16.min(full_area.width.saturating_sub(4)).max(36);
-    let desired_h = (catalog.len() as u16 + 12).max(18);
-    let h = desired_h.min(full_area.height.saturating_sub(4)).max(10);
-    let (area, inner) = render_centered_dialog_box(frame, app, full_area, w, h, " 设置 ");
-    app.hits.center_modal_area = Some(area);
-
+fn render_settings_modal(frame: &mut Frame, app: &mut App, full: Rect) {
+    let ModalState::Settings {
+        tab,
+        font_cursor,
+        theme_cursor,
+        help_scroll,
+        catalog,
+        family_idx,
+        tier_indices,
+    } = app.modal.clone()
+    else {
+        return;
+    };
+    let w = 82u16.min(full.width.saturating_sub(4)).max(36);
+    let h = (catalog.len() as u16 + 12)
+        .max(18)
+        .min(full.height.saturating_sub(4))
+        .max(10);
+    let (_, inner) = dialog_box(frame, app, full, (w, h), " 设置 ");
     if inner.width < 12 || inner.height < 6 {
         return;
     }
+    let mf = ModalBodyFrame::from_inner(inner);
+    render_settings_tab_bar(frame, app, mf.header, tab);
+    render_hdiv(frame, mf.top_sep, app.theme);
 
-    let tab_bar_rect = Rect {
-        x: inner.x,
-        y: inner.y,
-        width: inner.width,
-        height: 1,
-    };
-    let top_div_rect = Rect {
-        x: inner.x,
-        y: inner.y + 1,
-        width: inner.width,
-        height: 1,
-    };
-    let body_h = inner.height.saturating_sub(4);
-    let body_rect = Rect {
-        x: inner.x,
-        y: inner.y + 2,
-        width: inner.width,
-        height: body_h,
-    };
-    let sep_rect = Rect {
-        x: inner.x,
-        y: inner.y + 2 + body_h,
-        width: inner.width,
-        height: 1,
-    };
-    let foot_rect = Rect {
-        x: inner.x,
-        y: inner.y + 3 + body_h,
-        width: inner.width,
-        height: 1,
-    };
-
-    render_settings_tab_bar(frame, app, tab_bar_rect, tab);
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            "─".repeat(top_div_rect.width as usize),
-            Style::default()
-                .fg(app.theme.border_dim)
-                .bg(app.theme.bg_panel),
-        )),
-        top_div_rect,
-    );
-
-    let foot_summary = match tab {
+    let summary = match tab {
         SettingsTab::Font => {
-            render_settings_font_tab(frame, app, body_rect, font_cursor);
-            let font_label = FONT_OPTIONS
+            render_settings_font_tab(frame, app, mf.body, font_cursor);
+            let lbl = FONT_OPTIONS
                 .get(app.font_option_index())
-                .map(|o| o.label)
-                .unwrap_or("霞鹜文楷等宽");
+                .map_or("霞鹜文楷等宽", |o| o.label);
             format!(
-                "当前：{font_label} · {}pt · ←/→ 或拖动滑块调字号",
+                "当前：{lbl} · {}pt · ←/→ 或拖动滑块调字号",
                 app.ui_settings.font_size
             )
         }
         SettingsTab::Theme => {
-            render_settings_theme_tab(frame, app, body_rect, theme_cursor);
-            let preset = app.ui_settings.theme_preset;
-            format!("当前：{} · ↑/↓ 或点击切换", preset.name())
+            render_settings_theme_tab(frame, app, mf.body, theme_cursor);
+            format!(
+                "当前：{} · ↑/↓ 或点击切换",
+                app.ui_settings.theme_preset.name()
+            )
         }
         SettingsTab::Help => {
-            render_settings_help_tab(frame, app, body_rect, help_scroll);
+            render_settings_help_tab(frame, app, mf.body, help_scroll);
             format!(
                 "窗口: {}×{} · ↑/↓/滚轮 翻页 · Space 开关 Tip",
                 app.window_dims.columns, app.window_dims.lines
             )
         }
         SettingsTab::Model => {
-            render_settings_model_tab(frame, app, body_rect, catalog, family_idx, tier_indices);
-            if let Some(sel_spec) = catalog.get(family_idx) {
-                if sel_spec.family.eq_ignore_ascii_case("Orchestrator") {
-                    format!(
-                        "规划：{} ｜ 执行：{}",
-                        app.orchestrator_config.planner, app.orchestrator_config.executor
-                    )
-                } else {
-                    let sel_t_idx = tier_indices.get(family_idx).copied().unwrap_or(0);
-                    let composed = sel_spec.compose_name(sel_t_idx);
-                    let desc = crate::sessions::tier_description(sel_spec.tier_label(sel_t_idx));
-                    format!("当前：{composed} · {desc}")
+            render_settings_model_tab(frame, app, mf.body, &catalog, family_idx, &tier_indices);
+            match catalog.get(family_idx) {
+                Some(s) if s.family.eq_ignore_ascii_case("Orchestrator") => format!(
+                    "规划：{} ｜ 执行：{}",
+                    app.orchestrator_config.planner, app.orchestrator_config.executor
+                ),
+                Some(s) => {
+                    let ti = tier_indices.get(family_idx).copied().unwrap_or(0);
+                    let desc = crate::sessions::tier_description(s.tier_label(ti));
+                    format!("当前：{} · {desc}", s.compose_name(ti))
                 }
-            } else {
-                "↑ / ↓ 选模型 · ← / → 切挡位 · Enter 确认".to_string()
+                None => "↑ / ↓ 选模型 · ← / → 切挡位 · Enter 确认".into(),
             }
         }
     };
-
-    render_centered_dialog_footer(frame, app, sep_rect, foot_rect, &foot_summary);
+    render_close_footer(frame, app, mf.bot_sep, mf.footer, &summary);
 }
 
 fn render_settings_tab_bar(frame: &mut Frame, app: &mut App, area: Rect, active_tab: SettingsTab) {
-    let row_bg = Style::default().bg(app.theme.bg_panel);
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    let mut cur_x = area.x;
-    for (idx, tab) in SettingsTab::ALL.iter().copied().enumerate() {
-        if idx > 0 {
-            spans.push(Span::styled(" ", row_bg));
-            cur_x = cur_x.saturating_add(1);
-        }
-        let is_active = tab == active_tab;
-        let label = format!("{} {}", idx + 1, tab.title());
-        let lw = (label.width() + 2) as u16;
-        if cur_x + lw <= area.right() {
-            app.hits.settings_tab_btns.push((
-                Rect {
-                    x: cur_x,
-                    y: area.y,
-                    width: lw,
-                    height: 1,
-                },
-                tab,
-            ));
-        }
-        cur_x = cur_x.saturating_add(lw);
-        if is_active {
-            spans.push(Span::styled(
-                format!("[{label}]"),
-                Style::default()
-                    .fg(app.theme.bg_base)
-                    .bg(app.theme.accent_brand)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        } else {
-            spans.push(Span::styled(
-                "[",
-                Style::default()
-                    .fg(app.theme.border_dim)
-                    .bg(app.theme.bg_panel),
-            ));
-            spans.push(Span::styled(
-                label,
-                Style::default()
-                    .fg(app.theme.fg_secondary)
-                    .bg(app.theme.bg_panel),
-            ));
-            spans.push(Span::styled(
-                "]",
-                Style::default()
-                    .fg(app.theme.border_dim)
-                    .bg(app.theme.bg_panel),
-            ));
-        }
-    }
+    let (t, bg) = (app.theme, app.theme.bg_panel);
+    let tabs: Vec<_> = SettingsTab::ALL
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(i, tab)| {
+            (
+                format!("{} {}", i + 1, tab.title()),
+                tab == active_tab,
+                UiHitAction::SettingsTab(tab),
+            )
+        })
+        .collect();
+    let (mut spans, cx) = render_pill_tabs(app, area, &tabs);
 
-    let ver_str = app
+    let ver = app
         .agy_version
         .as_deref()
-        .map(|v| format!("agy v{v} "))
-        .unwrap_or_else(|| "agy ".to_string());
-    let btn_str = if app.agy_update_in_flight {
+        .map_or_else(|| "agy ".into(), |v| format!("agy v{v} "));
+    let btn = if app.agy_update_in_flight {
         "[↻ 更新中]"
     } else {
         "[↻ 更新]"
     };
-    let ver_w = ver_str.width();
-    let btn_w = btn_str.width();
-    let rem = area.right().saturating_sub(cur_x) as usize;
-    let btn_style = Style::default()
-        .fg(if app.agy_update_in_flight {
-            app.theme.accent_amber
-        } else {
-            app.theme.accent_green
-        })
-        .bg(app.theme.bg_surface)
-        .add_modifier(Modifier::BOLD);
-
-    if rem > ver_w + btn_w {
-        let gap = rem - ver_w - btn_w;
-        spans.push(Span::styled(" ".repeat(gap), row_bg));
-        spans.push(Span::styled(
-            ver_str,
-            Style::default()
-                .fg(app.theme.fg_muted)
-                .bg(app.theme.bg_panel),
-        ));
-        let btn_x = area.right().saturating_sub(btn_w as u16);
-        app.hits.settings_update_agy_btn = Some(Rect {
-            x: btn_x,
-            y: area.y,
-            width: btn_w as u16,
-            height: 1,
-        });
-        spans.push(Span::styled(btn_str, btn_style));
-    } else if rem > btn_w {
-        let gap = rem - btn_w;
-        spans.push(Span::styled(" ".repeat(gap), row_bg));
-        let btn_x = area.right().saturating_sub(btn_w as u16);
-        app.hits.settings_update_agy_btn = Some(Rect {
-            x: btn_x,
-            y: area.y,
-            width: btn_w as u16,
-            height: 1,
-        });
-        spans.push(Span::styled(btn_str, btn_style));
-    } else if cur_x < area.right() {
-        spans.push(Span::styled(" ".repeat(rem), row_bg));
+    let (vw, bw) = (ver.width(), btn.width());
+    let rem = area.right().saturating_sub(cx) as usize;
+    let b_fg = if app.agy_update_in_flight {
+        t.accent_amber
+    } else {
+        t.accent_green
+    };
+    if rem > bw {
+        let show_v = rem > vw + bw;
+        spans.push(pad_sp(rem - bw - if show_v { vw } else { 0 }, bg));
+        if show_v {
+            spans.push(sp(ver, t.fg_muted, bg));
+        }
+        let br = Rect::new(area.right().saturating_sub(bw as u16), area.y, bw as u16, 1);
+        hit(app, br, UiHitAction::SettingsUpdateAgy);
+        spans.push(spb(btn, b_fg, t.bg_surface));
+    } else if cx < area.right() {
+        spans.push(pad_sp(rem, bg));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn selector_row(label: &str, w: usize, cur: bool, act: bool, t: Theme) -> Line<'static> {
+    let (m, st) = selector_mark_and_style(cur, act, t);
+    let text = pad_or_truncate(label, w.saturating_sub(2));
+    clip_line_to_width(
+        &Line::from(vec![Span::styled(m, st), Span::styled(text, st)]),
+        w,
+    )
 }
 
 fn render_settings_font_tab(frame: &mut Frame, app: &mut App, body: Rect, font_cursor: usize) {
     if body.height == 0 || body.width < 12 {
         return;
     }
-    let row_bg = Style::default().bg(app.theme.bg_panel);
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(body.height as usize);
-    let active_font_idx = app.font_option_index();
-
-    // Row 0..: Single active font row (only Chinese name, no English family or description)
-    let name_col = (body.width as usize).saturating_sub(2);
-    for (idx, opt) in FONT_OPTIONS.iter().enumerate() {
+    let (t, bg) = (app.theme, app.theme.bg_panel);
+    let act_i = app.font_option_index();
+    let mut lines = Vec::with_capacity(body.height as usize);
+    for (i, opt) in FONT_OPTIONS.iter().enumerate() {
         if lines.len() >= body.height as usize {
             break;
         }
-        let row_y = body.y + lines.len() as u16;
-        let is_cursor = idx == font_cursor;
-        let is_active = idx == active_font_idx;
-        let marker = if is_cursor {
-            "▸ "
-        } else if is_active {
-            "* "
-        } else {
-            "  "
-        };
-        let row_st = if is_cursor {
-            Style::default()
-                .fg(app.theme.accent_brand)
-                .bg(app.theme.bg_highlight)
-                .add_modifier(Modifier::BOLD)
-        } else if is_active {
-            Style::default()
-                .fg(app.theme.accent_green)
-                .bg(app.theme.bg_panel)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-                .fg(app.theme.fg_primary)
-                .bg(app.theme.bg_panel)
-        };
-        app.hits.settings_font_rows.push((
-            Rect {
-                x: body.x,
-                y: row_y,
-                width: body.width,
-                height: 1,
-            },
-            idx,
-        ));
-        lines.push(clip_line_to_width(
-            &Line::from(vec![
-                Span::styled(marker, row_st),
-                Span::styled(pad_or_truncate(opt.label, name_col), row_st),
-            ]),
+        let r = Rect::new(body.x, body.y + lines.len() as u16, body.width, 1);
+        hit(app, r, UiHitAction::SettingsFontRow(i));
+        lines.push(selector_row(
+            opt.label,
             body.width as usize,
+            i == font_cursor,
+            i == act_i,
+            t,
         ));
     }
 
-    let cur_idx = FONT_SIZE_OPTIONS
+    let ci = FONT_SIZE_OPTIONS
         .iter()
         .position(|&s| s == app.ui_settings.font_size)
         .unwrap_or(1);
-    let cur_sz = FONT_SIZE_OPTIONS[cur_idx];
+    let sz = FONT_SIZE_OPTIONS[ci];
     let min_sz = FONT_SIZE_OPTIONS.first().copied().unwrap_or(9);
     let max_sz = FONT_SIZE_OPTIONS.last().copied().unwrap_or(14);
-
     if body.height >= lines.len() as u16 + 3 {
-        lines.push(Line::from(Span::styled("", row_bg)));
-        lines.push(clip_line_to_width(
-            &Line::from(vec![
-                Span::styled(
-                    "字号大小：",
-                    Style::default()
-                        .fg(app.theme.fg_secondary)
-                        .bg(app.theme.bg_panel)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("{cur_sz}pt"),
-                    Style::default()
-                        .fg(app.theme.accent_brand)
-                        .bg(app.theme.bg_panel)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            body.width as usize,
-        ));
+        lines.push(Line::from(pad_sp(0, bg)));
+        let l = Line::from(vec![
+            spb("字号大小：", t.fg_secondary, bg),
+            spb(format!("{sz}pt"), t.accent_brand, bg),
+        ]);
+        lines.push(clip_line_to_width(&l, body.width as usize));
     }
 
-    let left_lbl = format!(" {:>2}pt ", min_sz);
-    let right_lbl = format!(" {:>2}pt ", max_sz);
-    let left_w = left_lbl.width() as u16;
-    let right_w = right_lbl.width() as u16;
-    let thumb_w = 6usize;
-    let track_x = body.x.saturating_add(left_w);
-    let track_w = body
-        .width
-        .saturating_sub(left_w + right_w)
-        .clamp(thumb_w as u16 + 4, 56);
+    let (ll, rl) = (format!(" {:>2}pt ", min_sz), format!(" {:>2}pt ", max_sz));
+    let (lw, rw, tw) = (ll.width() as u16, rl.width() as u16, 6usize);
+    let tx = body.x.saturating_add(lw);
+    let track_w = body.width.saturating_sub(lw + rw).clamp(tw as u16 + 4, 56);
     let stops = FONT_SIZE_OPTIONS.len();
-    let max_travel = (track_w as usize).saturating_sub(thumb_w);
-    let left_pad = if stops > 1 {
-        (cur_idx * max_travel + (stops - 1) / 2) / (stops - 1)
+    let travel = (track_w as usize).saturating_sub(tw);
+    let lpad = if stops > 1 {
+        (ci * travel + (stops - 1) / 2) / (stops - 1)
     } else {
         0
     };
-    let right_pad = max_travel.saturating_sub(left_pad);
+    let sy = body.y.saturating_add(lines.len() as u16);
 
-    let thumb_text_st = Style::default()
-        .fg(app.theme.fg_bold)
-        .bg(app.theme.bg_highlight)
-        .add_modifier(Modifier::BOLD);
-    let bound_st = Style::default()
-        .fg(app.theme.fg_secondary)
-        .bg(app.theme.bg_panel);
-    let filled_rail_st = Style::default()
-        .fg(app.theme.accent_brand)
-        .bg(app.theme.bg_panel)
-        .add_modifier(Modifier::BOLD);
-    let unfilled_rail_st = Style::default()
-        .fg(app.theme.border_dim)
-        .bg(app.theme.bg_panel);
-
-    let slider_y = body.y.saturating_add(lines.len() as u16);
-    if body.bottom() > slider_y && body.width >= left_w + right_w + thumb_w as u16 {
-        let filled = "━".repeat(left_pad);
-        let unfilled = "─".repeat(right_pad);
-        let thumb_lbl = format!("{:^6}", format!("{cur_sz}pt"));
-        lines.push(clip_line_to_width(
-            &Line::from(vec![
-                Span::styled(left_lbl, bound_st),
-                Span::styled(filled, filled_rail_st),
-                Span::styled(thumb_lbl, thumb_text_st),
-                Span::styled(unfilled, unfilled_rail_st),
-                Span::styled(right_lbl, bound_st),
-            ]),
-            body.width as usize,
-        ));
-        app.hits.settings_font_slider_track = Some(Rect {
-            x: track_x,
-            y: slider_y,
-            width: track_w,
-            height: 1,
-        });
-        for (i, &sz) in FONT_SIZE_OPTIONS.iter().enumerate() {
-            let x0 = track_x + ((i as u16) * track_w) / (stops as u16);
-            let x1 = track_x + (((i + 1) as u16) * track_w) / (stops as u16);
+    if body.bottom() > sy && body.width >= lw + rw + tw as u16 {
+        let bar = Line::from(vec![
+            sp(ll, t.fg_secondary, bg),
+            spb("━".repeat(lpad), t.accent_brand, bg),
+            spb(
+                format!("{:^6}", format!("{sz}pt")),
+                t.fg_bold,
+                t.bg_highlight,
+            ),
+            sp("─".repeat(travel.saturating_sub(lpad)), t.border_dim, bg),
+            sp(rl, t.fg_secondary, bg),
+        ]);
+        lines.push(clip_line_to_width(&bar, body.width as usize));
+        app.hits.set_panel(
+            PanelZone::SettingsFontSliderTrack,
+            Rect::new(tx, sy, track_w, 1),
+        );
+        for (i, &s) in FONT_SIZE_OPTIONS.iter().enumerate() {
+            let x0 = tx + ((i as u16) * track_w) / (stops as u16);
+            let x1 = tx + (((i + 1) as u16) * track_w) / (stops as u16);
             if x1 > x0 {
-                app.hits.settings_font_size_pills.push((
-                    Rect {
-                        x: x0,
-                        y: slider_y,
-                        width: x1 - x0,
-                        height: 1,
-                    },
-                    sz,
-                ));
+                hit(
+                    app,
+                    Rect::new(x0, sy, x1 - x0, 1),
+                    UiHitAction::SettingsFontSize(s),
+                );
             }
         }
     }
-
     frame.render_widget(Paragraph::new(lines), body);
 }
 
@@ -2787,71 +1491,33 @@ fn render_settings_theme_tab(frame: &mut Frame, app: &mut App, body: Rect, theme
     if body.height == 0 || body.width < 12 {
         return;
     }
-    let active_idx = app.ui_settings.theme_preset.index();
-    let max_rows = (body.height as usize).min(ThemePreset::ALL.len());
-    let scroll_start = if max_rows > 0 && theme_cursor >= max_rows {
-        theme_cursor + 1 - max_rows
+    let t = app.theme;
+    let act_i = app.ui_settings.theme_preset.index();
+    let max_r = (body.height as usize).min(ThemePreset::ALL.len());
+    let start = if max_r > 0 && theme_cursor >= max_r {
+        theme_cursor + 1 - max_r
     } else {
         0
     };
-    let name_col = (body.width as usize).saturating_sub(2);
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(max_rows);
-
-    for (vis_idx, (idx, preset)) in ThemePreset::ALL
+    let mut lines = Vec::with_capacity(max_r);
+    for (vi, (i, p)) in ThemePreset::ALL
         .iter()
         .copied()
         .enumerate()
-        .skip(scroll_start)
-        .take(max_rows)
+        .skip(start)
+        .take(max_r)
         .enumerate()
     {
-        let row_y = body.y + vis_idx as u16;
-        let is_cursor = idx == theme_cursor;
-        let is_active = idx == active_idx;
-        let marker = if is_cursor {
-            "▸ "
-        } else if is_active {
-            "* "
-        } else {
-            "  "
-        };
-        let row_bg_cur = if is_cursor {
-            app.theme.bg_highlight
-        } else {
-            app.theme.bg_panel
-        };
-        let name_st = if is_cursor {
-            Style::default()
-                .fg(app.theme.accent_brand)
-                .bg(row_bg_cur)
-                .add_modifier(Modifier::BOLD)
-        } else if is_active {
-            Style::default()
-                .fg(app.theme.accent_green)
-                .bg(row_bg_cur)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(app.theme.fg_primary).bg(row_bg_cur)
-        };
-
-        app.hits.settings_theme_rows.push((
-            Rect {
-                x: body.x,
-                y: row_y,
-                width: body.width,
-                height: 1,
-            },
-            idx,
-        ));
-        lines.push(clip_line_to_width(
-            &Line::from(vec![
-                Span::styled(marker, name_st),
-                Span::styled(pad_or_truncate(preset.name(), name_col), name_st),
-            ]),
+        let r = Rect::new(body.x, body.y + vi as u16, body.width, 1);
+        hit(app, r, UiHitAction::SettingsThemeRow(i));
+        lines.push(selector_row(
+            p.name(),
             body.width as usize,
+            i == theme_cursor,
+            i == act_i,
+            t,
         ));
     }
-
     frame.render_widget(Paragraph::new(lines), body);
 }
 
@@ -2859,121 +1525,117 @@ fn render_settings_help_tab(frame: &mut Frame, app: &mut App, body: Rect, help_s
     if body.height < 3 || body.width < 12 {
         return;
     }
-    let tip_row = Rect {
-        x: body.x,
-        y: body.y,
-        width: body.width,
-        height: 1,
-    };
-    let div_row = Rect {
-        x: body.x,
-        y: body.y + 1,
-        width: body.width,
-        height: 1,
-    };
-    let help_rect = Rect {
-        x: body.x,
-        y: body.y + 2,
-        width: body.width,
-        height: body.height.saturating_sub(2),
-    };
-
-    let enabled = app.ui_settings.show_help_tips;
-    let toggle_pill = if enabled {
-        "[✓ 已开启]"
-    } else {
-        "[  已关闭]"
-    };
-    let tip_line = clip_line_to_width(
-        &Line::from(vec![
-            Span::styled(
-                "等待生成时显示思考摘要（点此处或按 Space 切换）： ",
-                Style::default()
-                    .fg(app.theme.fg_secondary)
-                    .bg(app.theme.bg_panel),
-            ),
-            Span::styled(
-                toggle_pill,
-                Style::default()
-                    .fg(if enabled {
-                        app.theme.bg_base
-                    } else {
-                        app.theme.fg_muted
-                    })
-                    .bg(if enabled {
-                        app.theme.accent_green
-                    } else {
-                        app.theme.bg_surface
-                    })
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        tip_row.width as usize,
+    let t = app.theme;
+    let tip_r = Rect::new(body.x, body.y, body.width, 1);
+    let help_r = Rect::new(body.x, body.y + 2, body.width, body.height - 2);
+    let on = app.ui_settings.show_help_tips;
+    let pill = spb(
+        if on {
+            "[✓ 已开启]"
+        } else {
+            "[  已关闭]"
+        },
+        if on { t.bg_base } else { t.fg_muted },
+        if on { t.accent_green } else { t.bg_surface },
     );
-    frame.render_widget(Paragraph::new(tip_line), tip_row);
-    app.hits.settings_help_tips_toggle = Some(tip_row);
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            "─".repeat(div_row.width as usize),
-            Style::default()
-                .fg(app.theme.border_dim)
-                .bg(app.theme.bg_panel),
-        )),
-        div_row,
+    let lbl = sp(
+        "等待生成时显示思考摘要（点此处或按 Space 切换）： ",
+        t.fg_secondary,
+        t.bg_panel,
     );
+    let tip = clip_line_to_width(&Line::from(vec![lbl, pill]), tip_r.width as usize);
+    frame.render_widget(Paragraph::new(tip), tip_r);
+    hit(app, tip_r, UiHitAction::SettingsToggleHelpTips);
+    render_hdiv(frame, Rect::new(body.x, body.y + 1, body.width, 1), t);
 
-    let all_lines = help_modal_lines(app.theme);
-    let total = all_lines.len();
-    let vis = help_rect.height as usize;
-    let max_s = total.saturating_sub(vis.max(1)) as u16;
-    let clamped_scroll = help_scroll.min(max_s);
+    let all = help_modal_lines(t);
+    let vis = help_r.height as usize;
+    let max_s = all.len().saturating_sub(vis.max(1)) as u16;
+    let clamped = help_scroll.min(max_s);
     if let ModalState::Settings {
         help_scroll: st, ..
     } = &mut app.modal
     {
-        *st = clamped_scroll;
+        *st = clamped;
     }
-
-    let has_sb = total > vis && vis > 0 && help_rect.width > 12;
-    let text_w = if has_sb {
-        help_rect.width.saturating_sub(1)
+    let has_sb = all.len() > vis && vis > 0 && help_r.width > 12;
+    let tw = if has_sb {
+        help_r.width - 1
     } else {
-        help_rect.width
+        help_r.width
     } as usize;
-
-    let start = clamped_scroll as usize;
-    let end = (start + vis).min(total);
-    let visible_lines: Vec<Line<'static>> = all_lines[start..end]
+    let st = clamped as usize;
+    let rows: Vec<Line<'static>> = all[st..(st + vis).min(all.len())]
         .iter()
-        .map(|line| clip_line_to_width(line, text_w))
+        .map(|l| clip_line_to_width(l, tw))
         .collect();
-    let text_rect = Rect {
-        x: help_rect.x,
-        y: help_rect.y,
-        width: text_w as u16,
-        height: help_rect.height,
-    };
-    frame.render_widget(Paragraph::new(visible_lines), text_rect);
-
+    frame.render_widget(
+        Paragraph::new(rows),
+        Rect::new(help_r.x, help_r.y, tw as u16, help_r.height),
+    );
     if has_sb {
-        let sb_area = Rect {
-            x: help_rect.right().saturating_sub(1),
-            y: help_rect.y,
-            width: 1,
-            height: help_rect.height,
-        };
-        let mut sb_state = ScrollbarState::new(max_s as usize + 1).position(start);
-        let sb = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            .begin_symbol(None)
-            .end_symbol(None)
-            .track_symbol(Some("│"))
-            .track_style(Style::default().fg(app.theme.border_dim))
-            .thumb_symbol("┃")
-            .thumb_style(Style::default().fg(app.theme.accent_brand));
-        frame.render_stateful_widget(sb, sb_area, &mut sb_state);
+        let sb_r = Rect::new(help_r.right() - 1, help_r.y, 1, help_r.height);
+        render_vertical_scrollbar(frame, t, sb_r, max_s as usize, st);
     }
 }
 
+#[rustfmt::skip]
+fn render_orch_role_line(
+    app: &mut App,
+    catalog: &[crate::sessions::ModelFamilySpec],
+    panel: Rect,
+    row_y: u16,
+    is_planner: bool,
+    role: &str,
+    active_full: &str,
+) -> Line<'static> {
+    let (t, bg) = (app.theme, app.theme.bg_panel);
+    let (fam, tier_opt) = crate::sessions::split_model_and_tier(active_full);
+    let tiers: Vec<String> = catalog
+        .iter()
+        .find(|s| s.family.eq_ignore_ascii_case(fam))
+        .map(|s| s.tiers.clone())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| vec!["Low".into(), "Medium".into(), "High".into()]);
+
+    let pfx = format!(" {role} ");
+    let mut cx = panel.x.saturating_add(pfx.width() as u16);
+    let mut spans = vec![spb(pfx, t.fg_secondary, bg)];
+    let pw = " ◂ ".width() as u16;
+    hit(app, Rect::new(cx, row_y, pw, 1), UiHitAction::OrchRoleStep { is_planner, delta: -1 });
+    spans.push(spb(" ◂ ", t.accent_amber, t.bg_surface));
+    cx += pw;
+
+    let fbw = 19usize.min((panel.width as usize).saturating_sub(38)).max(12);
+    let ftxt = format!(" {} ", pad_or_truncate(fam, fbw));
+    cx += ftxt.width() as u16;
+    spans.push(spb(ftxt, t.fg_primary, t.bg_highlight));
+
+    let nw = " ▸ ".width() as u16;
+    hit(app, Rect::new(cx, row_y, nw, 1), UiHitAction::OrchRoleStep { is_planner, delta: 1 });
+    spans.extend([spb(" ▸ ", t.accent_amber, t.bg_surface), pad_sp(2, bg)]);
+    cx += nw + 2;
+
+    for (ti, tier) in tiers.iter().enumerate() {
+        if ti > 0 { spans.push(pad_sp(1, bg)); cx += 1; }
+        let on = tier_opt.is_some_and(|x| x.eq_ignore_ascii_case(tier));
+        let (pt, ps) = if on {
+            (format!("[{tier}]"), sty_bg_bold(t.bg_base, t.accent_brand))
+        } else {
+            (format!(" {tier} "), sty_bg(t.fg_secondary, t.bg_surface))
+        };
+        let w = pt.width() as u16;
+        if cx + w <= panel.right() {
+            app.hits.register_orch_tier_pill(Rect::new(cx, row_y, w, 1), is_planner, format!("{fam} ({tier})"));
+            spans.push(Span::styled(pt, ps));
+            cx += w;
+        }
+    }
+    fill_row_bg(&mut spans, panel.width, bg);
+    Line::from(spans)
+}
+
+#[rustfmt::skip]
 fn render_settings_model_tab(
     frame: &mut Frame,
     app: &mut App,
@@ -2982,874 +1644,162 @@ fn render_settings_model_tab(
     family_idx: usize,
     tier_indices: &[usize],
 ) {
-    if body.height < 2 || body.width < 12 {
-        return;
-    }
-    let hint_rect = Rect {
-        x: body.x,
-        y: body.y,
-        width: body.width,
-        height: 1,
-    };
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            truncate_str(
-                "▸ 切换模型与挡位 ( ↑ / ↓ 选模型 · ← / → 切挡位 · Enter 确认 )",
-                body.width as usize,
-            ),
-            Style::default()
-                .fg(app.theme.accent_amber)
-                .bg(app.theme.bg_panel)
-                .add_modifier(Modifier::BOLD),
-        )),
-        hint_rect,
-    );
+    if body.height < 2 || body.width < 12 { return; }
+    let (t, bg) = (app.theme, app.theme.bg_panel);
+    let hint = truncate_str("▸ 切换模型与挡位 ( ↑ / ↓ 选模型 · ← / → 切挡位 · Enter 确认 )", body.width as usize);
+    frame.render_widget(Paragraph::new(spb(hint, t.accent_amber, bg)), Rect::new(body.x, body.y, body.width, 1));
 
-    let orch_selected = catalog
-        .get(family_idx)
-        .is_some_and(|s| s.family.eq_ignore_ascii_case("Orchestrator"));
-    let show_orch_panel = orch_selected && body.height >= 6;
-    let orch_panel_h: u16 = if show_orch_panel { 3 } else { 0 };
-    let list_avail_h = body.height.saturating_sub(1 + orch_panel_h);
-    let list_h = (catalog.len() as u16).min(list_avail_h);
-    let list_rect = Rect {
-        x: body.x,
-        y: body.y + 1,
-        width: body.width,
-        height: list_h,
-    };
-    app.hits.model_family_rows_inner = Some(Rect {
-        x: body.x,
-        y: list_rect.y,
-        width: body.width,
-        height: list_rect.height,
-    });
-    let vis_count = list_h as usize;
-    let scroll_start = if vis_count > 0 && family_idx >= vis_count {
-        family_idx + 1 - vis_count
-    } else {
-        0
-    };
-    app.hits.model_family_scroll = scroll_start;
+    let show_orch = catalog.get(family_idx).is_some_and(|s| s.family.eq_ignore_ascii_case("Orchestrator")) && body.height >= 6;
+    let list_h = (catalog.len() as u16).min(body.height.saturating_sub(if show_orch { 4 } else { 1 }));
+    let list_r = Rect::new(body.x, body.y + 1, body.width, list_h);
+    app.hits.set_panel(PanelZone::ModelFamilyRowsInner, list_r);
 
-    let (active_fam, active_tier_opt) = crate::sessions::split_model_and_tier(&app.model_name);
-    let fam_col_w = 26usize
-        .min((body.width as usize).saturating_sub(12))
-        .max(12);
-    let row_bg_default = Style::default().bg(app.theme.bg_panel);
+    let vis = list_h as usize;
+    let start = if vis > 0 && family_idx >= vis { family_idx + 1 - vis } else { 0 };
+    app.hits.model_family_scroll = start;
+    let active_model = app.model_name.clone();
+    let (act_fam, act_tier) = crate::sessions::split_model_and_tier(&active_model);
+    let fcol = 26usize.min((body.width as usize).saturating_sub(12)).max(12);
 
-    let mut rendered_rows: Vec<Line<'static>> = Vec::with_capacity(vis_count);
-    for (vis_idx, (f_idx, spec)) in catalog
-        .iter()
-        .enumerate()
-        .skip(scroll_start)
-        .take(vis_count)
-        .enumerate()
-    {
-        let row_y = list_rect.y + vis_idx as u16;
-        let is_selected_row = f_idx == family_idx;
-        let is_active_family = spec.family == active_fam;
-        let cur_t_idx = tier_indices.get(f_idx).copied().unwrap_or(0);
-
-        let marker = if is_selected_row {
-            "▸ "
-        } else if is_active_family {
-            "* "
-        } else {
-            "  "
-        };
-
-        let fam_display = pad_or_truncate(&spec.family, fam_col_w.saturating_sub(2));
-        let fam_style = if is_selected_row {
-            Style::default()
-                .fg(app.theme.accent_brand)
-                .bg(app.theme.bg_highlight)
-                .add_modifier(Modifier::BOLD)
-        } else if is_active_family {
-            Style::default()
-                .fg(app.theme.accent_green)
-                .bg(app.theme.bg_panel)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-                .fg(app.theme.fg_primary)
-                .bg(app.theme.bg_panel)
-        };
-
-        let mut spans: Vec<Span<'static>> = vec![
-            Span::styled(marker, fam_style),
-            Span::styled(fam_display, fam_style),
-            Span::styled(" ", row_bg_default),
-        ];
-        let mut cur_x = list_rect.x + (fam_col_w as u16) + 1;
-
+    let mut rows = Vec::with_capacity(vis);
+    for (vi, (fi, spec)) in catalog.iter().enumerate().skip(start).take(vis).enumerate() {
+        let ry = list_r.y + vi as u16;
+        let (sel, act) = (fi == family_idx, spec.family == act_fam);
+        let cti = tier_indices.get(fi).copied().unwrap_or(0);
+        let (m, fst) = selector_mark_and_style(sel, act, t);
+        let fam_s = pad_or_truncate(&spec.family, fcol.saturating_sub(2));
+        let mut spans = vec![Span::styled(m, fst), Span::styled(fam_s, fst), pad_sp(1, bg)];
+        let mut cx = list_r.x + fcol as u16 + 1;
         if spec.has_multi_tiers {
-            for (t_idx, tier) in spec.tiers.iter().enumerate() {
-                if t_idx > 0 {
-                    spans.push(Span::styled(" ", row_bg_default));
-                    cur_x = cur_x.saturating_add(1);
-                }
-                let is_picked_tier = t_idx == cur_t_idx;
-                let is_live_combo = is_active_family && active_tier_opt == Some(tier.as_str());
-
-                let (pill_txt, pill_style) = if is_selected_row && is_picked_tier {
-                    (
-                        format!("[{tier}]"),
-                        Style::default()
-                            .fg(app.theme.bg_base)
-                            .bg(app.theme.accent_brand)
-                            .add_modifier(Modifier::BOLD),
-                    )
-                } else if is_selected_row {
-                    (
-                        format!(" {tier} "),
-                        Style::default()
-                            .fg(app.theme.fg_secondary)
-                            .bg(app.theme.bg_surface),
-                    )
-                } else if is_live_combo {
-                    (
-                        format!("[{tier}]"),
-                        Style::default()
-                            .fg(app.theme.accent_green)
-                            .bg(app.theme.bg_panel)
-                            .add_modifier(Modifier::BOLD),
-                    )
-                } else if is_picked_tier {
-                    (
-                        format!("[{tier}]"),
-                        Style::default()
-                            .fg(app.theme.fg_muted)
-                            .bg(app.theme.bg_panel),
-                    )
-                } else {
-                    (
-                        format!(" {tier} "),
-                        Style::default()
-                            .fg(app.theme.border_dim)
-                            .bg(app.theme.bg_panel),
-                    )
+            for (ti, tier) in spec.tiers.iter().enumerate() {
+                if ti > 0 { spans.push(pad_sp(1, bg)); cx += 1; }
+                let live = act && act_tier == Some(tier.as_str());
+                let (pt, ps) = match (sel, ti == cti, live) {
+                    (true, true, _) => (format!("[{tier}]"), sty_bg_bold(t.bg_base, t.accent_brand)),
+                    (true, false, _) => (format!(" {tier} "), sty_bg(t.fg_secondary, t.bg_surface)),
+                    (false, _, true) => (format!("[{tier}]"), sty_bg_bold(t.accent_green, bg)),
+                    (false, true, false) => (format!("[{tier}]"), sty_bg(t.fg_muted, bg)),
+                    (false, false, false) => (format!(" {tier} "), sty_bg(t.border_dim, bg)),
                 };
-
-                let pw = pill_txt.width() as u16;
-                if cur_x + pw <= list_rect.right() {
-                    app.hits.model_tier_pills.push((
-                        Rect {
-                            x: cur_x,
-                            y: row_y,
-                            width: pw,
-                            height: 1,
-                        },
-                        f_idx,
-                        t_idx,
-                    ));
-                }
-                cur_x = cur_x.saturating_add(pw);
-                spans.push(Span::styled(pill_txt, pill_style));
+                let pw = pt.width() as u16;
+                if cx + pw <= list_r.right() { hit(app, Rect::new(cx, ry, pw, 1), UiHitAction::ModelTierPill(fi, ti)); }
+                cx += pw;
+                spans.push(Span::styled(pt, ps));
             }
         } else {
-            let fixed_label = format!("{} (固定单挡)", spec.tier_label(0));
-            let fw = fixed_label.width() as u16;
-            let st = if is_selected_row {
-                Style::default()
-                    .fg(app.theme.accent_amber)
-                    .bg(app.theme.bg_panel)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-                    .fg(app.theme.fg_muted)
-                    .bg(app.theme.bg_panel)
-            };
-            cur_x = cur_x.saturating_add(fw);
-            spans.push(Span::styled(fixed_label, st));
+            let lbl = format!("{} (固定单挡)", spec.tier_label(0));
+            spans.push(if sel { spb(lbl, t.accent_amber, bg) } else { sp(lbl, t.fg_muted, bg) });
         }
-
-        if cur_x < list_rect.right() {
-            let rem = (list_rect.right() - cur_x) as usize;
-            spans.push(Span::styled(" ".repeat(rem), row_bg_default));
-        }
-
-        rendered_rows.push(Line::from(spans));
+        fill_row_bg(&mut spans, list_r.width, bg);
+        rows.push(Line::from(spans));
     }
-    frame.render_widget(Paragraph::new(rendered_rows), list_rect);
+    frame.render_widget(Paragraph::new(rows), list_r);
 
-    if show_orch_panel {
-        let panel_y = list_rect.bottom();
-        let panel_rect = Rect {
-            x: body.x,
-            y: panel_y,
-            width: body.width,
-            height: body.bottom().saturating_sub(panel_y).min(3),
-        };
-        if panel_rect.height >= 3 && panel_rect.width >= 30 {
-            let mut orch_lines: Vec<Line<'static>> = Vec::with_capacity(3);
-            let div_title = " 编排挡位 (点击模型或挡位即刻生效) ";
-            let div_w = div_title.width();
-            let rem_dashes = (panel_rect.width as usize).saturating_sub(div_w + 2);
-            orch_lines.push(Line::from(vec![
-                Span::styled(
-                    "──",
-                    Style::default()
-                        .fg(app.theme.border_dim)
-                        .bg(app.theme.bg_panel),
-                ),
-                Span::styled(
-                    truncate_str(div_title, panel_rect.width.saturating_sub(2) as usize),
-                    Style::default()
-                        .fg(app.theme.accent_amber)
-                        .bg(app.theme.bg_panel)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    "─".repeat(rem_dashes),
-                    Style::default()
-                        .fg(app.theme.border_dim)
-                        .bg(app.theme.bg_panel),
-                ),
+    if show_orch {
+        let ph = body.bottom().saturating_sub(list_r.bottom()).min(3);
+        let pr = Rect::new(body.x, list_r.bottom(), body.width, ph);
+        if pr.height >= 3 && pr.width >= 30 {
+            let dt = " 编排挡位 (点击模型或挡位即刻生效) ";
+            let dashes = "─".repeat((pr.width as usize).saturating_sub(dt.width() + 2));
+            let (pf, ef) = (app.orchestrator_config.planner.clone(), app.orchestrator_config.executor.clone());
+            let hdr = vec![sp("──", t.border_dim, bg), spb(truncate_str(dt, pr.width.saturating_sub(2) as usize), t.accent_amber, bg), sp(dashes, t.border_dim, bg)];
+            let lines = vec![
+                Line::from(hdr),
+                render_orch_role_line(app, catalog, pr, pr.y + 1, true, "规划", &pf),
+                render_orch_role_line(app, catalog, pr, pr.y + 2, false, "执行", &ef),
+            ];
+            frame.render_widget(Paragraph::new(lines), pr);
+        }
+    }
+}
+
+const HELP_DATA: &str = "\
+#窗口尺寸与全局控制
+Ctrl + ← / →\t收缩或加宽窗口 (±6 列，同鼠标拖边框实时缩放)
+Ctrl + ↑ / ↓\t减小或增加窗口高度 (±3 行，同鼠标拖边框实时缩放)
+Ctrl + Alt + 方向键\t整体平移终端窗口位置（松手不越界）
+鼠标拖拽窗口边缘\t系统四边/四角自由拉伸，下次按上次尺寸启动
+\u{F013} / F1\t打开统一设置面板（字体 / Claude 主题 / Help / 模型）
+/update / [↻ 更新]\t在线更新底层 agy CLI 并自动同步新模型（设置内按 u）
+[ \u{F05AD} ] / Esc\t关闭当前弹窗，或在主界面弹出确认退出框
+F5\t立即刷新工作区会话与产物变更状态
+Ctrl+C\t复制已选中对话文本或当前输入框内容（不退出程序）
+#对话输入、模型与查看
+Enter\t发送消息（支持真实 agy 对话续写）
+Shift+Enter / ^J\t输入框插入换行（亦支持 Alt+Enter）
+方向键 / 鼠标左键\t输入框内四向移动光标，鼠标点哪光标停哪
+Insert 键\t切换输入框光标：插入模式(▁) / 改写覆盖模式(█)
+@ / 输入框 [ + ]\t引用工作区文件，或点击 [ + ] 弹窗选择并上传本地文件
+Ctrl+O / F3 / 点模型\t直接定位到设置面板的「模型切换」子页
+Ctrl+P / 点模式胶囊\t切换 Auto / Plan 执行模式
+Ctrl+T\t展开或折叠模型思考过程
+Ctrl+X / [停止 ^X]\t中断当前回答并把原提问放回输入框
+鼠标拖选 / [⧉ ]\t拖选对话自动复制，或点日期旁 [⧉ ] / [复制代码]
+PageUp / PageDown\t上下滚动对话内容（亦支持鼠标滚轮）
+#左侧工作区与会话树
+左键工作区 / F4\t折叠或展开对应工作区下的会话列表
+右键工作区标题\t新增会话 / 打开对应目录 / 打开终端 / 添加工作区
+Alt + ↑ / ↓ 或左键\t上下或点击切换当前会话与详情
+Alt + PgUp / PgDn\t快速跳转上一或下一工作区
+右键会话 / F2 / ^D\t重命名(F2) / 📌 置顶 / 删除(^D)
+Ctrl+F / [🔍] [+] [\u{F0232}] [\u{F0236}]\t搜索 / 新增工作区 / 会话筛选 / 一键折叠展开工作区
+/todo 内容\t切换 TODO / 汇率 标签；添加待办（左键打勾、右键删除）
+/ 指令与技能补全\t输入 / 实时匹配本地指令、AGY 指令与已安装技能
+#右侧面板与顶部入口
+右上角 Token统计\t4 标签切换：GitHub 热力图 / 当前 / 今日 / 总计与模型消耗
+点击 对话大纲 / 改动与产物\t在右侧下方标签面板间快速切换大纲定位与产物变更列表
+左键 / 右键 改动产物\t左键直接打开，产物右键可重命名或打开所在目录
+[ MCP ] 按钮\t顶部栏右侧入口，打开 MCP 服务管理弹窗（预留）";
+
+fn help_modal_lines(t: Theme) -> Vec<Line<'static>> {
+    let bg = t.bg_panel;
+    let mut lines = Vec::new();
+    for raw in HELP_DATA.lines() {
+        if let Some(sec) = raw.strip_prefix('#') {
+            if !lines.is_empty() {
+                lines.push(Line::from(pad_sp(0, bg)));
+            }
+            lines.push(Line::from(spb(format!("▸ {sec}"), t.accent_brand, bg)));
+        } else if let Some((k, desc)) = raw.split_once('\t') {
+            let ks = format!("  {}", pad_or_truncate(k, 20));
+            lines.push(Line::from(vec![
+                spb(ks, t.accent_amber, bg),
+                pad_sp(1, bg),
+                sp(desc.to_string(), t.fg_primary, bg),
             ]));
-
-            let render_role_line = |role_label: &str,
-                                    active_full: &str,
-                                    row_y: u16,
-                                    prev_slot: &mut Option<Rect>,
-                                    next_slot: &mut Option<Rect>,
-                                    pills_out: &mut Vec<(Rect, String)>|
-             -> Line<'static> {
-                let (cur_fam, cur_tier_opt) = crate::sessions::split_model_and_tier(active_full);
-                let matched_spec = catalog
-                    .iter()
-                    .find(|s| s.family.eq_ignore_ascii_case(cur_fam));
-                let tiers: Vec<String> = matched_spec
-                    .map(|s| s.tiers.clone())
-                    .filter(|t| !t.is_empty())
-                    .unwrap_or_else(|| vec!["Low".into(), "Medium".into(), "High".into()]);
-
-                let mut spans: Vec<Span<'static>> = Vec::new();
-                let mut cx = panel_rect.x;
-                let prefix = format!(" {role_label} ");
-                spans.push(Span::styled(
-                    prefix.clone(),
-                    Style::default()
-                        .fg(app.theme.fg_secondary)
-                        .bg(app.theme.bg_panel)
-                        .add_modifier(Modifier::BOLD),
-                ));
-                cx = cx.saturating_add(prefix.width() as u16);
-
-                let arrow_st = Style::default()
-                    .fg(app.theme.accent_amber)
-                    .bg(app.theme.bg_surface)
-                    .add_modifier(Modifier::BOLD);
-                let prev_lbl = " ◂ ";
-                let prev_w = prev_lbl.width() as u16;
-                *prev_slot = Some(Rect {
-                    x: cx,
-                    y: row_y,
-                    width: prev_w,
-                    height: 1,
-                });
-                spans.push(Span::styled(prev_lbl, arrow_st));
-                cx = cx.saturating_add(prev_w);
-
-                let fam_box_w = 19usize
-                    .min((panel_rect.width as usize).saturating_sub(38))
-                    .max(12);
-                let fam_txt = format!(" {} ", pad_or_truncate(cur_fam, fam_box_w));
-                let fam_w = fam_txt.width() as u16;
-                spans.push(Span::styled(
-                    fam_txt,
-                    Style::default()
-                        .fg(app.theme.fg_primary)
-                        .bg(app.theme.bg_highlight)
-                        .add_modifier(Modifier::BOLD),
-                ));
-                cx = cx.saturating_add(fam_w);
-
-                let next_lbl = " ▸ ";
-                let next_w = next_lbl.width() as u16;
-                *next_slot = Some(Rect {
-                    x: cx,
-                    y: row_y,
-                    width: next_w,
-                    height: 1,
-                });
-                spans.push(Span::styled(next_lbl, arrow_st));
-                cx = cx.saturating_add(next_w);
-
-                spans.push(Span::styled("  ", row_bg_default));
-                cx = cx.saturating_add(2);
-
-                for (ti, tier) in tiers.iter().enumerate() {
-                    if ti > 0 {
-                        spans.push(Span::styled(" ", row_bg_default));
-                        cx = cx.saturating_add(1);
-                    }
-                    let is_active_tier = cur_tier_opt.is_some_and(|t| t.eq_ignore_ascii_case(tier));
-                    let (pill_txt, pill_st) = if is_active_tier {
-                        (
-                            format!("[{tier}]"),
-                            Style::default()
-                                .fg(app.theme.bg_base)
-                                .bg(app.theme.accent_brand)
-                                .add_modifier(Modifier::BOLD),
-                        )
-                    } else {
-                        (
-                            format!(" {tier} "),
-                            Style::default()
-                                .fg(app.theme.fg_secondary)
-                                .bg(app.theme.bg_surface),
-                        )
-                    };
-                    let pw = pill_txt.width() as u16;
-                    if cx + pw <= panel_rect.right() {
-                        pills_out.push((
-                            Rect {
-                                x: cx,
-                                y: row_y,
-                                width: pw,
-                                height: 1,
-                            },
-                            format!("{cur_fam} ({tier})"),
-                        ));
-                        spans.push(Span::styled(pill_txt, pill_st));
-                        cx = cx.saturating_add(pw);
-                    }
-                }
-                if cx < panel_rect.right() {
-                    spans.push(Span::styled(
-                        " ".repeat((panel_rect.right() - cx) as usize),
-                        row_bg_default,
-                    ));
-                }
-                Line::from(spans)
-            };
-
-            let planner_full = app.orchestrator_config.planner.clone();
-            let executor_full = app.orchestrator_config.executor.clone();
-            let mut p_prev = None;
-            let mut p_next = None;
-            let mut p_pills = Vec::new();
-            let mut e_prev = None;
-            let mut e_next = None;
-            let mut e_pills = Vec::new();
-
-            orch_lines.push(render_role_line(
-                "规划",
-                &planner_full,
-                panel_rect.y + 1,
-                &mut p_prev,
-                &mut p_next,
-                &mut p_pills,
-            ));
-            orch_lines.push(render_role_line(
-                "执行",
-                &executor_full,
-                panel_rect.y + 2,
-                &mut e_prev,
-                &mut e_next,
-                &mut e_pills,
-            ));
-
-            app.hits.orch_planner_prev_btn = p_prev;
-            app.hits.orch_planner_next_btn = p_next;
-            app.hits.orch_planner_tier_pills = p_pills;
-            app.hits.orch_executor_prev_btn = e_prev;
-            app.hits.orch_executor_next_btn = e_next;
-            app.hits.orch_executor_tier_pills = e_pills;
-
-            frame.render_widget(Paragraph::new(orch_lines), panel_rect);
         }
     }
-}
-
-fn help_modal_lines(theme: Theme) -> Vec<Line<'static>> {
-    let sec = |title: &str| {
-        Line::from(Span::styled(
-            format!("▸ {title}"),
-            Style::default()
-                .fg(theme.accent_brand)
-                .bg(theme.bg_panel)
-                .add_modifier(Modifier::BOLD),
-        ))
-    };
-    let row = |key: &str, desc: &str| {
-        Line::from(vec![
-            Span::styled(
-                format!("  {}", pad_or_truncate(key, 20)),
-                Style::default()
-                    .fg(theme.accent_amber)
-                    .bg(theme.bg_panel)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" ", Style::default().bg(theme.bg_panel)),
-            Span::styled(
-                desc.to_string(),
-                Style::default().fg(theme.fg_primary).bg(theme.bg_panel),
-            ),
-        ])
-    };
-    let blank = || Line::from(Span::styled("", Style::default().bg(theme.bg_panel)));
-
-    vec![
-        sec("窗口尺寸与全局控制"),
-        row(
-            "Ctrl + ← / →",
-            "收缩或加宽窗口 (±6 列，同鼠标拖边框实时缩放)",
-        ),
-        row(
-            "Ctrl + ↑ / ↓",
-            "减小或增加窗口高度 (±3 行，同鼠标拖边框实时缩放)",
-        ),
-        row("Ctrl + Alt + 方向键", "整体平移终端窗口位置（松手不越界）"),
-        row(
-            "鼠标拖拽窗口边缘",
-            "系统四边/四角自由拉伸，下次按上次尺寸启动",
-        ),
-        row(
-            "\u{F013} / F1",
-            "打开统一设置面板（字体 / Claude 主题 / Help / 模型）",
-        ),
-        row(
-            "/update / [↻ 更新]",
-            "在线更新底层 agy CLI 并自动同步新模型（设置内按 u）",
-        ),
-        row(
-            "[ \u{F05AD} ] / Esc",
-            "关闭当前弹窗，或在主界面弹出确认退出框",
-        ),
-        row("F5", "立即刷新工作区会话与产物变更状态"),
-        row("Ctrl+C", "复制已选中对话文本或当前输入框内容（不退出程序）"),
-        blank(),
-        sec("对话输入、模型与查看"),
-        row("Enter", "发送消息（支持真实 agy 对话续写）"),
-        row("Shift+Enter / ^J", "输入框插入换行（亦支持 Alt+Enter）"),
-        row(
-            "方向键 / 鼠标左键",
-            "输入框内四向移动光标，鼠标点哪光标停哪",
-        ),
-        row("Insert 键", "切换输入框光标：插入模式(▁) / 改写覆盖模式(█)"),
-        row(
-            "@ / 输入框 [ + ]",
-            "引用工作区文件，或点击 [ + ] 弹窗选择并上传本地文件",
-        ),
-        row(
-            "Ctrl+O / F3 / 点模型",
-            "直接定位到设置面板的「模型切换」子页",
-        ),
-        row("Ctrl+P / 点模式胶囊", "切换 Auto / Plan 执行模式"),
-        row("Ctrl+T", "展开或折叠模型思考过程"),
-        row("Ctrl+X / [停止 ^X]", "中断当前回答并把原提问放回输入框"),
-        row(
-            "鼠标拖选 / [⧉ ]",
-            "拖选对话自动复制，或点日期旁 [⧉ ] / [复制代码]",
-        ),
-        row("PageUp / PageDown", "上下滚动对话内容（亦支持鼠标滚轮）"),
-        blank(),
-        sec("左侧工作区与会话树"),
-        row("左键工作区 / F4", "折叠或展开对应工作区下的会话列表"),
-        row(
-            "右键工作区标题",
-            "新增会话 / 打开对应目录 / 打开终端 / 添加工作区",
-        ),
-        row("Alt + ↑ / ↓ 或左键", "上下或点击切换当前会话与详情"),
-        row("Alt + PgUp / PgDn", "快速跳转上一或下一工作区"),
-        row("右键会话 / F2 / ^D", "重命名(F2) / 📌 置顶 / 删除(^D)"),
-        row(
-            "Ctrl+F / [🔍] [+] [\u{F0232}] [\u{F0236}]",
-            "搜索 / 新增工作区 / 会话筛选 / 一键折叠展开工作区",
-        ),
-        row(
-            "/todo 内容",
-            "切换 TODO / 汇率 标签；添加待办（左键打勾、右键删除）",
-        ),
-        row(
-            "/ 指令与技能补全",
-            "输入 / 实时匹配本地指令、AGY 指令与已安装技能",
-        ),
-        blank(),
-        sec("右侧面板与顶部入口"),
-        row(
-            "右上角 Token统计",
-            "4 标签切换：GitHub 热力图 / 当前 / 今日 / 总计与模型消耗",
-        ),
-        row(
-            "点击 对话大纲 / 改动与产物",
-            "在右侧下方标签面板间快速切换大纲定位与产物变更列表",
-        ),
-        row(
-            "左键 / 右键 改动产物",
-            "左键直接打开，产物右键可重命名或打开所在目录",
-        ),
-        row(
-            "[ MCP ] 按钮",
-            "顶部栏右侧入口，打开 MCP 服务管理弹窗（预留）",
-        ),
-    ]
-}
-
-pub(super) fn clip_line_to_width(line: &Line<'static>, max_w: usize) -> Line<'static> {
-    let mut out: Vec<Span<'static>> = Vec::new();
-    let mut used = 0usize;
-    for span in &line.spans {
-        if used >= max_w {
-            break;
-        }
-        let rem = max_w - used;
-        let sw = span.content.width();
-        if sw <= rem {
-            out.push(span.clone());
-            used += sw;
-        } else {
-            let cut = truncate_str(&span.content, rem);
-            out.push(Span::styled(cut, span.style));
-            break;
-        }
-    }
-    Line::from(out)
-}
-
-/// Renders a flat (shadow-free) rounded context menu anchored near `(anchor_x, anchor_y)`.
-#[allow(clippy::too_many_arguments)]
-fn render_flat_context_menu(
-    frame: &mut Frame,
-    app: &mut App,
-    full_area: Rect,
-    title: &str,
-    title_color: Color,
-    anchor: (u16, u16),
-    width_bounds: (u16, u16),
-    entries: &[(&str, bool)],
-    selected: usize,
-) {
-    let title_w = title.width() + 4;
-    let max_item_w = entries
-        .iter()
-        .map(|(lbl, _)| lbl.width() + 4)
-        .max()
-        .unwrap_or(16);
-    let w = (title_w.max(max_item_w) as u16)
-        .clamp(width_bounds.0, width_bounds.1)
-        .min(full_area.width.saturating_sub(2));
-    let h = (entries.len() as u16 + 2)
-        .max(3)
-        .min(full_area.height.saturating_sub(2));
-
-    let x = anchor
-        .0
-        .min(full_area.right().saturating_sub(w))
-        .max(full_area.x);
-    let y = anchor
-        .1
-        .min(full_area.bottom().saturating_sub(h))
-        .max(full_area.y);
-    let area = Rect {
-        x,
-        y,
-        width: w,
-        height: h,
-    };
-
-    prepare_overlay_area(frame.buffer_mut(), area, app.theme.bg_panel);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(app.theme.border_accent))
-        .title(Span::styled(
-            format!(" {title} "),
-            Style::default()
-                .fg(title_color)
-                .bg(app.theme.bg_panel)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .padding(Padding::horizontal(1))
-        .style(Style::default().bg(app.theme.bg_panel));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    app.hits.context_menu_area = Some(area);
-    app.hits.context_menu_items_inner = Some(Rect {
-        x: area.x.saturating_add(1),
-        y: inner.y,
-        width: area.width.saturating_sub(2),
-        height: inner.height,
-    });
-
-    let rows: Vec<Line<'static>> = entries
-        .iter()
-        .enumerate()
-        .map(|(idx, (lbl, is_danger))| {
-            let is_sel = idx == selected;
-            let st = if is_sel {
-                Style::default()
-                    .fg(if *is_danger {
-                        app.theme.accent_red
-                    } else {
-                        app.theme.accent_brand
-                    })
-                    .bg(app.theme.bg_highlight)
-                    .add_modifier(Modifier::BOLD)
-            } else if *is_danger {
-                Style::default()
-                    .fg(app.theme.accent_red)
-                    .bg(app.theme.bg_panel)
-            } else {
-                Style::default()
-                    .fg(app.theme.fg_primary)
-                    .bg(app.theme.bg_panel)
-            };
-            Line::from(Span::styled(
-                pad_or_truncate(&format!(" {lbl}"), inner.width as usize),
-                st,
-            ))
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(rows), inner);
-}
-
-struct TextInputModalSpec<'a> {
-    width: u16,
-    title: &'a str,
-    title_color: Color,
-    hint: &'a str,
-    confirm_label: &'a str,
-    confirm_color: Color,
-}
-
-fn render_text_input_modal(
-    frame: &mut Frame,
-    app: &mut App,
-    full_area: Rect,
-    blink_on: bool,
-    spec: TextInputModalSpec<'_>,
-    input: &InputBuffer,
-    error: Option<&str>,
-) {
-    let area = centered_rect(spec.width, 8, full_area);
-    begin_frosted_modal_box(
-        frame.buffer_mut(),
-        &mut app.hits,
-        full_area,
-        area,
-        app.theme,
-    );
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(app.theme.border_accent))
-        .title(Span::styled(
-            spec.title,
-            Style::default()
-                .fg(spec.title_color)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .padding(Padding::horizontal(1))
-        .style(Style::default().bg(app.theme.bg_panel));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
-        .split(inner);
-
-    let field_block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(app.theme.border_dim))
-        .padding(Padding::horizontal(1))
-        .style(Style::default().bg(app.theme.bg_base));
-    let field_inner = field_block.inner(rows[0]);
-    frame.render_widget(field_block, rows[0]);
-
-    let mut spans = vec![Span::styled(
-        input.text.clone(),
-        Style::default().fg(app.theme.fg_primary),
-    )];
-    if blink_on && input.char_cursor >= input.text.chars().count() {
-        spans.push(Span::styled(
-            "▁",
-            Style::default()
-                .fg(app.theme.accent_brand)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)), field_inner);
-
-    if field_inner.width > 1 && field_inner.height >= 1 {
-        let cx = field_inner
-            .x
-            .saturating_add(input.cursor_display_width() as u16)
-            .min(field_inner.right().saturating_sub(1));
-        frame.set_cursor_position((cx, field_inner.y));
-    }
-
-    if rows.len() > 1 && rows[1].height >= 1 {
-        let msg_line = if let Some(err) = error {
-            Line::from(Span::styled(
-                truncate_str(err, rows[1].width as usize),
-                Style::default().fg(app.theme.accent_red),
-            ))
-        } else {
-            Line::from(Span::styled(
-                truncate_str(spec.hint, rows[1].width as usize),
-                Style::default().fg(app.theme.fg_muted),
-            ))
-        };
-        frame.render_widget(Paragraph::new(msg_line), rows[1]);
-    }
-
-    if rows.len() > 2 && rows[2].height >= 1 {
-        render_modal_buttons(
-            frame,
-            app,
-            rows[2],
-            spec.confirm_label,
-            spec.confirm_color,
-            " [Esc 取消] ",
-        );
-    }
-}
-
-pub(super) fn begin_frosted_modal_box(
-    buf: &mut Buffer,
-    hits: &mut crate::app::HitZones,
-    full_area: Rect,
-    area: Rect,
-    theme: Theme,
-) {
-    render_frosted_backdrop(buf, full_area, theme);
-    prepare_overlay_area(buf, area, theme.bg_panel);
-    hits.active_frosted_modal_rect = Some(area);
-}
-
-/// Applies a full-screen frosted dark-glass scrim ("模糊面板") over `full_area` so the underlying
-/// 3-column UI visibly recedes into a soft, low-contrast muted layer when a centered modal opens.
-pub(super) fn render_frosted_backdrop(buf: &mut Buffer, full_area: Rect, theme: Theme) {
-    let scrim_bg = theme.scrim_rgb;
-    let scrim_fg = theme.scrim_fg_rgb;
-    let bg_alpha = if theme.is_light { 70 } else { 82 };
-    let fg_alpha = if theme.is_light { 68 } else { 78 };
-    let x_start = full_area.x.max(buf.area.x);
-    let y_start = full_area.y.max(buf.area.y);
-    let x_end = full_area.right().min(buf.area.right());
-    let y_end = full_area.bottom().min(buf.area.bottom());
-
-    for y in y_start..y_end {
-        for x in x_start..x_end {
-            let cell = &mut buf[(x, y)];
-            let orig_bg = color_to_rgb(cell.bg, theme.bg_base);
-            let orig_fg = color_to_rgb(cell.fg, theme.fg_secondary);
-            cell.set_bg(blend_rgb(orig_bg, scrim_bg, bg_alpha));
-            cell.set_fg(blend_rgb(orig_fg, scrim_fg, fg_alpha));
-            cell.modifier.remove(
-                Modifier::BOLD
-                    | Modifier::UNDERLINED
-                    | Modifier::SLOW_BLINK
-                    | Modifier::RAPID_BLINK
-                    | Modifier::REVERSED,
-            );
-            cell.modifier.insert(Modifier::DIM);
-        }
-    }
-}
-
-/// Prepares `area` for an opaque popup/menu (strictly flat, no drop shadow) while preventing
-/// 2-column CJK characters on the underlying layer from straddling `area.x` or `area.right()`.
-pub(super) fn prepare_overlay_area(buf: &mut Buffer, area: Rect, bg: Color) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let y_start = area.y.max(buf.area.y);
-    let y_end = area.bottom().min(buf.area.bottom());
-    let x_start = area.x.max(buf.area.x);
-    let x_end = area.right().min(buf.area.right());
-
-    for y in y_start..y_end {
-        // 1. If a 2-column CJK glyph started at `area.x - 1`, its right half sat at `area.x`.
-        //    Neutralize `area.x - 1` to a 1-column space so `Buffer::diff` never skips `area.x`!
-        if x_start > buf.area.x {
-            let left_x = x_start - 1;
-            if buf[(left_x, y)].symbol().width() > 1 {
-                let st = buf[(left_x, y)].style();
-                buf[(left_x, y)].reset();
-                buf[(left_x, y)].set_style(st);
-                buf[(left_x, y)].set_symbol(" ");
-            }
-        }
-
-        // 2. If a 2-column CJK glyph started at `area.right() - 1`, its trailing half sat at `area.right()`.
-        //    Clear `area.right()` AND nudge 1 LSB of `fg` on that space cell so Ratatui's `Buffer::diff`
-        //    is guaranteed to emit `" "` at `area.right()` and wipe any orphaned half-glyph in the terminal!
-        if x_end > buf.area.x && x_end < buf.area.right() {
-            let last_in = x_end - 1;
-            if buf[(last_in, y)].symbol().width() > 1 {
-                let mut st = buf[(x_end, y)].style();
-                let (r, g, b) = color_to_rgb(st.fg.unwrap_or(Color::Reset), bg);
-                st.fg = Some(Color::Rgb(r ^ 1, g, b));
-                buf[(x_end, y)].reset();
-                buf[(x_end, y)].set_style(st);
-                buf[(x_end, y)].set_symbol(" ");
-            }
-        }
-
-        // 3. Fill every cell inside `area` with an opaque 1-column space.
-        for x in x_start..x_end {
-            let cell = &mut buf[(x, y)];
-            cell.reset();
-            cell.set_symbol(" ");
-            cell.set_bg(bg);
-        }
-    }
+    lines
 }
 
 fn render_modal_buttons(
     frame: &mut Frame,
     app: &mut App,
     row: Rect,
-    confirm_label: &str,
-    confirm_fg: Color,
-    cancel_label: &str,
+    ok_lbl: &str,
+    ok_fg: Color,
+    cancel_lbl: &str,
 ) {
-    let cw = confirm_label.width() as u16;
-    let xw = cancel_label.width() as u16;
+    let bg = app.theme.bg_panel;
+    let (cw, xw) = (ok_lbl.width() as u16, cancel_lbl.width() as u16);
     let line = Line::from(vec![
-        Span::styled(
-            confirm_label,
-            Style::default()
-                .fg(confirm_fg)
-                .bg(app.theme.bg_panel)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("   ", Style::default().bg(app.theme.bg_panel)),
-        Span::styled(
-            cancel_label,
-            Style::default()
-                .fg(app.theme.fg_secondary)
-                .bg(app.theme.bg_panel),
-        ),
+        spb(ok_lbl.to_string(), ok_fg, bg),
+        pad_sp(3, bg),
+        sp(cancel_lbl.to_string(), app.theme.fg_secondary, bg),
     ]);
     frame.render_widget(Paragraph::new(line), row);
-
     if row.width >= cw {
-        app.hits.modal_confirm_btn = Some(Rect {
-            x: row.x,
-            y: row.y,
-            width: cw,
-            height: 1,
-        });
+        hit(
+            app,
+            Rect::new(row.x, row.y, cw, 1),
+            UiHitAction::ModalConfirm,
+        );
     }
     if row.width >= cw + 3 + xw {
-        app.hits.modal_cancel_btn = Some(Rect {
-            x: row.x + cw + 3,
-            y: row.y,
-            width: xw,
-            height: 1,
-        });
+        hit(
+            app,
+            Rect::new(row.x + cw + 3, row.y, xw, 1),
+            UiHitAction::ModalCancel,
+        );
     }
 }

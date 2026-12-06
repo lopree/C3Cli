@@ -3,18 +3,18 @@ use crate::domain::{
     TranscriptStamp, percent_decode_str, validate_artifact_filename,
 };
 use crate::runtime::agy_pool::{COMPANION_AGENT_NAME, run_command_output_with_timeout};
-use crate::runtime::antigravity_cli_dir;
-use crate::runtime::antigravity_config_dir;
 use crate::runtime::transcript_tail::{
-    TranscriptStep, clean_step_text_field, transcript_path_in_dir,
+    TranscriptStep, clean_step_text_field, path_stamp, transcript_path_in_dir,
 };
+use crate::runtime::{antigravity_cli_dir, antigravity_config_dir};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeFileDialogOutcome {
@@ -23,17 +23,38 @@ pub enum NativeFileDialogOutcome {
     Unavailable,
 }
 
-/// Formats an uploaded local file path as an `@` prompt reference token.
-pub fn format_uploaded_file_token(path: &Path, workspace_dir: &str) -> String {
-    let ws = Path::new(workspace_dir);
-    let display = if !workspace_dir.is_empty()
-        && let Ok(rel) = path.strip_prefix(ws)
-        && !rel.as_os_str().is_empty()
-    {
-        rel.to_string_lossy().into_owned()
+fn push_unique_file(
+    seen: &mut HashSet<PathBuf>,
+    out: &mut Vec<RightFileEntry>,
+    kind: RightFileKind,
+    label: String,
+    full_path: PathBuf,
+) {
+    let canon = fs::canonicalize(&full_path).unwrap_or_else(|_| full_path.clone());
+    if seen.insert(canon) {
+        out.push(RightFileEntry {
+            kind,
+            label,
+            full_path,
+        });
+    }
+}
+
+fn join_rel(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
     } else {
-        path.to_string_lossy().into_owned()
-    };
+        format!("{prefix}/{name}")
+    }
+}
+
+pub fn format_uploaded_file_token(path: &Path, workspace_dir: &str) -> String {
+    let display = (!workspace_dir.is_empty())
+        .then(|| path.strip_prefix(Path::new(workspace_dir)).ok())
+        .flatten()
+        .filter(|r| !r.as_os_str().is_empty())
+        .map(|r| r.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
     if display.chars().any(char::is_whitespace) {
         format!("@\"{display}\"")
     } else {
@@ -41,14 +62,12 @@ pub fn format_uploaded_file_token(path: &Path, workspace_dir: &str) -> String {
     }
 }
 
-/// Extracts parent directories of existing `@file` references outside `workspace_dir` for `agy --add-dir`.
 pub fn extract_extra_add_dirs_from_prompt(prompt: &str, workspace_dir: &str) -> Vec<PathBuf> {
     let chars: Vec<char> = prompt.chars().collect();
-    let ws_path = Path::new(workspace_dir);
-    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
-    let mut extra_dirs: Vec<PathBuf> = Vec::new();
-    let mut i = 0usize;
-
+    let ws = Path::new(workspace_dir);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut extra = Vec::new();
+    let mut i = 0;
     while i < chars.len() {
         if chars[i] != '@' || (i > 0 && chars[i - 1].is_alphanumeric()) {
             i += 1;
@@ -58,63 +77,60 @@ pub fn extract_extra_add_dirs_from_prompt(prompt: &str, workspace_dir: &str) -> 
         if i >= chars.len() {
             break;
         }
-        let raw_ref = if chars[i] == '"' {
+        let raw_ref: String = if chars[i] == '"' {
             i += 1;
-            let start = i;
+            let s = i;
             while i < chars.len() && chars[i] != '"' {
                 i += 1;
             }
-            let s: String = chars[start..i].iter().collect();
+            let out = chars[s..i].iter().collect();
             if i < chars.len() && chars[i] == '"' {
                 i += 1;
             }
-            s
+            out
         } else {
-            let start = i;
+            let s = i;
             while i < chars.len() && !chars[i].is_whitespace() {
                 i += 1;
             }
-            chars[start..i].iter().collect()
+            chars[s..i].iter().collect()
         };
-
         if raw_ref.is_empty() {
             continue;
         }
         let resolved = if let Some(rest) = raw_ref.strip_prefix("~/") {
-            match &home_dir {
-                Some(h) => h.join(rest),
-                None => PathBuf::from(&raw_ref),
-            }
+            home.as_ref()
+                .map(|h| h.join(rest))
+                .unwrap_or_else(|| PathBuf::from(&raw_ref))
         } else {
             let p = Path::new(&raw_ref);
             if p.is_absolute() || workspace_dir.is_empty() {
                 p.to_path_buf()
             } else {
-                ws_path.join(p)
+                ws.join(p)
             }
         };
-
         if !resolved.exists() {
             continue;
         }
-        let dir = if resolved.is_dir() {
-            resolved
+        let Some(dir) = (if resolved.is_dir() {
+            Some(resolved)
         } else {
-            match resolved.parent() {
-                Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-                _ => continue,
-            }
+            resolved
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        }) else {
+            continue;
         };
-        if (!workspace_dir.is_empty() && dir.starts_with(ws_path)) || extra_dirs.contains(&dir) {
+        if (!workspace_dir.is_empty() && dir.starts_with(ws)) || extra.contains(&dir) {
             continue;
         }
-        extra_dirs.push(dir);
+        extra.push(dir);
     }
-
-    extra_dirs
+    extra
 }
 
-/// Opens the native desktop local file chooser (`kdialog` -> `zenity` -> GTK3 `FileChooserNative`).
 pub fn pick_local_files_via_os_dialog(start_dir: &Path) -> NativeFileDialogOutcome {
     let dir_buf = if start_dir.is_dir() {
         start_dir.to_path_buf()
@@ -125,146 +141,88 @@ pub fn pick_local_files_via_os_dialog(start_dir: &Path) -> NativeFileDialogOutco
             .unwrap_or_else(|| PathBuf::from("."))
     };
     let dir_str = dir_buf.to_string_lossy().into_owned();
-    let parse_lines = |bytes: &[u8]| -> NativeFileDialogOutcome {
-        let paths: Vec<PathBuf> = String::from_utf8_lossy(bytes)
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .collect();
-        if paths.is_empty() {
-            NativeFileDialogOutcome::Cancelled
-        } else {
-            NativeFileDialogOutcome::Selected(paths)
-        }
-    };
-
-    if let Ok(out) = Command::new("kdialog")
-        .args([
-            "--title",
-            "选择要上传的本地文件",
-            "--multiple",
-            "--separate-output",
-            "--getopenfilename",
-            &dir_str,
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    {
-        return if out.status.success() {
-            parse_lines(&out.stdout)
-        } else {
-            NativeFileDialogOutcome::Cancelled
-        };
-    }
-
     let zenity_dir = format!("{}/", dir_str.trim_end_matches('/'));
-    if let Ok(out) = Command::new("zenity")
-        .args([
-            "--file-selection",
-            "--multiple",
-            "--separator=\n",
-            "--title=选择要上传的本地文件",
-            "--filename",
-            &zenity_dir,
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    {
-        return if out.status.success() {
-            parse_lines(&out.stdout)
-        } else {
-            NativeFileDialogOutcome::Cancelled
-        };
-    }
+    const GTK_PY: &str = "import sys, gi\ngi.require_version('Gtk','3.0')\nfrom gi.repository import Gtk\nd=Gtk.FileChooserNative.new('选择要上传的本地文件',None,Gtk.FileChooserAction.OPEN,'上传','取消')\nd.set_select_multiple(True)\nif len(sys.argv)>1 and sys.argv[1]: d.set_current_folder(sys.argv[1])\nif d.run()==Gtk.ResponseType.ACCEPT:\n for f in d.get_filenames(): print(f)\n sys.exit(0)\nsys.exit(1)\n";
 
-    const GTK_PICKER_PY: &str = r#"import sys, gi
-gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk
-dlg = Gtk.FileChooserNative.new(
-    "选择要上传的本地文件", None, Gtk.FileChooserAction.OPEN, "上传", "取消"
-)
-dlg.set_select_multiple(True)
-if len(sys.argv) > 1 and sys.argv[1]:
-    dlg.set_current_folder(sys.argv[1])
-if dlg.run() == Gtk.ResponseType.ACCEPT:
-    for f in dlg.get_filenames():
-        print(f)
-    sys.exit(0)
-sys.exit(1)
-"#;
-    if let Ok(out) = Command::new("python3")
-        .args(["-c", GTK_PICKER_PY, &dir_str])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    {
-        return if out.status.success() {
-            parse_lines(&out.stdout)
-        } else {
-            NativeFileDialogOutcome::Cancelled
-        };
+    #[rustfmt::skip]
+    let cmds: [(&str, &[&str]); 3] = [
+        ("kdialog", &["--title", "选择要上传的本地文件", "--multiple", "--separate-output", "--getopenfilename", &dir_str]),
+        ("zenity", &["--file-selection", "--multiple", "--separator=\n", "--title=选择要上传的本地文件", "--filename", &zenity_dir]),
+        ("python3", &["-c", GTK_PY, &dir_str]),
+    ];
+    for (bin, args) in cmds {
+        if let Ok(out) = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if !out.status.success() {
+                return NativeFileDialogOutcome::Cancelled;
+            }
+            let paths: Vec<PathBuf> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect();
+            return if paths.is_empty() {
+                NativeFileDialogOutcome::Cancelled
+            } else {
+                NativeFileDialogOutcome::Selected(paths)
+            };
+        }
     }
-
     NativeFileDialogOutcome::Unavailable
 }
 
-/// Collects a compact `git status --short` & `git diff --stat` summary for `/diff`.
 pub fn collect_workspace_git_diff_summary(workspace: &str) -> String {
     let ws = Path::new(workspace);
     if !ws.is_dir() {
         return format!("工作区目录不存在：`{workspace}`");
     }
-    let mut status_cmd = Command::new("git");
-    status_cmd.arg("-C").arg(ws).args(["status", "--short"]);
-    let status_out = run_command_output_with_timeout(&mut status_cmd, Duration::from_secs(3));
-    let Ok(status_out) = status_out else {
+    let run_git = |args: &[&str]| {
+        let mut c = Command::new("git");
+        c.arg("-C").arg(ws).args(args);
+        run_command_output_with_timeout(&mut c, Duration::from_secs(3))
+    };
+    let Ok(st_out) = run_git(&["status", "--short"]) else {
         return "无法执行 `git` 命令查看当前工作区改动。".to_string();
     };
-    if !status_out.status.success() {
+    if !st_out.status.success() {
         return format!("当前工作区 `{workspace}` 不是 Git 仓库。");
     }
-    let status_txt = String::from_utf8_lossy(&status_out.stdout)
-        .trim()
-        .to_string();
-    let mut diff_cmd = Command::new("git");
-    diff_cmd.arg("-C").arg(ws).args(["diff", "--stat"]);
-    let stat_txt = run_command_output_with_timeout(&mut diff_cmd, Duration::from_secs(3))
+    let status_txt = String::from_utf8_lossy(&st_out.stdout).trim().to_string();
+    let stat_txt = run_git(&["diff", "--stat"])
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
-
     if status_txt.is_empty() && stat_txt.is_empty() {
         return format!("当前工作区 `{workspace}` 干净，暂无未提交改动。");
     }
     let mut out = format!("**工作区 Git 改动概览**（`{workspace}`）：\n");
     if !status_txt.is_empty() {
-        let preview: Vec<&str> = status_txt.lines().take(20).collect();
-        out.push_str("\n```text\n");
-        out.push_str(&preview.join("\n"));
+        let preview: Vec<_> = status_txt.lines().take(20).collect();
+        out.push_str(&format!("\n```text\n{}", preview.join("\n")));
         if status_txt.lines().count() > 20 {
             out.push_str("\n…（更多改动请查看右侧「改动与产物」）");
         }
         out.push_str("\n```\n");
     }
     if !stat_txt.is_empty() {
-        let preview: Vec<&str> = stat_txt.lines().take(15).collect();
-        out.push_str("\n```text\n");
-        out.push_str(&preview.join("\n"));
-        out.push_str("\n```");
+        let preview: Vec<_> = stat_txt.lines().take(15).collect();
+        out.push_str(&format!("\n```text\n{}\n```", preview.join("\n")));
     }
     out
 }
 
 pub fn rename_artifact_on_disk(old_path: &Path, new_name: &str) -> Result<PathBuf, String> {
-    let clean_name = validate_artifact_filename(new_name)?;
-    let parent = old_path
+    let clean = validate_artifact_filename(new_name)?;
+    let new_path = old_path
         .parent()
-        .ok_or_else(|| "无法解析产物所在目录".to_string())?;
-    let new_path = parent.join(&clean_name);
+        .ok_or("无法解析产物所在目录")?
+        .join(&clean);
     if new_path == old_path {
         return Ok(new_path);
     }
@@ -278,22 +236,36 @@ pub fn rename_artifact_on_disk(old_path: &Path, new_name: &str) -> Result<PathBu
     Ok(new_path)
 }
 
-/// Sanitizes a session title so it is safe to use as a single directory component.
 pub fn sanitize_title_for_fs(title: &str) -> String {
-    let mut out = String::new();
-    for ch in title.trim().chars() {
-        if matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || ch.is_control() {
-            out.push('_');
-        } else {
-            out.push(ch);
-        }
-    }
+    let out: String = title
+        .trim()
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || ch.is_control()
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
     let trimmed = out.trim_matches(|c: char| c == ' ' || c == '.');
     if trimmed.is_empty() {
         "未命名会话".to_string()
     } else {
         trimmed.to_string()
     }
+}
+
+fn sorted_dir_paths(dir: &Path) -> Vec<PathBuf> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+    entries
 }
 
 fn collect_artifacts_in_dir(
@@ -307,44 +279,25 @@ fn collect_artifacts_in_dir(
     if !root.is_dir() || depth > 2 || out.len() >= max_entries {
         return;
     }
-    let Ok(read_dir) = fs::read_dir(root) else {
-        return;
-    };
-    let mut entries: Vec<PathBuf> = read_dir.flatten().map(|e| e.path()).collect();
-    entries.sort();
-
-    for path in entries {
+    for path in sorted_dir_paths(root) {
         if out.len() >= max_entries {
             break;
         }
-        let Some(name_os) = path.file_name() else {
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy()) else {
             continue;
         };
-        let name = name_os.to_string_lossy();
         if name.starts_with('.') || name.ends_with(".metadata.json") || name.ends_with(".pb") {
             continue;
         }
-        let label = if rel_prefix.is_empty() {
-            name.to_string()
-        } else {
-            format!("{rel_prefix}/{name}")
-        };
+        let label = join_rel(rel_prefix, &name);
         if path.is_dir() {
             collect_artifacts_in_dir(&path, &label, depth + 1, seen, out, max_entries);
         } else if path.is_file() {
-            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-            if seen.insert(canon) {
-                out.push(RightFileEntry {
-                    kind: RightFileKind::Artifact,
-                    label,
-                    full_path: path,
-                });
-            }
+            push_unique_file(seen, out, RightFileKind::Artifact, label, path);
         }
     }
 }
 
-/// Parses `git status --porcelain` lines into `RightFileEntry` entries, deduplicated against `seen`.
 pub fn parse_git_porcelain_output(
     workspace: &str,
     porcelain_out: &str,
@@ -361,11 +314,12 @@ pub fn parse_git_porcelain_output(
             continue;
         }
         let xy = &line[..2];
-        let mut rel = line[3..].trim();
-        if let Some((_, new_part)) = rel.rsplit_once(" -> ") {
-            rel = new_part.trim();
-        }
-        let rel = rel.trim_matches('"');
+        let rel = line[3..]
+            .trim()
+            .rsplit_once(" -> ")
+            .map(|(_, n)| n.trim())
+            .unwrap_or_else(|| line[3..].trim())
+            .trim_matches('"');
         if rel.is_empty() {
             continue;
         }
@@ -376,15 +330,7 @@ pub fn parse_git_porcelain_output(
         } else {
             RightFileKind::GitModified
         };
-        let full_path = ws_root.join(rel);
-        let canon = fs::canonicalize(&full_path).unwrap_or_else(|_| full_path.clone());
-        if seen.insert(canon) {
-            out.push(RightFileEntry {
-                kind,
-                label: rel.to_string(),
-                full_path,
-            });
-        }
+        push_unique_file(seen, out, kind, rel.to_string(), ws_root.join(rel));
     }
 }
 
@@ -403,98 +349,81 @@ fn is_ignored_workspace_dir_name(name: &str) -> bool {
 }
 
 fn is_ignored_workspace_file_name(name: &str, is_workspace_root: bool) -> bool {
-    if name.starts_with('.')
+    name.starts_with('.')
         || name.ends_with('~')
-        || name.ends_with(".tmp")
-        || name.ends_with(".swp")
-        || name.ends_with(".pyc")
-        || name.ends_with(".metadata.json")
-        || name.ends_with(".pb")
-    {
-        return true;
-    }
-    is_workspace_root && matches!(name, "GEMINI.md" | "AGENTS.md" | "CLAUDE.md")
+        || [".tmp", ".swp", ".pyc", ".metadata.json", ".pb"]
+            .iter()
+            .any(|s| name.ends_with(s))
+        || (is_workspace_root && matches!(name, "GEMINI.md" | "AGENTS.md" | "CLAUDE.md"))
 }
 
 fn format_right_file_label(path: &Path, workspace: &str) -> String {
-    if let Ok(rel) = path.strip_prefix(Path::new(workspace))
-        && !rel.as_os_str().is_empty()
-    {
-        return rel.to_string_lossy().into_owned();
-    }
-    if let Ok(rel) = path.strip_prefix("/mnt/mydata/Antigravity/Assets")
-        && !rel.as_os_str().is_empty()
-    {
-        return rel.to_string_lossy().into_owned();
+    for prefix in [
+        Path::new(workspace),
+        Path::new("/mnt/mydata/Antigravity/Assets"),
+    ] {
+        if let Ok(rel) = path.strip_prefix(prefix)
+            && !rel.as_os_str().is_empty()
+        {
+            return rel.to_string_lossy().into_owned();
+        }
     }
     let comps: Vec<String> = path
         .iter()
         .filter_map(|c| {
             let s = c.to_string_lossy();
-            if s == "/" { None } else { Some(s.into_owned()) }
+            (s != "/").then(|| s.into_owned())
         })
         .collect();
     if comps.is_empty() {
         path.to_string_lossy().into_owned()
     } else {
-        let start = comps.len().saturating_sub(3);
-        comps[start..].join("/")
+        comps[comps.len().saturating_sub(3)..].join("/")
     }
 }
 
-fn extract_write_or_edit_tool_path(tc: &serde_json::Value) -> Option<(PathBuf, bool)> {
-    let name = tc
-        .get("name")
-        .or_else(|| tc.get("tool_name"))
-        .and_then(|v| v.as_str())?;
-    let is_edit = match name {
+fn extract_write_or_edit_tool_path(tc: &Value) -> Option<(PathBuf, bool)> {
+    let is_edit = match tc.get("name").or_else(|| tc.get("tool_name"))?.as_str()? {
         "write_file" | "default_api:write_file" => false,
         "edit_file" | "default_api:edit_file" => true,
         _ => return None,
     };
-    let args_val = tc.get("args").or_else(|| tc.get("arguments"))?;
-    let owned_parsed;
-    let args_obj = match args_val {
-        serde_json::Value::String(raw) => {
-            owned_parsed = serde_json::from_str::<serde_json::Value>(raw).ok()?;
-            &owned_parsed
+    let owned;
+    let obj = match tc.get("args").or_else(|| tc.get("arguments"))? {
+        Value::String(raw) => {
+            owned = serde_json::from_str::<Value>(raw).ok()?;
+            &owned
         }
         other => other,
     };
-    let raw_path = args_obj
+    let raw = obj
         .get("Path")
-        .or_else(|| args_obj.get("path"))
-        .and_then(|v| v.as_str())?
+        .or_else(|| obj.get("path"))?
+        .as_str()?
         .trim();
-    if raw_path.is_empty() {
+    if raw.is_empty() {
         return None;
     }
-    let clean = if raw_path.starts_with('"') {
-        serde_json::from_str::<String>(raw_path)
-            .unwrap_or_else(|_| raw_path.trim_matches('"').to_string())
+    let clean = if raw.starts_with('"') {
+        serde_json::from_str::<String>(raw).unwrap_or_else(|_| raw.trim_matches('"').to_string())
     } else {
-        raw_path.to_string()
+        raw.to_string()
     };
-    if clean.is_empty() {
-        None
-    } else {
-        Some((PathBuf::from(clean), is_edit))
-    }
+    (!clean.is_empty()).then(|| (PathBuf::from(clean), is_edit))
 }
 
 fn extract_file_uris_from_markdown(content: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut rest = content;
     while let Some(pos) = rest.find("file:///") {
-        let after_scheme = &rest[pos + "file://".len()..];
-        let end = after_scheme
+        let after = &rest[pos + 7..];
+        let end = after
             .find(['#', ')', ' ', '\t', '\r', '\n', '"', '\'', '<', '>', ']'])
-            .unwrap_or(after_scheme.len());
-        let raw_path = &after_scheme[..end];
-        if raw_path.len() > 1 {
-            out.push(PathBuf::from(percent_decode_str(raw_path)));
+            .unwrap_or(after.len());
+        if end > 1 {
+            out.push(PathBuf::from(percent_decode_str(&after[..end])));
         }
-        rest = &after_scheme[end..];
+        rest = &after[end..];
     }
     out
 }
@@ -505,47 +434,41 @@ fn collect_transcript_session_files(
     workspace: &str,
     is_git_ws: bool,
 ) -> Vec<(PathBuf, RightFileKind)> {
-    let transcript_path = transcript_path_in_dir(cli_dir, session_id);
-    let Ok(meta) = fs::metadata(&transcript_path) else {
+    let tpath = transcript_path_in_dir(cli_dir, session_id);
+    let Some(stamp) = path_stamp(&tpath) else {
         return Vec::new();
     };
-    let Ok(modified) = meta.modified() else {
-        return Vec::new();
-    };
-    let stamp: TranscriptStamp = (meta.len(), modified);
-    let cache_key = (
+    let key = (
         cli_dir.to_path_buf(),
         session_id.to_string(),
         workspace.to_string(),
         is_git_ws,
     );
     let cache = TRANSCRIPT_FILES_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some((cached_stamp, cached_entries)) = guard.get(&cache_key)
-        && *cached_stamp == stamp
+    if let Ok(g) = cache.lock()
+        && let Some((st, entries)) = g.get(&key)
+        && *st == stamp
     {
-        return cached_entries.clone();
+        return entries.clone();
     }
-
-    let Ok(file) = File::open(&transcript_path) else {
+    let Ok(file) = File::open(&tpath) else {
         return Vec::new();
     };
-    let ws_path = Path::new(workspace);
-    let global_assets_root = Path::new("/mnt/mydata/Antigravity/Assets");
-    let kdenlive_root = Path::new("/mnt/mydata/KdenliveFile");
-    let tmp_root = Path::new("/tmp");
-    let is_excluded_path = |p: &Path| -> bool {
-        if p.starts_with(cli_dir) || (p.starts_with(tmp_root) && !p.starts_with(ws_path)) {
-            return true;
-        }
-        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
-            return true;
-        };
-        let is_ws_root = p.parent() == Some(ws_path);
-        is_ignored_workspace_file_name(fname, is_ws_root)
+    let ws = Path::new(workspace);
+    let (assets_root, kden_root, tmp_root) = (
+        Path::new("/mnt/mydata/Antigravity/Assets"),
+        Path::new("/mnt/mydata/KdenliveFile"),
+        Path::new("/tmp"),
+    );
+    let excluded = |p: &Path| {
+        p.starts_with(cli_dir)
+            || (p.starts_with(tmp_root) && !p.starts_with(ws))
+            || p.file_name()
+                .and_then(|n| n.to_str())
+                .is_none_or(|f| is_ignored_workspace_file_name(f, p.parent() == Some(ws)))
     };
 
-    let mut entries: Vec<(PathBuf, RightFileKind)> = Vec::new();
+    let mut entries = Vec::new();
     for line in BufReader::new(file).lines().map_while(Result::ok) {
         let Ok(step) = serde_json::from_str::<TranscriptStep>(&line) else {
             continue;
@@ -554,12 +477,12 @@ fn collect_transcript_session_files(
             let Some((path, is_edit)) = extract_write_or_edit_tool_path(tc) else {
                 continue;
             };
-            if is_excluded_path(&path) {
+            if excluded(&path) {
                 continue;
             }
-            let kind = if (path.starts_with(ws_path) && !is_git_ws)
-                || path.starts_with(global_assets_root)
-                || path.starts_with(kdenlive_root)
+            let kind = if (path.starts_with(ws) && !is_git_ws)
+                || path.starts_with(assets_root)
+                || path.starts_with(kden_root)
             {
                 RightFileKind::Artifact
             } else if is_edit {
@@ -569,24 +492,21 @@ fn collect_transcript_session_files(
             };
             entries.push((path, kind));
         }
-
         if step.step_type == "PLANNER_RESPONSE" {
             for path in extract_file_uris_from_markdown(&step.content) {
-                let in_deliverable_root = path.starts_with(ws_path)
-                    || path.starts_with(global_assets_root)
-                    || path.starts_with(kdenlive_root);
-                if !in_deliverable_root || is_excluded_path(&path) {
-                    continue;
+                if (path.starts_with(ws)
+                    || path.starts_with(assets_root)
+                    || path.starts_with(kden_root))
+                    && !excluded(&path)
+                {
+                    entries.push((path, RightFileKind::Artifact));
                 }
-                entries.push((path, RightFileKind::Artifact));
             }
         }
     }
-
-    // Put the most recently touched/linked deliverables first.
     entries.reverse();
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(cache_key, (stamp, entries.clone()));
+    if let Ok(mut g) = cache.lock() {
+        g.insert(key, (stamp, entries.clone()));
     }
     entries
 }
@@ -600,81 +520,53 @@ fn collect_non_git_workspace_files(
     if !workspace_root.is_dir() || out.len() >= max_entries {
         return;
     }
-
-    let mut collected: Vec<(SystemTime, String, PathBuf)> = Vec::new();
-    let mut visited_entries = 0usize;
-    let mut queue: VecDeque<(PathBuf, String, usize)> = VecDeque::new();
-    queue.push_back((workspace_root.to_path_buf(), String::new(), 0));
-
-    while let Some((dir, rel_prefix, depth)) = queue.pop_front() {
-        if depth > 4 || visited_entries >= 1000 {
+    let mut collected = Vec::new();
+    let mut visited = 0usize;
+    let mut queue = VecDeque::from([(workspace_root.to_path_buf(), String::new(), 0usize)]);
+    while let Some((dir, prefix, depth)) = queue.pop_front() {
+        if depth > 4 || visited >= 1000 {
             break;
         }
-        let Ok(rd) = fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-        children.sort();
-        for path in children {
-            visited_entries += 1;
-            if visited_entries > 1000 {
+        for path in sorted_dir_paths(&dir) {
+            visited += 1;
+            if visited > 1000 {
                 break;
             }
-            let Some(name_os) = path.file_name() else {
+            let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
             };
-            let name = name_os.to_string_lossy();
             if path.is_dir() {
                 if !is_ignored_workspace_dir_name(&name) && depth < 4 {
-                    let sub_rel = if rel_prefix.is_empty() {
-                        name.to_string()
-                    } else {
-                        format!("{rel_prefix}/{name}")
-                    };
-                    queue.push_back((path, sub_rel, depth + 1));
+                    queue.push_back((path, join_rel(&prefix, &name), depth + 1));
                 }
-            } else if path.is_file() {
-                if is_ignored_workspace_file_name(&name, depth == 0) {
-                    continue;
-                }
-                let rel_label = if rel_prefix.is_empty() {
-                    name.to_string()
-                } else {
-                    format!("{rel_prefix}/{name}")
-                };
+            } else if path.is_file() && !is_ignored_workspace_file_name(&name, depth == 0) {
                 let mtime = fs::metadata(&path)
                     .and_then(|m| m.modified())
                     .unwrap_or(UNIX_EPOCH);
-                collected.push((mtime, rel_label, path));
+                collected.push((mtime, join_rel(&prefix, &name), path));
             }
         }
     }
-
     collected.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     for (_, label, full_path) in collected {
         if out.len() >= max_entries {
             break;
         }
-        let canon = fs::canonicalize(&full_path).unwrap_or_else(|_| full_path.clone());
-        if seen.insert(canon) {
-            out.push(RightFileEntry {
-                kind: RightFileKind::Artifact,
-                label,
-                full_path,
-            });
-        }
+        push_unique_file(seen, out, RightFileKind::Artifact, label, full_path);
     }
 }
 
-/// Collects session artifacts (`Assets/`, `brain/`, transcript deliverables) and workspace changes
-/// (Git changes or non-Git workspace deliverables) for the right-bottom panel.
 pub fn collect_right_panel_files(
     workspace: &str,
     session_id: &str,
     session_title: &str,
 ) -> Vec<RightFileEntry> {
-    let cli_dir = antigravity_cli_dir();
-    collect_right_panel_files_with_cli_dir(cli_dir.as_deref(), workspace, session_id, session_title)
+    collect_right_panel_files_with_cli_dir(
+        antigravity_cli_dir().as_deref(),
+        workspace,
+        session_id,
+        session_title,
+    )
 }
 
 pub fn collect_right_panel_files_with_cli_dir(
@@ -684,108 +576,95 @@ pub fn collect_right_panel_files_with_cli_dir(
     session_title: &str,
 ) -> Vec<RightFileEntry> {
     let mut out = Vec::new();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut seen = HashSet::new();
     let safe_title = sanitize_title_for_fs(session_title);
-
     let global_assets = PathBuf::from("/mnt/mydata/Antigravity/Assets").join(&safe_title);
     collect_artifacts_in_dir(&global_assets, "", 0, &mut seen, &mut out, 32);
-
     let ws_assets = Path::new(workspace).join("Assets").join(&safe_title);
     if ws_assets != global_assets {
         collect_artifacts_in_dir(&ws_assets, "", 0, &mut seen, &mut out, 48);
     }
-
     if let Some(dir) = cli_dir {
-        let brain_dir = dir.join("brain").join(session_id);
-        collect_artifacts_in_dir(&brain_dir, "", 0, &mut seen, &mut out, 64);
+        collect_artifacts_in_dir(
+            &dir.join("brain").join(session_id),
+            "",
+            0,
+            &mut seen,
+            &mut out,
+            64,
+        );
     }
-
-    let git_output = if Path::new(workspace).is_dir() {
-        let mut git_cmd = Command::new("git");
-        git_cmd.args([
-            "-C",
-            workspace,
-            "-c",
-            "core.quotepath=false",
-            "status",
-            "--porcelain",
-            "-uall",
-        ]);
-        run_command_output_with_timeout(&mut git_cmd, Duration::from_secs(3))
-            .ok()
-            .filter(|o| o.status.success())
-    } else {
-        None
-    };
-    let is_git_ws = git_output.is_some();
-
+    let git_output = Path::new(workspace)
+        .is_dir()
+        .then(|| {
+            let mut cmd = Command::new("git");
+            cmd.args([
+                "-C",
+                workspace,
+                "-c",
+                "core.quotepath=false",
+                "status",
+                "--porcelain",
+                "-uall",
+            ]);
+            run_command_output_with_timeout(&mut cmd, Duration::from_secs(3))
+                .ok()
+                .filter(|o| o.status.success())
+        })
+        .flatten();
     if let Some(dir) = cli_dir {
-        for (path, kind) in collect_transcript_session_files(dir, session_id, workspace, is_git_ws)
+        for (path, kind) in
+            collect_transcript_session_files(dir, session_id, workspace, git_output.is_some())
         {
             if out.len() >= 96 {
                 break;
             }
-            if !path.is_file() {
-                continue;
-            }
-            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-            if seen.insert(canon) {
-                out.push(RightFileEntry {
+            if path.is_file() {
+                push_unique_file(
+                    &mut seen,
+                    &mut out,
                     kind,
-                    label: format_right_file_label(&path, workspace),
-                    full_path: path,
-                });
+                    format_right_file_label(&path, workspace),
+                    path,
+                );
             }
         }
     }
-
     if let Some(output) = git_output {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        parse_git_porcelain_output(workspace, &stdout, &mut seen, &mut out, 96);
-    } else {
-        let ws_path = Path::new(workspace);
-        if ws_path.is_dir() && ws_path != Path::new("/mnt/mydata/Antigravity") {
-            collect_non_git_workspace_files(ws_path, &mut seen, &mut out, 96);
-        }
+        parse_git_porcelain_output(
+            workspace,
+            &String::from_utf8_lossy(&output.stdout),
+            &mut seen,
+            &mut out,
+            96,
+        );
+    } else if Path::new(workspace).is_dir()
+        && Path::new(workspace) != Path::new("/mnt/mydata/Antigravity")
+    {
+        collect_non_git_workspace_files(Path::new(workspace), &mut seen, &mut out, 96);
     }
-
     out
 }
 
-/// Collects relative file paths inside `workspace` (BFS up to depth 6) for `@` file reference completion.
 pub fn collect_workspace_files_for_picker(workspace: &str, limit: usize) -> Vec<String> {
     let root = Path::new(workspace);
     if !root.is_dir() || limit == 0 {
         return Vec::new();
     }
-
     let mut files = Vec::new();
-    let mut queue = std::collections::VecDeque::new();
-    queue.push_back((root.to_path_buf(), 0usize));
-
+    let mut queue = VecDeque::from([(root.to_path_buf(), 0usize)]);
     while let Some((dir, depth)) = queue.pop_front() {
         if files.len() >= limit || depth > 6 {
             continue;
         }
-        let Ok(read_dir) = fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut children: Vec<PathBuf> = read_dir.flatten().map(|e| e.path()).collect();
-        children.sort();
-        for path in children {
+        for path in sorted_dir_paths(&dir) {
             if files.len() >= limit {
                 break;
             }
-            let Some(name_os) = path.file_name() else {
+            let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
             };
-            let name = name_os.to_string_lossy();
-            if name.starts_with('.')
-                || matches!(
-                    name.as_ref(),
-                    "target" | "node_modules" | "dist" | "build" | "__pycache__" | "out" | "Assets"
-                )
-            {
+            if is_ignored_workspace_dir_name(&name) || name == "out" {
                 continue;
             }
             if path.is_dir() {
@@ -799,102 +678,89 @@ pub fn collect_workspace_files_for_picker(workspace: &str, limit: usize) -> Vec<
             }
         }
     }
-
     files.sort();
     files
 }
 
 fn extract_html_comment_tag(content: &str, key: &str) -> Option<String> {
     let mut rest = content;
-    while let Some(start) = rest.find("<!--") {
-        let after_start = &rest[start + 4..];
-        let Some(end) = after_start.find("-->") else {
-            break;
-        };
-        let comment = after_start[..end].trim();
-        let lower = comment.to_ascii_lowercase();
-        if let Some(prefix_len) = lower
+    while let Some(s) = rest.find("<!--") {
+        let after = &rest[s + 4..];
+        let end = after.find("-->")?;
+        let comment = after[..end].trim();
+        if let Some(plen) = comment
+            .to_ascii_lowercase()
             .strip_prefix(key)
-            .and_then(|s| s.trim_start().strip_prefix(':'))
-            .map(|after_colon| comment.len() - after_colon.len())
+            .and_then(|x| x.trim_start().strip_prefix(':'))
+            .map(|ac| comment.len() - ac.len())
         {
-            let val = clean_step_text_field(&comment[prefix_len..]);
+            let val = clean_step_text_field(&comment[plen..]);
             if !val.is_empty() {
                 return Some(val);
             }
         }
-        rest = &after_start[end + 3..];
+        rest = &after[end + 3..];
     }
     None
 }
 
 fn parse_companion_identity_from_markdown(content: &str, fallback_stem: &str) -> (String, String) {
-    let mut agent_slug: Option<String> = None;
-    let normalized = content.replace("\r\n", "\n");
-    if let Some(after_open) = normalized.strip_prefix("---\n")
-        && let Some(end_fm) = after_open.find("\n---")
-    {
-        for line in after_open[..end_fm].lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("name:") {
-                let name = strip_yaml_quotes(rest).trim();
-                if !name.is_empty() {
-                    agent_slug = Some(name.to_string());
-                    break;
-                }
-            }
-        }
-    }
-
-    let resolved_slug = agent_slug
+    let norm = content.replace("\r\n", "\n");
+    let slug = norm
+        .strip_prefix("---\n")
+        .and_then(|a| a.find("\n---").map(|e| &a[..e]))
+        .and_then(|fm| {
+            fm.lines().find_map(|l| {
+                l.trim()
+                    .strip_prefix("name:")
+                    .map(|r| strip_yaml_quotes(r).trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+        })
         .or_else(|| (!fallback_stem.trim().is_empty()).then(|| fallback_stem.trim().to_string()))
         .unwrap_or_else(|| COMPANION_AGENT_NAME.to_string());
-
-    let nickname = extract_html_comment_tag(&normalized, "nickname")
-        .or_else(|| extract_html_comment_tag(&normalized, "name"));
-    let display_name = match nickname {
-        Some(n) => n,
-        None if resolved_slug != COMPANION_AGENT_NAME => resolved_slug.clone(),
-        None => "子Agent实况".to_string(),
-    };
-
-    (resolved_slug, display_name)
+    let display = extract_html_comment_tag(&norm, "nickname")
+        .or_else(|| extract_html_comment_tag(&norm, "name"))
+        .unwrap_or_else(|| {
+            if slug != COMPANION_AGENT_NAME {
+                slug.clone()
+            } else {
+                "子Agent实况".to_string()
+            }
+        });
+    (slug, display)
 }
 
-/// Scans `agents_dir/*.md` to resolve the companion subagent's `(cli_agent_slug, ui_display_name)`.
 pub(crate) fn resolve_companion_agent_identity_in_dir(agents_dir: &Path) -> (String, String) {
-    let mut candidates: Vec<PathBuf> = fs::read_dir(agents_dir)
-        .ok()
+    let mut cands: Vec<PathBuf> = sorted_dir_paths(agents_dir)
         .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
         .filter(|p| {
             p.is_file()
                 && p.extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("md"))
         })
         .collect();
-    candidates.sort();
-
-    if let Some(path) = candidates.first()
+    cands.sort();
+    if let Some(path) = cands.first()
         && let Ok(content) = fs::read_to_string(path)
     {
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        return parse_companion_identity_from_markdown(&content, stem);
+        return parse_companion_identity_from_markdown(
+            &content,
+            path.file_stem().and_then(|s| s.to_str()).unwrap_or(""),
+        );
     }
-
     (COMPANION_AGENT_NAME.to_string(), "子Agent实况".to_string())
 }
 
-/// Resolves `(cli_agent_slug, ui_display_name)` from `~/.gemini/config/plugins/ratatui-companion/agents/*.md`.
 pub fn resolve_companion_agent_identity() -> (String, String) {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return (COMPANION_AGENT_NAME.to_string(), "子Agent实况".to_string());
-    };
-    let agents_dir = home.join(".gemini/config/plugins/ratatui-companion/agents");
-    resolve_companion_agent_identity_in_dir(&agents_dir)
+    std::env::var_os("HOME")
+        .map(|h| {
+            resolve_companion_agent_identity_in_dir(
+                &PathBuf::from(h).join(".gemini/config/plugins/ratatui-companion/agents"),
+            )
+        })
+        .unwrap_or_else(|| (COMPANION_AGENT_NAME.to_string(), "子Agent实况".to_string()))
 }
 
 fn strip_yaml_quotes(s: &str) -> &str {
@@ -908,50 +774,44 @@ fn strip_yaml_quotes(s: &str) -> &str {
     }
 }
 
-/// Parses optional `--- ... ---` YAML frontmatter at the top of a `SKILL.md` file without truncating description.
 fn parse_skill_frontmatter_raw(dir_name: &str, raw: &str) -> (String, String) {
-    let clean_raw = raw.trim_start_matches('\u{feff}');
-    let mut lines = clean_raw.lines();
-    let mut name = String::new();
-    let mut description = String::new();
-
+    let mut lines = raw.trim_start_matches('\u{feff}').lines();
+    let (mut name, mut desc) = (String::new(), String::new());
     if lines.next().is_some_and(|l| l.trim() == "---") {
-        let mut collecting_desc = false;
-        let mut desc_parts: Vec<String> = Vec::new();
+        let mut collecting = false;
+        let mut parts = Vec::new();
         for line in lines {
             let trimmed = line.trim();
             if trimmed == "---" {
                 break;
             }
-            if collecting_desc {
+            if collecting {
                 if line.starts_with(' ') || line.starts_with('\t') || trimmed.is_empty() {
                     if !trimmed.is_empty() {
-                        desc_parts.push(trimmed.to_string());
+                        parts.push(trimmed.to_string());
                     }
                     continue;
                 }
-                collecting_desc = false;
+                collecting = false;
             }
-
-            if let Some((raw_key, raw_val)) = trimmed.split_once(':') {
-                let key = raw_key.trim().to_ascii_lowercase();
-                let val = raw_val.trim();
-                match key.as_str() {
+            if let Some((rk, rv)) = trimmed.split_once(':') {
+                let val = rv.trim();
+                match rk.trim().to_ascii_lowercase().as_str() {
                     "name" => {
-                        let parsed = strip_yaml_quotes(val).trim();
-                        if !parsed.is_empty() {
-                            name = parsed.to_string();
+                        let p = strip_yaml_quotes(val).trim();
+                        if !p.is_empty() {
+                            name = p.to_string();
                         }
                     }
                     "description" => {
                         if matches!(val, "" | ">" | ">-" | "|" | "|-") {
-                            collecting_desc = true;
-                            desc_parts.clear();
+                            collecting = true;
+                            parts.clear();
                         } else {
-                            let parsed = strip_yaml_quotes(val).trim();
-                            if !parsed.is_empty() {
-                                desc_parts = vec![parsed.to_string()];
-                                collecting_desc = true;
+                            let p = strip_yaml_quotes(val).trim();
+                            if !p.is_empty() {
+                                parts = vec![p.to_string()];
+                                collecting = true;
                             }
                         }
                     }
@@ -959,73 +819,69 @@ fn parse_skill_frontmatter_raw(dir_name: &str, raw: &str) -> (String, String) {
                 }
             }
         }
-        description = desc_parts
+        desc = parts
             .join(" ")
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
     }
-
     if name.is_empty() {
         name = dir_name.to_string();
     }
-    if description.is_empty() {
-        description = format!("调用技能 `{name}`");
+    if desc.is_empty() {
+        desc = format!("调用技能 `{name}`");
     }
-
-    (name, description)
+    (name, desc)
 }
 
-/// Parses optional `--- ... ---` YAML frontmatter at the top of a `SKILL.md` file.
 pub fn parse_skill_frontmatter(dir_name: &str, raw: &str) -> InstalledSkillInfo {
-    let (name, mut description) = parse_skill_frontmatter_raw(dir_name, raw);
-    description = crate::markdown::truncate_display_width(&description, 78);
-    InstalledSkillInfo { name, description }
+    let (name, desc) = parse_skill_frontmatter_raw(dir_name, raw);
+    InstalledSkillInfo {
+        name,
+        description: crate::markdown::truncate_display_width(&desc, 78),
+    }
 }
 
-/// Discovers installed skills from ordered root directories (earlier roots override later ones).
-pub fn discover_installed_skills_from_dirs(skill_roots: &[PathBuf]) -> Vec<InstalledSkillInfo> {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut out: Vec<InstalledSkillInfo> = Vec::new();
-
-    for root in skill_roots {
-        let Ok(entries) = fs::read_dir(root) else {
-            continue;
-        };
-        let mut subdirs: Vec<(String, PathBuf)> = entries
-            .flatten()
-            .filter_map(|entry| {
-                let path = entry.path();
-                if !path.is_dir() {
-                    return None;
-                }
-                let dir_name = entry.file_name().to_string_lossy().to_string();
-                if dir_name.starts_with('.') {
-                    return None;
-                }
-                let skill_md = path.join("SKILL.md");
-                skill_md.is_file().then_some((dir_name, skill_md))
-            })
-            .collect();
-        subdirs.sort_by_key(|a| a.0.to_ascii_lowercase());
-
-        for (dir_name, skill_md) in subdirs {
-            let Ok(file) = File::open(&skill_md) else {
-                continue;
-            };
+fn iter_skill_subdirs(root: &Path) -> Vec<(String, PathBuf, String)> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut subdirs: Vec<(String, PathBuf, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            let dir_name = e.file_name().to_string_lossy().to_string();
+            let md = path.join("SKILL.md");
+            (path.is_dir() && !dir_name.starts_with('.') && md.is_file())
+                .then_some((dir_name, path, md))
+        })
+        .collect();
+    subdirs.sort_by_key(|a| a.0.to_ascii_lowercase());
+    subdirs
+        .into_iter()
+        .filter_map(|(dir_name, dir_path, md)| {
             let mut buf = [0u8; 4096];
-            let Ok(n) = file.take(4096).read(&mut buf) else {
-                continue;
-            };
-            let raw = String::from_utf8_lossy(&buf[..n]);
+            let n = File::open(&md).ok()?.take(4096).read(&mut buf).ok()?;
+            Some((
+                dir_name,
+                dir_path,
+                String::from_utf8_lossy(&buf[..n]).into_owned(),
+            ))
+        })
+        .collect()
+}
+
+pub fn discover_installed_skills_from_dirs(skill_roots: &[PathBuf]) -> Vec<InstalledSkillInfo> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for root in skill_roots {
+        for (dir_name, _, raw) in iter_skill_subdirs(root) {
             let info = parse_skill_frontmatter(&dir_name, &raw);
-            let key = info.name.to_ascii_lowercase();
-            if seen.insert(key) {
+            if seen.insert(info.name.to_ascii_lowercase()) {
                 out.push(info);
             }
         }
     }
-
     out.sort_by(|a, b| {
         a.name
             .to_ascii_lowercase()
@@ -1035,25 +891,22 @@ pub fn discover_installed_skills_from_dirs(skill_roots: &[PathBuf]) -> Vec<Insta
     out
 }
 
-/// Discovers workspace and global Antigravity skills (`<ws>/.agents/skills`, `<ws>/.agent/skills`, `~/.gemini/config/skills`).
 #[cfg_attr(test, allow(dead_code))]
 pub fn discover_installed_skills(workspace_dir: &str) -> Vec<InstalledSkillInfo> {
-    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut roots = Vec::new();
     let ws = workspace_dir.trim();
     if !ws.is_empty() && ws != "-" {
-        let ws_path = Path::new(ws);
-        roots.push(ws_path.join(".agents").join("skills"));
-        roots.push(ws_path.join(".agent").join("skills"));
+        let p = Path::new(ws);
+        roots.extend([p.join(".agents/skills"), p.join(".agent/skills")]);
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        roots.push(PathBuf::from(home).join(".gemini/config/skills"));
+    if let Some(h) = std::env::var_os("HOME") {
+        roots.push(PathBuf::from(h).join(".gemini/config/skills"));
     }
     discover_installed_skills_from_dirs(&roots)
 }
 
 const LOCAL_CUSTOM_SKILL_GROUP: &str = "本地自定义 / 独立技能";
 
-/// Extracts `owner/repo` from GitHub HTTPS/SSH URLs or bare `github.com/owner/repo` refs.
 pub fn extract_github_owner_repo(raw_url: &str) -> Option<String> {
     let cleaned = raw_url.trim().trim_matches(|c: char| {
         matches!(
@@ -1061,50 +914,39 @@ pub fn extract_github_owner_repo(raw_url: &str) -> Option<String> {
             '"' | '\'' | '<' | '>' | '[' | ']' | '(' | ')' | ',' | ';' | '.'
         )
     });
-    let after_host = if let Some(idx) = cleaned.find("github.com/") {
-        &cleaned[idx + "github.com/".len()..]
-    } else {
-        let idx = cleaned.find("github.com:")?;
-        &cleaned[idx + "github.com:".len()..]
-    };
-
-    let mut parts = after_host.split(['/', '?', '#', ' ', '\t', '\r', '\n']);
+    let after = cleaned
+        .find("github.com/")
+        .map(|i| &cleaned[i + 11..])
+        .or_else(|| cleaned.find("github.com:").map(|i| &cleaned[i + 11..]))?;
+    let mut parts = after.split(['/', '?', '#', ' ', '\t', '\r', '\n']);
     let owner = parts.next()?.trim();
     let raw_repo = parts.next()?.trim();
     let repo = raw_repo.strip_suffix(".git").unwrap_or(raw_repo);
-
-    let is_valid = |s: &str| {
+    let ok = |s: &str| {
         !s.is_empty()
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
     };
-    if is_valid(owner) && is_valid(repo) {
-        Some(format!("{owner}/{repo}"))
-    } else {
-        None
-    }
+    (ok(owner) && ok(repo)).then(|| format!("{owner}/{repo}"))
 }
 
-/// Reads skill lockfiles (e.g. `~/.agents/.skill-lock.json`) mapping lowercase skill names to `owner/repo`.
 fn load_skill_lock_sources(paths: &[PathBuf]) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for path in paths {
-        let Ok(raw) = fs::read_to_string(path) else {
+        let Some(skills) = fs::read_to_string(path)
+            .ok()
+            .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+            .and_then(|v| v.get("skills").and_then(Value::as_object).cloned())
+        else {
             continue;
         };
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            continue;
-        };
-        let Some(skills_obj) = val.get("skills").and_then(|v| v.as_object()) else {
-            continue;
-        };
-        for (name, entry) in skills_obj {
+        for (name, entry) in skills {
             let repo = entry
                 .get("sourceUrl")
-                .and_then(|v| v.as_str())
+                .and_then(Value::as_str)
                 .and_then(extract_github_owner_repo)
                 .or_else(|| {
-                    entry.get("source").and_then(|v| v.as_str()).and_then(|s| {
+                    entry.get("source").and_then(Value::as_str).and_then(|s| {
                         let t = s.trim();
                         if t.contains('/') && !t.contains("://") {
                             Some(t.strip_suffix(".git").unwrap_or(t).to_string())
@@ -1121,62 +963,20 @@ fn load_skill_lock_sources(paths: &[PathBuf]) -> HashMap<String, String> {
     out
 }
 
-fn find_git_remote_repo_in_ancestors(skill_dir: &Path) -> Option<String> {
+fn find_in_ancestors(
+    skill_dir: &Path,
+    mut probe: impl FnMut(&Path) -> Option<String>,
+) -> Option<String> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let resolved = fs::canonicalize(skill_dir).unwrap_or_else(|_| skill_dir.to_path_buf());
-    let mut cur: Option<&Path> = Some(resolved.as_path());
+    let mut cur = Some(resolved.as_path());
     for _ in 0..4 {
         let dir = cur?;
-        if let Some(h) = &home
-            && dir == h.as_path()
-        {
+        if home.as_deref() == Some(dir) {
             break;
         }
-        let git_cfg = dir.join(".git").join("config");
-        if git_cfg.is_file()
-            && let Ok(raw) = fs::read_to_string(&git_cfg)
-        {
-            for line in raw.lines() {
-                let t = line.trim();
-                if let Some((k, v)) = t.split_once('=')
-                    && k.trim().eq_ignore_ascii_case("url")
-                    && let Some(repo) = extract_github_owner_repo(v)
-                {
-                    return Some(repo);
-                }
-            }
-        }
-        cur = dir.parent();
-    }
-    None
-}
-
-fn find_package_json_repo_in_ancestors(skill_dir: &Path) -> Option<String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let resolved = fs::canonicalize(skill_dir).unwrap_or_else(|_| skill_dir.to_path_buf());
-    let mut cur: Option<&Path> = Some(resolved.as_path());
-    for _ in 0..4 {
-        let dir = cur?;
-        if let Some(h) = &home
-            && dir == h.as_path()
-        {
-            break;
-        }
-        let pkg_path = dir.join("package.json");
-        if pkg_path.is_file()
-            && let Ok(raw) = fs::read_to_string(&pkg_path)
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-        {
-            let repo_opt = val.get("repository").and_then(|r| {
-                r.as_str().and_then(extract_github_owner_repo).or_else(|| {
-                    r.get("url")
-                        .and_then(|u| u.as_str())
-                        .and_then(extract_github_owner_repo)
-                })
-            });
-            if let Some(repo) = repo_opt {
-                return Some(repo);
-            }
+        if let Some(found) = probe(dir) {
+            return Some(found);
         }
         cur = dir.parent();
     }
@@ -1190,82 +990,86 @@ fn detect_third_party_repo_group(
     raw_skill_md: &str,
     lock_sources: &HashMap<String, String>,
 ) -> String {
-    // 1. Real .git/config remote up to 3 parent levels (handles symlinked external clones too)
-    if let Some(repo) = find_git_remote_repo_in_ancestors(skill_dir) {
+    if let Some(repo) = find_in_ancestors(skill_dir, |dir| {
+        let raw = fs::read_to_string(dir.join(".git/config")).ok()?;
+        raw.lines().find_map(|l| {
+            let (k, v) = l.trim().split_once('=')?;
+            k.trim()
+                .eq_ignore_ascii_case("url")
+                .then(|| extract_github_owner_repo(v))
+                .flatten()
+        })
+    }) {
         return repo;
     }
-
-    // 2. Lockfile entry (~/.agents/.skill-lock.json / ~/.gemini/.skill-lock.json)
+    let (dir_lc, name_lc) = (
+        dir_name.to_ascii_lowercase(),
+        skill_name.to_ascii_lowercase(),
+    );
     if let Some(repo) = lock_sources
-        .get(&dir_name.to_ascii_lowercase())
-        .or_else(|| lock_sources.get(&skill_name.to_ascii_lowercase()))
+        .get(&dir_lc)
+        .or_else(|| lock_sources.get(&name_lc))
     {
         return repo.clone();
     }
-
-    // 3. Nearest package.json repository URL (e.g. ~/.local/share/hyperframes/node_modules/hyperframes)
-    if let Some(repo) = find_package_json_repo_in_ancestors(skill_dir) {
+    if let Some(repo) = find_in_ancestors(skill_dir, |dir| {
+        let val =
+            serde_json::from_str::<Value>(&fs::read_to_string(dir.join("package.json")).ok()?)
+                .ok()?;
+        val.get("repository").and_then(|r| {
+            r.as_str().and_then(extract_github_owner_repo).or_else(|| {
+                r.get("url")
+                    .and_then(Value::as_str)
+                    .and_then(extract_github_owner_repo)
+            })
+        })
+    }) {
         return repo;
     }
 
-    // 4. GitHub URLs in SKILL.md / scripts/setup.sh + frontmatter author
-    let mut probe_texts = vec![raw_skill_md.to_string()];
-    let setup_sh = skill_dir.join("scripts").join("setup.sh");
-    if setup_sh.is_file()
-        && let Ok(f) = File::open(&setup_sh)
-    {
+    let mut probes = vec![raw_skill_md.to_string()];
+    if let Ok(f) = File::open(skill_dir.join("scripts/setup.sh")) {
         let mut buf = [0u8; 8192];
         if let Ok(n) = f.take(8192).read(&mut buf) {
-            probe_texts.push(String::from_utf8_lossy(&buf[..n]).to_string());
+            probes.push(String::from_utf8_lossy(&buf[..n]).into_owned());
         }
     }
-    let dir_lc = dir_name.to_ascii_lowercase();
-    let name_lc = skill_name.to_ascii_lowercase();
-    let core_token = dir_lc.split('-').next().unwrap_or(&dir_lc);
-    for text in &probe_texts {
-        let mut search = text.as_str();
-        while let Some(pos) = search.find("github.com/") {
-            let candidate = search[pos..]
+    let core = dir_lc.split('-').next().unwrap_or(&dir_lc);
+    for text in &probes {
+        let mut s = text.as_str();
+        while let Some(pos) = s.find("github.com/") {
+            let cand = s[pos..]
                 .split(|c: char| {
                     c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | '>' | ',' | ';')
                 })
                 .next()
                 .unwrap_or("");
-            if let Some(owner_repo) = extract_github_owner_repo(candidate) {
-                let repo_part = owner_repo
-                    .split('/')
-                    .nth(1)
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if repo_part == dir_lc
-                    || repo_part == name_lc
-                    || (core_token.len() >= 4 && repo_part.contains(core_token))
-                    || repo_part.starts_with(&dir_lc)
-                    || dir_lc.starts_with(&repo_part)
+            if let Some(or) = extract_github_owner_repo(cand) {
+                let rp = or.split('/').nth(1).unwrap_or("").to_ascii_lowercase();
+                if rp == dir_lc
+                    || rp == name_lc
+                    || (core.len() >= 4 && rp.contains(core))
+                    || rp.starts_with(&dir_lc)
+                    || dir_lc.starts_with(&rp)
                 {
-                    return owner_repo;
+                    return or;
                 }
             }
-            search = &search[pos + "github.com/".len()..];
+            s = &s[pos + 11..];
         }
     }
-
     for line in raw_skill_md.lines().take(30) {
-        let trimmed = line.trim();
-        if let Some((k, v)) = trimmed.split_once(':')
+        if let Some((k, v)) = line.trim().split_once(':')
             && k.trim().eq_ignore_ascii_case("author")
         {
-            let author = strip_yaml_quotes(v).trim();
-            if !author.is_empty() {
-                return author.to_string();
+            let a = strip_yaml_quotes(v).trim();
+            if !a.is_empty() {
+                return a.to_string();
             }
         }
     }
-
-    // 5. Well-known suite fingerprints for vendor skill bundles installed without .git
     if dir_lc.starts_with("remotion-")
-        && (skill_dir.join("agents").join("openai.yaml").is_file()
-            || raw_skill_md.contains("remotion.dev"))
+        && (skill_dir.join("agents/openai.yaml").is_file() || raw_skill_md.contains("remotion.dev"))
     {
         return "remotion-dev/remotion".to_string();
     }
@@ -1278,129 +1082,52 @@ fn detect_third_party_repo_group(
     {
         return "动效与视频技能集 (v0.1.0)".to_string();
     }
-
     LOCAL_CUSTOM_SKILL_GROUP.to_string()
 }
 
-/// Derives a concise external repository/package name from a symlinked skill path.
 fn extract_symlink_source_hint(link_path: &Path) -> Option<String> {
-    let target = fs::read_link(link_path).ok()?;
-    let comps: Vec<String> = target
+    let comps: Vec<String> = fs::read_link(link_path)
+        .ok()?
         .components()
         .filter_map(|c| match c {
             std::path::Component::Normal(s) => Some(s.to_string_lossy().to_string()),
             _ => None,
         })
         .collect();
-    if comps.is_empty() {
-        return None;
-    }
-
-    let mut raw_hint: Option<String> = None;
-    if let Some(nm_idx) = comps.iter().rposition(|c| c == "node_modules") {
-        if let Some(pkg) = comps.get(nm_idx + 1) {
-            if pkg.starts_with('@')
-                && let Some(sub) = comps.get(nm_idx + 2)
-            {
-                raw_hint = Some(format!("{pkg}/{sub}"));
-            } else {
-                raw_hint = Some(pkg.clone());
-            }
+    let hint = if let Some(i) = comps.iter().rposition(|c| c == "node_modules") {
+        let pkg = comps.get(i + 1)?;
+        if pkg.starts_with('@')
+            && let Some(sub) = comps.get(i + 2)
+        {
+            Some(format!("{pkg}/{sub}"))
+        } else {
+            Some(pkg.clone())
         }
-    } else if let Some(skills_idx) = comps.iter().rposition(|c| c == "skills")
-        && skills_idx > 0
-        && let Some(parent) = comps.get(skills_idx - 1)
-        && !matches!(parent.as_str(), "config" | "builtin" | ".gemini")
+    } else if let Some(i) = comps.iter().rposition(|c| c == "skills")
+        && i > 0
+        && let Some(p) = comps.get(i - 1)
+        && !matches!(p.as_str(), "config" | "builtin" | ".gemini")
     {
-        raw_hint = Some(parent.clone());
-    }
-
-    raw_hint.map(|h| crate::markdown::truncate_display_width(&h, 24))
+        Some(p.clone())
+    } else {
+        None
+    };
+    hint.map(|h| crate::markdown::truncate_display_width(&h, 24))
 }
 
-/// Builds candidate skill directories inside a workspace (`<ws>/.agents/skills`, `<ws>/.agent/skills`, `<ws>/.gemini/skills`).
 pub fn workspace_skill_dirs(workspace_dir: &str) -> Vec<PathBuf> {
     let ws = workspace_dir.trim();
     if ws.is_empty() || ws == "-" {
         return Vec::new();
     }
-    let ws_path = Path::new(ws);
+    let p = Path::new(ws);
     vec![
-        ws_path.join(".agents").join("skills"),
-        ws_path.join(".agent").join("skills"),
-        ws_path.join(".gemini").join("skills"),
+        p.join(".agents/skills"),
+        p.join(".agent/skills"),
+        p.join(".gemini/skills"),
     ]
 }
 
-fn scan_skills_root_into(
-    root: &Path,
-    category: SkillCategory,
-    lock_sources: &HashMap<String, String>,
-    seen: &mut HashSet<String>,
-    out: &mut Vec<CategorizedSkillEntry>,
-) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    let mut subdirs: Vec<(String, PathBuf, PathBuf)> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            if !path.is_dir() {
-                return None;
-            }
-            let dir_name = entry.file_name().to_string_lossy().to_string();
-            if dir_name.starts_with('.') {
-                return None;
-            }
-            let skill_md = path.join("SKILL.md");
-            skill_md.is_file().then_some((dir_name, path, skill_md))
-        })
-        .collect();
-    subdirs.sort_by_key(|a| a.0.to_ascii_lowercase());
-
-    for (dir_name, skill_dir, skill_md) in subdirs {
-        let Ok(file) = File::open(&skill_md) else {
-            continue;
-        };
-        let mut buf = [0u8; 4096];
-        let Ok(n) = file.take(4096).read(&mut buf) else {
-            continue;
-        };
-        let raw = String::from_utf8_lossy(&buf[..n]);
-        let (name, full_desc) = parse_skill_frontmatter_raw(&dir_name, &raw);
-        let key = name.to_ascii_lowercase();
-        if !seen.insert(key) {
-            continue;
-        }
-        let is_symlink = fs::symlink_metadata(&skill_dir)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false);
-        let source_hint = if is_symlink {
-            extract_symlink_source_hint(&skill_dir)
-        } else {
-            None
-        };
-        let repo_group = match category {
-            SkillCategory::Builtin => SkillCategory::Builtin.title().to_string(),
-            SkillCategory::Workspace => SkillCategory::Workspace.title().to_string(),
-            SkillCategory::ThirdParty => {
-                detect_third_party_repo_group(&skill_dir, &dir_name, &name, &raw, lock_sources)
-            }
-        };
-        out.push(CategorizedSkillEntry {
-            name,
-            description: crate::markdown::truncate_display_width(&full_desc, 180),
-            category,
-            is_symlink,
-            source_hint,
-            repo_group,
-            skill_path: skill_dir,
-        });
-    }
-}
-
-/// Discovers categorized skills from built-in, third-party/user, workspace roots, and lockfiles.
 pub fn discover_categorized_skills_from_roots_with_locks(
     builtin_dir: Option<&Path>,
     third_party_dir: Option<&Path>,
@@ -1417,15 +1144,34 @@ pub fn discover_categorized_skills_from_roots_with_locks(
         ),
         (
             SkillCategory::Workspace,
-            workspace_dirs.iter().map(|p| p.as_path()).collect(),
+            workspace_dirs.iter().map(PathBuf::as_path).collect(),
         ),
     ];
-
     for (cat, roots) in specs {
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut group: Vec<CategorizedSkillEntry> = Vec::new();
-        for root in roots {
-            scan_skills_root_into(root, cat, &lock_sources, &mut seen, &mut group);
+        let (mut seen, mut group) = (HashSet::new(), Vec::new());
+        for (dir_name, skill_dir, raw) in roots.into_iter().flat_map(iter_skill_subdirs) {
+            let (name, full_desc) = parse_skill_frontmatter_raw(&dir_name, &raw);
+            if !seen.insert(name.to_ascii_lowercase()) {
+                continue;
+            }
+            let is_symlink =
+                fs::symlink_metadata(&skill_dir).is_ok_and(|m| m.file_type().is_symlink());
+            let repo_group = if cat == SkillCategory::ThirdParty {
+                detect_third_party_repo_group(&skill_dir, &dir_name, &name, &raw, &lock_sources)
+            } else {
+                cat.title().to_string()
+            };
+            group.push(CategorizedSkillEntry {
+                name,
+                description: crate::markdown::truncate_display_width(&full_desc, 180),
+                category: cat,
+                is_symlink,
+                source_hint: is_symlink
+                    .then(|| extract_symlink_source_hint(&skill_dir))
+                    .flatten(),
+                repo_group,
+                skill_path: skill_dir,
+            });
         }
         group.sort_by(|a, b| {
             a.name
@@ -1438,7 +1184,6 @@ pub fn discover_categorized_skills_from_roots_with_locks(
     all
 }
 
-/// Discovers categorized skills from built-in, third-party/user, and workspace roots.
 #[cfg(test)]
 pub fn discover_categorized_skills_from_roots(
     builtin_dir: Option<&Path>,
@@ -1453,22 +1198,25 @@ pub fn discover_categorized_skills_from_roots(
     )
 }
 
-/// Discovers categorized skills for the active user/workspace environment.
 #[cfg_attr(test, allow(dead_code))]
 pub fn discover_categorized_skills(workspace_dir: &str) -> Vec<CategorizedSkillEntry> {
-    let builtin_dir = antigravity_cli_dir().map(|d| d.join("builtin").join("skills"));
-    let third_party_dir = antigravity_config_dir().map(|d| d.join("skills"));
-    let workspace_dirs = workspace_skill_dirs(workspace_dir);
-    let mut lock_paths = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        let h = PathBuf::from(home);
-        lock_paths.push(h.join(".agents").join(".skill-lock.json"));
-        lock_paths.push(h.join(".gemini").join(".skill-lock.json"));
-    }
+    let locks = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|h| {
+            vec![
+                h.join(".agents/.skill-lock.json"),
+                h.join(".gemini/.skill-lock.json"),
+            ]
+        })
+        .unwrap_or_default();
     discover_categorized_skills_from_roots_with_locks(
-        builtin_dir.as_deref(),
-        third_party_dir.as_deref(),
-        &workspace_dirs,
-        &lock_paths,
+        antigravity_cli_dir()
+            .map(|d| d.join("builtin/skills"))
+            .as_deref(),
+        antigravity_config_dir()
+            .map(|d| d.join("skills"))
+            .as_deref(),
+        &workspace_skill_dirs(workspace_dir),
+        &locks,
     )
 }

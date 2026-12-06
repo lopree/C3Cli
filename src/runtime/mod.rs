@@ -2,6 +2,7 @@ pub mod agy_pool;
 pub mod ask_bridge;
 pub mod host_ipc;
 pub mod json_store;
+pub mod port;
 pub mod sqlite_repo;
 pub mod transcript_tail;
 pub mod workspace_scan;
@@ -14,6 +15,8 @@ pub use ask_bridge::*;
 pub use host_ipc::*;
 #[allow(unused_imports)]
 pub use json_store::*;
+#[allow(unused_imports)]
+pub use port::*;
 #[allow(unused_imports)]
 pub use sqlite_repo::*;
 #[allow(unused_imports)]
@@ -87,11 +90,165 @@ mod tests {
     use std::collections::{BTreeMap, HashMap, HashSet};
     use std::fs::OpenOptions;
     use std::io::{BufRead, BufReader, Write};
+    use std::ops::Deref;
     use std::process::Command;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    struct TempTestDir(PathBuf);
+
+    impl Deref for TempTestDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TempTestDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_test_dir(tag: &str) -> TempTestDir {
+        static SEQ: AtomicUsize = AtomicUsize::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let p =
+            std::env::temp_dir().join(format!("ratatui_{tag}_{}_{n}_{ts:x}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).expect("create temp test dir");
+        TempTestDir(p)
+    }
+
+    fn write_exec_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let p = dir.join(name);
+        fs::write(&p, body).expect("write mock script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+        }
+        p
+    }
+
+    fn write_skill_md(root: &Path, dir_name: &str, skill_name: &str, desc: &str) {
+        let dir = root.join(dir_name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {skill_name}\ndescription: {desc}\n---\n"),
+        )
+        .unwrap();
+    }
+
+    fn write_brain_transcript(base: &Path, sid: &str, body: &str) -> PathBuf {
+        let p = transcript_path_in_dir(base, sid);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, body).unwrap();
+        p
+    }
+
+    fn set_file_mtime(path: &Path, when: SystemTime) {
+        OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+    }
+
+    fn assert_close(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "actual={actual} != expected={expected}"
+        );
+    }
+
+    fn rem_frac(bucket: &Option<QuotaBucket>) -> f64 {
+        bucket.as_ref().unwrap().remaining_fraction.unwrap()
+    }
+
+    fn query_db_title(db_path: &Path, sid: &str) -> String {
+        let conn = Connection::open(db_path).unwrap();
+        conn.query_row(
+            "SELECT title FROM conversation_summaries WHERE conversation_id = ?1",
+            params![sid],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn rt_sess(id: &str, title: &str, ws: &str, updated: &str) -> SessionItem {
+        SessionItem {
+            id: id.into(),
+            title: title.into(),
+            preview: String::new(),
+            workspace: ws.into(),
+            updated_at: updated.into(),
+        }
+    }
+
+    fn agy_req(
+        sid: &str,
+        ws: &str,
+        model: &str,
+        exec_mode: ExecutionMode,
+        prompt: &str,
+    ) -> AgyTurnRequest {
+        AgyTurnRequest {
+            requested_session_id: sid.into(),
+            workspace_dir: ws.into(),
+            model_display: model.into(),
+            exec_mode,
+            prompt: prompt.into(),
+            custom_title: None,
+            orchestrator_settings_json: None,
+        }
+    }
+
+    fn spawn_test_worker(bin: &Path, id: &str, ws: &str) -> PersistentAgyWorker {
+        PersistentAgyWorker::spawn(
+            bin,
+            Some(id),
+            Some(id),
+            ws,
+            &[],
+            None,
+            ExecutionMode::Auto,
+            None,
+        )
+        .expect("spawn test worker")
+    }
+
+    fn run_turn_test(
+        req: AgyTurnRequest,
+        bin: &Path,
+        delays: &[u64],
+        dir: Option<&Path>,
+    ) -> AgyTurnOutcome {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let slot: TurnChildSlot = Arc::new(Mutex::new(None));
+        match dir {
+            Some(d) => {
+                run_agy_turn_cancellable_in_dir(req, bin, delays, false, Some(d), cancel, slot)
+            }
+            None => run_agy_turn_cancellable_with_options(req, bin, delays, false, cancel, slot),
+        }
+    }
 
     #[test]
     fn loads_real_db_when_present_or_falls_back() {
@@ -186,14 +343,7 @@ mod tests {
 
     #[test]
     fn orchestrator_maps_to_underlying_model_quota_and_formats_token_speed() {
-        let json = r#"{
-            "quota": {
-                "gemini-5h": {"remaining_fraction": 0.942, "reset_in_seconds": 7200},
-                "gemini-weekly": {"remaining_fraction": 0.983, "reset_in_seconds": 86400},
-                "3p-5h": {"remaining_fraction": 1.0, "reset_in_seconds": 3600},
-                "3p-weekly": {"remaining_fraction": 1.0, "reset_in_seconds": 172800}
-            }
-        }"#;
+        let json = r#"{"quota":{"gemini-5h":{"remaining_fraction":0.942,"reset_in_seconds":7200},"gemini-weekly":{"remaining_fraction":0.983,"reset_in_seconds":86400},"3p-5h":{"remaining_fraction":1.0,"reset_in_seconds":3600},"3p-weekly":{"remaining_fraction":1.0,"reset_in_seconds":172800}}}"#;
         let q = parse_quota_from_json_str(json);
 
         // Orchestrator (Carbon) & (Argon) map to the underlying Gemini quota pool (94.2% / 98.3%), NOT untouched 100.0%
@@ -204,12 +354,7 @@ mod tests {
         assert_eq!(q.format_5h("Orchestrator (Carbon)", true), "94.2%(2h)");
         assert_eq!(q.format_weekly("Orchestrator (Argon)", true), "98.3%(1d)");
 
-        let json_with_reset_time = r#"{
-            "quota": {
-                "gemini-5h": {"remaining_fraction": 0.99, "reset_time": "2099-01-01T00:00:00Z", "reset_in_seconds": 120},
-                "gemini-weekly": {"remaining_fraction": 0.85, "reset_time": "2099-01-02T00:00:00Z", "reset_in_seconds": 86400}
-            }
-        }"#;
+        let json_with_reset_time = r#"{"quota":{"gemini-5h":{"remaining_fraction":0.99,"reset_time":"2099-01-01T00:00:00Z","reset_in_seconds":120},"gemini-weekly":{"remaining_fraction":0.85,"reset_time":"2099-01-02T00:00:00Z","reset_in_seconds":86400}}}"#;
         let q_live = parse_quota_from_json_str(json_with_reset_time);
         assert!(
             q_live
@@ -238,15 +383,7 @@ mod tests {
 
     #[test]
     fn rename_artifact_on_disk_validates_and_renames() {
-        let base = std::env::temp_dir().join(format!(
-            "ratatui_anticli_artifact_test_{}_{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        fs::create_dir_all(&base).expect("create temp artifact dir");
+        let base = temp_test_dir("rt");
         let old_file = base.join("draft.md");
         let conflict_file = base.join("existing.md");
         fs::write(&old_file, "hello").expect("write draft");
@@ -262,64 +399,44 @@ mod tests {
         assert_eq!(renamed, base.join("final_report.md"));
         assert!(!old_file.exists());
         assert!(renamed.is_file());
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn window_dimensions_round_trip_and_clamping() {
-        let base = std::env::temp_dir().join(format!(
-            "ratatui_anticli_win_dims_{}_{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        fs::create_dir_all(&base).expect("create temp dir");
+        let base = temp_test_dir("rt");
         let path = base.join("window_size.json");
 
-        assert!(read_window_dimensions_from_path(&path).is_none());
+        assert!(WINDOW_SIZE_STORE.read_from_path(&path).is_none());
 
         let saved = WindowDimensions {
             columns: 196,
             lines: 52,
         };
-        write_window_dimensions_to_path(&path, saved).expect("write window dims");
-        assert_eq!(read_window_dimensions_from_path(&path), Some(saved));
+        WINDOW_SIZE_STORE.write_to_path(&path, &saved).unwrap();
+        assert_eq!(WINDOW_SIZE_STORE.read_from_path(&path), Some(saved));
 
         // Out-of-range values clamp cleanly on both write and read
         let extreme = WindowDimensions {
             columns: 20,
             lines: 999,
         };
-        write_window_dimensions_to_path(&path, extreme).expect("write extreme dims");
+        WINDOW_SIZE_STORE.write_to_path(&path, &extreme).unwrap();
         assert_eq!(
-            read_window_dimensions_from_path(&path),
+            WINDOW_SIZE_STORE.read_from_path(&path),
             Some(WindowDimensions {
                 columns: MIN_WINDOW_COLUMNS,
                 lines: MAX_WINDOW_LINES,
             })
         );
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn ui_settings_round_trip_and_theme_coordination() {
-        let base = std::env::temp_dir().join(format!(
-            "ratatui_anticli_ui_settings_{}_{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        fs::create_dir_all(&base).expect("create temp dir");
+        let base = temp_test_dir("rt");
         let path = base.join("ui_settings.json");
 
         // Defaults match global rules (ClaudeDark + LXGW WenKai Mono + 10pt + tips enabled)
-        let def = read_ui_settings_from_path(&path);
+        let def = UI_SETTINGS_STORE.read_from_path(&path);
         assert_eq!(def.theme_preset, crate::theme::ThemePreset::ClaudeDark);
         assert_eq!(def.font_family, "LXGW WenKai Mono");
         assert_eq!(def.font_size, 10);
@@ -331,26 +448,29 @@ mod tests {
             font_size: 12,
             show_help_tips: false,
         };
-        write_ui_settings_to_path(&path, &custom).expect("write ui_settings");
-        let loaded = read_ui_settings_from_path(&path);
+        UI_SETTINGS_STORE
+            .write_to_path(&path, &custom)
+            .expect("write ui_settings");
+        let loaded = UI_SETTINGS_STORE.read_from_path(&path);
         assert_eq!(loaded, custom);
 
         let raw = fs::read_to_string(&path).expect("read json");
         assert!(raw.contains("\"bg_hex\": \"#F3E7CC\""));
         assert!(raw.contains("\"fg_hex\": \"#242426\""));
         assert!(raw.contains("\"is_light\": true"));
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn lunar_calendar_and_daily_todo_expiration_work() {
-        assert_eq!(solar_to_lunar(2024, 2, 10), Some((2024, 1, 1, false)));
-        assert_eq!(solar_to_lunar(2025, 1, 29), Some((2025, 1, 1, false)));
-        assert_eq!(solar_to_lunar(2025, 7, 25), Some((2025, 6, 1, true)));
-        assert_eq!(solar_to_lunar(2026, 2, 17), Some((2026, 1, 1, false)));
-        assert_eq!(solar_to_lunar(2026, 11, 14), Some((2026, 10, 6, false)));
-
+        for ((y, m, d), expected) in [
+            ((2024, 2, 10), (2024, 1, 1, false)),
+            ((2025, 1, 29), (2025, 1, 1, false)),
+            ((2025, 7, 25), (2025, 6, 1, true)),
+            ((2026, 2, 17), (2026, 1, 1, false)),
+            ((2026, 11, 14), (2026, 10, 6, false)),
+        ] {
+            assert_eq!(solar_to_lunar(y, m, d), Some(expected));
+        }
         assert_eq!(
             format_gregorian_and_lunar(2026, 11, 14),
             "2026-11-14 周六 · 农历丙午年十月初六"
@@ -360,50 +480,28 @@ mod tests {
             "2025-07-25 周五 · 农历乙巳年闰六月初一"
         );
 
-        let base = std::env::temp_dir().join(format!(
-            "ratatui_anticli_todos_{}_{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        fs::create_dir_all(&base).expect("create temp dir");
+        let base = temp_test_dir("rt");
         let path = base.join("ratatui_todos.json");
-
+        let mk_todo = |id, text: &str, done, date: &str| TodoItem {
+            id,
+            text: text.into(),
+            done,
+            created_date: date.into(),
+        };
         let seed = vec![
-            TodoItem {
-                id: 1,
-                text: "昨日旧待办".into(),
-                done: false,
-                created_date: "2026-11-13".into(),
-            },
-            TodoItem {
-                id: 2,
-                text: "今日保留待办".into(),
-                done: true,
-                created_date: "2026-11-14".into(),
-            },
-            TodoItem {
-                id: 3,
-                text: "   ".into(),
-                done: false,
-                created_date: "2026-11-14".into(),
-            },
+            mk_todo(1, "昨日旧待办", false, "2026-11-13"),
+            mk_todo(2, "今日保留待办", true, "2026-11-14"),
+            mk_todo(3, "   ", false, "2026-11-14"),
         ];
-        write_todos_to_path(&path, &seed).expect("write seed todos");
+        TODOS_STORE.write_to_path(&path, &seed).unwrap();
 
         let (loaded_today, changed) = read_todos_from_path(&path, "2026-11-14");
-        assert!(changed);
-        assert_eq!(loaded_today.len(), 1);
+        assert!(changed && loaded_today.len() == 1);
         assert_eq!(loaded_today[0].text, "今日保留待办");
         assert!(loaded_today[0].done);
 
         let (loaded_next_day, next_changed) = read_todos_from_path(&path, "2026-11-15");
-        assert!(next_changed);
-        assert!(loaded_next_day.is_empty());
-
-        let _ = fs::remove_dir_all(&base);
+        assert!(next_changed && loaded_next_day.is_empty());
     }
 
     #[test]
@@ -431,15 +529,7 @@ mod tests {
         assert!(friendly.contains("已自动尝试 3 次"));
         assert!(friendly.contains("127.0.0.1:10808"));
 
-        let base = std::env::temp_dir().join(format!(
-            "ratatui_anticli_lock_{}_{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        fs::create_dir_all(&base).expect("create temp lock dir");
+        let base = temp_test_dir("rt");
         let lock_path = base.join("session.lock");
         let file = OpenOptions::new()
             .create(true)
@@ -454,59 +544,31 @@ mod tests {
         assert!(is_lock_file_held(&lock_path));
         file.unlock().expect("unlock temp file");
         assert!(!is_lock_file_held(&lock_path));
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn last_session_persistence_and_proc_cpu_mem_parsing_work() {
-        let base = std::env::temp_dir().join(format!(
-            "ratatui_anticli_last_session_{}_{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        fs::create_dir_all(&base).expect("create temp dir");
+        let base = temp_test_dir("rt");
         let path = base.join("ratatui_last_session.json");
 
-        assert_eq!(read_last_session_from_path(&path), None);
-        write_last_session_to_path(&path, "  conv-alpha-123  ").expect("write last session");
+        assert_eq!(LAST_SESSION_STORE.read_from_path(&path), None);
+        LAST_SESSION_STORE
+            .write_to_path(&path, "  conv-alpha-123  ")
+            .expect("write last session");
         assert_eq!(
-            read_last_session_from_path(&path).as_deref(),
+            LAST_SESSION_STORE.read_from_path(&path).as_deref(),
             Some("conv-alpha-123")
         );
 
         let sample_sessions = vec![
-            SessionItem {
-                id: "s-1".into(),
-                title: "会话1".into(),
-                preview: String::new(),
-                workspace: "/ws/a".into(),
-                updated_at: String::new(),
-            },
-            SessionItem {
-                id: "s-2".into(),
-                title: "会话2".into(),
-                preview: String::new(),
-                workspace: "/ws/a".into(),
-                updated_at: String::new(),
-            },
-            SessionItem {
-                id: "s-3".into(),
-                title: "会话3".into(),
-                preview: String::new(),
-                workspace: "/ws/b".into(),
-                updated_at: String::new(),
-            },
+            rt_sess("s-1", "会话1", "/ws/a", ""),
+            rt_sess("s-2", "会话2", "/ws/a", ""),
+            rt_sess("s-3", "会话3", "/ws/b", ""),
         ];
-        // Restores saved session directly when present
         assert_eq!(
             resolve_initial_session_index(&sample_sessions, Some("s-2"), |_| false),
             1
         );
-        // Falls back to first unlocked session when saved ID is missing or empty
         assert_eq!(
             resolve_initial_session_index(&sample_sessions, Some("deleted-id"), |id| id == "s-1"),
             1
@@ -524,59 +586,50 @@ mod tests {
             0
         );
 
-        let stat_1 = "cpu  100 20 80 800 0 0 0 0 50 0\ncpu0 50 10 40 400 0 0 0 0\n";
-        let stat_2 = "cpu  125 20 105 950 0 0 0 0 60 0\n";
-        let s1 = parse_proc_stat_cpu(stat_1).expect("parse stat 1");
-        let s2 = parse_proc_stat_cpu(stat_2).expect("parse stat 2");
+        let s1 =
+            parse_proc_stat_cpu("cpu  100 20 80 800 0 0 0 0 50 0\ncpu0 50 10 40 400 0 0 0 0\n")
+                .unwrap();
+        let s2 = parse_proc_stat_cpu("cpu  125 20 105 950 0 0 0 0 60 0\n").unwrap();
         assert_eq!(
-            s1,
-            CpuTickSample {
-                total: 1000,
-                idle: 800
-            }
+            (s1, s2),
+            (
+                CpuTickSample {
+                    total: 1000,
+                    idle: 800
+                },
+                CpuTickSample {
+                    total: 1200,
+                    idle: 950
+                }
+            )
         );
-        assert_eq!(
-            s2,
-            CpuTickSample {
-                total: 1200,
-                idle: 950
-            }
-        );
-        let pct = compute_cpu_usage_pct(s1, s2).expect("cpu delta pct");
-        assert!((pct - 25.0).abs() < 0.01, "pct={pct}");
+        assert!((compute_cpu_usage_pct(s1, s2).unwrap() - 25.0).abs() < 0.01);
         assert_eq!(compute_cpu_usage_pct(s2, s2), None);
 
-        let mem_with_avail = "\
-MemTotal:       33554432 kB
-MemFree:         2097152 kB
-MemAvailable:   20971520 kB
-";
-        let snap1 = parse_proc_meminfo(mem_with_avail).expect("mem with available");
-        assert!((snap1.total_gib - 32.0).abs() < 0.01);
-        assert!((snap1.used_gib - 12.0).abs() < 0.01);
-        assert!((snap1.percent - 37.5).abs() < 0.01);
+        let snap1 = parse_proc_meminfo(
+            "MemTotal: 33554432 kB\nMemFree: 2097152 kB\nMemAvailable: 20971520 kB\n",
+        )
+        .unwrap();
+        assert!(
+            (snap1.total_gib - 32.0).abs() < 0.01
+                && (snap1.used_gib - 12.0).abs() < 0.01
+                && (snap1.percent - 37.5).abs() < 0.01
+        );
 
-        let mem_fallback = "\
-MemTotal:       16777216 kB
-MemFree:         4194304 kB
-Buffers:         1048576 kB
-Cached:          3145728 kB
-";
-        let snap2 = parse_proc_meminfo(mem_fallback).expect("mem fallback");
-        assert!((snap2.total_gib - 16.0).abs() < 0.01);
-        assert!((snap2.used_gib - 8.0).abs() < 0.01);
-        assert!((snap2.percent - 50.0).abs() < 0.01);
-
-        let _ = fs::remove_dir_all(&base);
+        let snap2 = parse_proc_meminfo(
+            "MemTotal: 16777216 kB\nMemFree: 4194304 kB\nBuffers: 1048576 kB\nCached: 3145728 kB\n",
+        )
+        .unwrap();
+        assert!(
+            (snap2.total_gib - 16.0).abs() < 0.01
+                && (snap2.used_gib - 8.0).abs() < 0.01
+                && (snap2.percent - 50.0).abs() < 0.01
+        );
     }
 
     #[test]
     fn private_mode_config_roundtrip_and_asterisk_mask_work() {
-        let uniq = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base = std::env::temp_dir().join(format!("ratatui_priv_mode_test_{uniq}"));
+        let base = temp_test_dir("rt");
         let cfg_path = base.join("ratatui_private_mode.json");
 
         assert_eq!(mask_title_asterisks("机密项目Beta"), "********");
@@ -589,27 +642,23 @@ Cached:          3145728 kB
         let mut wss = HashSet::new();
         wss.insert("/tmp/secret_ws".to_string());
 
-        write_private_mode_to_path(&cfg_path, &sess, &wss).expect("write private mode");
-        let (loaded_sess, loaded_wss) = read_private_mode_from_path(&cfg_path);
+        PRIVATE_MODE_STORE
+            .write_to_path(&cfg_path, &(sess.clone(), wss.clone()))
+            .expect("write private mode");
+        let (loaded_sess, loaded_wss) = PRIVATE_MODE_STORE.read_from_path(&cfg_path);
         assert_eq!(loaded_sess, sess);
         assert_eq!(loaded_wss, wss);
 
         let missing = base.join("nonexistent.json");
         assert_eq!(
-            read_private_mode_from_path(&missing),
+            PRIVATE_MODE_STORE.read_from_path(&missing),
             (HashSet::new(), HashSet::new())
         );
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn uploaded_file_token_formatting_and_extra_add_dir_extraction_work() {
-        let uniq = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base = std::env::temp_dir().join(format!("ratatui_upload_test_{uniq}"));
+        let base = temp_test_dir("rt");
         let ws = base.join("ws");
         let ext = base.join("external_assets");
         fs::create_dir_all(ws.join("sub")).unwrap();
@@ -640,14 +689,10 @@ Cached:          3145728 kB
         );
         let extra = extract_extra_add_dirs_from_prompt(&prompt, &ws_str);
         assert_eq!(extra, vec![ext.clone()]);
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn stream_json_codec_and_persistent_worker_reuse_and_eof_retry_work() {
-        use std::os::unix::fs::PermissionsExt;
-
         let encoded = encode_stream_json_user_prompt("你好\nworld");
         assert!(encoded.ends_with('\n'));
         let encoded_val: serde_json::Value =
@@ -656,79 +701,65 @@ Cached:          3145728 kB
         assert_eq!(encoded_val["message"]["role"], "user");
         assert_eq!(encoded_val["message"]["content"], "你好\nworld");
 
-        assert_eq!(
-            parse_stream_json_line(
-                r#"{"event":"init","conversation_id":"cid-1","init":{"cwd":"/tmp"}}"#
+        for (raw, expected) in [
+            (
+                r#"{"event":"init","conversation_id":"cid-1","init":{"cwd":"/tmp"}}"#,
+                StreamJsonEvent::Init {
+                    conversation_id: Some("cid-1".into()),
+                },
             ),
-            Some(StreamJsonEvent::Init {
-                conversation_id: Some("cid-1".into()),
-            })
-        );
-        assert_eq!(
-            parse_stream_json_line(
-                r#"{"event":"step_update","conversation_id":"cid-1","step_update":{"text_delta":"片"}}"#
+            (
+                r#"{"event":"step_update","conversation_id":"cid-1","step_update":{"text_delta":"片"}}"#,
+                StreamJsonEvent::StepDelta {
+                    conversation_id: Some("cid-1".into()),
+                    text_delta: Some("片".into()),
+                },
             ),
-            Some(StreamJsonEvent::StepDelta {
-                conversation_id: Some("cid-1".into()),
-                text_delta: Some("片".into()),
-            })
-        );
-        assert_eq!(
-            parse_stream_json_line(r#"{"event":"error","error":"temporary drop"}"#),
-            Some(StreamJsonEvent::ErrorNotice {
-                message: "temporary drop".into(),
-            })
-        );
-        assert_eq!(
-            parse_stream_json_line(
-                r#"{"event":"result","result":{"conversation_id":"cid-1","status":"OK","response":"done","finished_reason":"stop"}}"#
+            (
+                r#"{"event":"error","error":"temporary drop"}"#,
+                StreamJsonEvent::ErrorNotice {
+                    message: "temporary drop".into(),
+                },
             ),
-            Some(StreamJsonEvent::Result {
-                conversation_id: Some("cid-1".into()),
-                status_ok: true,
-                response: Some("done".into()),
-                error: None,
-                finished_reason: Some("stop".into()),
-            })
-        );
-        assert_eq!(
-            parse_stream_json_line(
-                r#"{"event":"result","result":{"conversation_id":"cid-1","status":"ERROR","response":"","error":"Post \"https://example\": EOF","finished_reason":"error"}}"#
+            (
+                r#"{"event":"result","result":{"conversation_id":"cid-1","status":"OK","response":"done","finished_reason":"stop"}}"#,
+                StreamJsonEvent::Result {
+                    conversation_id: Some("cid-1".into()),
+                    status_ok: true,
+                    response: Some("done".into()),
+                    error: None,
+                    finished_reason: Some("stop".into()),
+                },
             ),
-            Some(StreamJsonEvent::Result {
-                conversation_id: Some("cid-1".into()),
-                status_ok: false,
-                response: None,
-                error: Some("Post \"https://example\": EOF".into()),
-                finished_reason: Some("error".into()),
-            })
-        );
+            (
+                r#"{"event":"result","result":{"conversation_id":"cid-1","status":"ERROR","response":"","error":"Post \"https://example\": EOF","finished_reason":"error"}}"#,
+                StreamJsonEvent::Result {
+                    conversation_id: Some("cid-1".into()),
+                    status_ok: false,
+                    response: None,
+                    error: Some("Post \"https://example\": EOF".into()),
+                    finished_reason: Some("error".into()),
+                },
+            ),
+        ] {
+            assert_eq!(parse_stream_json_line(raw), Some(expected));
+        }
+        for s in [
+            "API error (attempt 1): Post \"https://daily-cloudcode-pa.googleapis.com\": EOF",
+            "request failed: stream idle timeout (5m0s): context deadline exceeded",
+            "UNAVAILABLE (code 503): busy",
+        ] {
+            assert!(is_transient_agy_network_error(s));
+        }
+        for s in ["quota exceeded 429", "You are not logged into Antigravity."] {
+            assert!(!is_transient_agy_network_error(s));
+        }
 
-        assert!(is_transient_agy_network_error(
-            "API error (attempt 1): Post \"https://daily-cloudcode-pa.googleapis.com\": EOF"
-        ));
-        assert!(is_transient_agy_network_error(
-            "request failed: stream idle timeout (5m0s): context deadline exceeded"
-        ));
-        assert!(is_transient_agy_network_error(
-            "UNAVAILABLE (code 503): busy"
-        ));
-        assert!(!is_transient_agy_network_error("quota exceeded 429"));
-        assert!(!is_transient_agy_network_error(
-            "You are not logged into Antigravity."
-        ));
-
-        let uniq = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base = std::env::temp_dir().join(format!("ratatui_stream_json_test_{uniq}"));
+        let base = temp_test_dir("rt");
         let ws = base.join("ws");
         fs::create_dir_all(&ws).unwrap();
         let marker = base.join("eof_once.marker");
         let args_log = base.join("argv.txt");
-        let mock_bin = base.join("mock_agy.py");
-
         let script = format!(
             r#"#!/usr/bin/env python3
 import json, os, sys
@@ -745,122 +776,59 @@ for raw in sys.stdin:
     if prompt == "trigger-eof-once" and not os.path.exists(marker):
         with open(marker, "w", encoding="utf-8") as mf:
             mf.write("1")
-        print(json.dumps({{
-            "event": "result",
-            "result": {{
-                "conversation_id": "conv-persist-1",
-                "status": "ERROR",
-                "response": "",
-                "error": "request failed: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse\": EOF",
-                "finished_reason": "error"
-            }}
-        }}), flush=True)
+        print(json.dumps({{ "event": "result", "result": {{ "conversation_id": "conv-persist-1", "status": "ERROR", "response": "", "error": "request failed: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse\": EOF", "finished_reason": "error" }} }}), flush=True)
         sys.exit(1)
-    print(json.dumps({{
-        "event": "result",
-        "result": {{
-            "conversation_id": "conv-persist-1",
-            "status": "OK",
-            "response": f"reply:{{prompt}}:pid={{os.getpid()}}",
-            "finished_reason": "stop"
-        }}
-    }}), flush=True)
+    print(json.dumps({{ "event": "result", "result": {{ "conversation_id": "conv-persist-1", "status": "OK", "response": f"reply:{{prompt}}:pid={{os.getpid()}}", "finished_reason": "stop" }} }}), flush=True)
 "#,
             args_log = args_log.to_string_lossy().into_owned(),
             marker = marker.to_string_lossy().into_owned(),
         );
-        fs::write(&mock_bin, script).unwrap();
-        let mut perms = fs::metadata(&mock_bin).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&mock_bin, perms).unwrap();
+        let mock_bin = write_exec_script(&base, "mock_agy.py", &script);
 
         evict_persistent_agy_worker("conv-persist-1");
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let child_slot: TurnChildSlot = Arc::new(Mutex::new(None));
         let ws_str = ws.to_string_lossy().into_owned();
 
-        // Turn 1: spawns warm persistent worker (in Plan mode, still includes --dangerously-skip-permissions)
-        let out1 = run_agy_turn_cancellable_with_options(
-            AgyTurnRequest {
-                requested_session_id: "conv-persist-1".into(),
-                workspace_dir: ws_str.clone(),
-                model_display: "Gemini 4 Hydrogen (High)".into(),
-                exec_mode: ExecutionMode::Plan,
-                prompt: "hello-1".into(),
-                custom_title: None,
-                orchestrator_settings_json: None,
-            },
-            &mock_bin,
-            &[20, 20, 20, 20],
-            false,
-            Arc::clone(&cancel_flag),
-            Arc::clone(&child_slot),
-        );
-        assert!(
-            out1.error_message.is_none(),
-            "turn1 err: {:?}",
-            out1.error_message
-        );
-        let resp1 = out1.response_text.expect("turn1 response");
-        let pid1 = resp1
+        let model = "Gemini 4 Hydrogen (High)";
+        let run_p = |prompt: &str| {
+            run_turn_test(
+                agy_req(
+                    "conv-persist-1",
+                    &ws_str,
+                    model,
+                    ExecutionMode::Plan,
+                    prompt,
+                ),
+                &mock_bin,
+                &[20, 20, 20, 20],
+                None,
+            )
+        };
+        let out1 = run_p("hello-1");
+        assert!(out1.error_message.is_none(), "{:?}", out1.error_message);
+        let pid1 = out1
+            .response_text
+            .unwrap()
             .strip_prefix("reply:hello-1:pid=")
-            .expect("turn1 pid prefix")
+            .unwrap()
             .to_string();
 
         assert!(has_alive_persistent_agy_worker("conv-persist-1"));
         assert!(!is_session_locked_by_other_process("conv-persist-1"));
 
-        // Turn 2: reuses the exact same warm worker PID without cold spawning
-        let out2 = run_agy_turn_cancellable_with_options(
-            AgyTurnRequest {
-                requested_session_id: "conv-persist-1".into(),
-                workspace_dir: ws_str.clone(),
-                model_display: "Gemini 4 Hydrogen (High)".into(),
-                exec_mode: ExecutionMode::Plan,
-                prompt: "hello-2".into(),
-                custom_title: None,
-                orchestrator_settings_json: None,
-            },
-            &mock_bin,
-            &[20, 20, 20, 20],
-            false,
-            Arc::clone(&cancel_flag),
-            Arc::clone(&child_slot),
-        );
-        assert!(
-            out2.error_message.is_none(),
-            "turn2 err: {:?}",
-            out2.error_message
-        );
+        let out2 = run_p("hello-2");
+        assert!(out2.error_message.is_none(), "{:?}", out2.error_message);
         assert_eq!(
             out2.response_text.as_deref(),
             Some(format!("reply:hello-2:pid={pid1}").as_str())
         );
 
-        // Turn 3: transient EOF triggers automatic retry and succeeds cleanly
-        let out3 = run_agy_turn_cancellable_with_options(
-            AgyTurnRequest {
-                requested_session_id: "conv-persist-1".into(),
-                workspace_dir: ws_str,
-                model_display: "Gemini 4 Hydrogen (High)".into(),
-                exec_mode: ExecutionMode::Plan,
-                prompt: "trigger-eof-once".into(),
-                custom_title: None,
-                orchestrator_settings_json: None,
-            },
-            &mock_bin,
-            &[20, 20, 20, 20],
-            false,
-            cancel_flag,
-            child_slot,
-        );
+        let out3 = run_p("trigger-eof-once");
+        assert!(out3.error_message.is_none(), "{:?}", out3.error_message);
         assert!(
-            out3.error_message.is_none(),
-            "turn3 err: {:?}",
-            out3.error_message
+            out3.response_text
+                .unwrap()
+                .starts_with("reply:trigger-eof-once:pid=")
         );
-        let resp3 = out3.response_text.expect("turn3 response");
-        assert!(resp3.starts_with("reply:trigger-eof-once:pid="));
 
         let recorded_argv = fs::read_to_string(&args_log).unwrap();
         assert!(recorded_argv.contains("--dangerously-skip-permissions"));
@@ -869,26 +837,12 @@ for raw in sys.stdin:
         assert!(recorded_argv.contains("--output-format stream-json"));
 
         evict_persistent_agy_worker("conv-persist-1");
-        let _ = fs::remove_dir_all(&base);
     }
 
     fn create_test_summaries_db(db_path: &Path) -> Connection {
         let conn = Connection::open(db_path).expect("open test sqlite");
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS conversation_summaries (
-                conversation_id TEXT PRIMARY KEY,
-                title TEXT,
-                preview TEXT,
-                step_count INTEGER,
-                last_modified_time TEXT,
-                workspace_uris TEXT,
-                status TEXT,
-                source TEXT,
-                project_id TEXT,
-                agent_name TEXT,
-                parent_conversation_id TEXT,
-                nesting_depth INTEGER
-            );",
+            "CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, step_count INTEGER, last_modified_time TEXT, workspace_uris TEXT, status TEXT, source TEXT, project_id TEXT, agent_name TEXT, parent_conversation_id TEXT, nesting_depth INTEGER);",
         )
         .expect("create schema");
         conn
@@ -902,15 +856,7 @@ for raw in sys.stdin:
         source: &str,
     ) {
         conn.execute(
-            "INSERT INTO conversation_summaries (
-                conversation_id, title, preview, step_count,
-                last_modified_time, workspace_uris, status, source,
-                project_id, agent_name, parent_conversation_id, nesting_depth
-             ) VALUES (
-                ?1, ?2, 'preview', 5,
-                '2026-11-15T06:00:00Z', ?3, 'DONE', ?4,
-                '', '', '', 0
-             )",
+            "INSERT INTO conversation_summaries (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth) VALUES (?1, ?2, 'preview', 5, '2026-11-15T06:00:00Z', ?3, 'DONE', ?4, '', '', '', 0)",
             params![id, title, format!(r#"["{workspace_uri}"]"#), source],
         )
         .expect("insert summary row");
@@ -918,39 +864,30 @@ for raw in sys.stdin:
 
     #[test]
     fn pbtxt_title_parser_handles_utf8_escapes_and_octal() {
-        assert_eq!(
-            parse_pbtxt_title("title:\"电脑助手\"\n".as_bytes()).as_deref(),
-            Some("电脑助手")
-        );
-        assert_eq!(
-            parse_pbtxt_title(b"title:\"CAD Drawing Conversion Automation\"").as_deref(),
-            Some("CAD Drawing Conversion Automation")
-        );
-        assert_eq!(
-            parse_pbtxt_title(b"  title : \"hello \\\"world\\\" \\\\ path\" \r\n").as_deref(),
-            Some("hello \"world\" \\ path")
-        );
-        // Go proto.MarshalText octal UTF-8 escape for "电脑"
-        assert_eq!(
-            parse_pbtxt_title(br#"title:"\347\224\265\350\204\221""#).as_deref(),
-            Some("电脑")
-        );
-        assert_eq!(
-            parse_pbtxt_title(b"# header\ntitle_other:\"ignore\"\ntitle: \"final\"\n").as_deref(),
-            Some("final")
-        );
-        assert_eq!(parse_pbtxt_title(b"title: \"   \"\n"), None);
+        for (raw, expected) in [
+            ("title:\"电脑助手\"\n".as_bytes(), Some("电脑助手")),
+            (
+                b"title:\"CAD Drawing Conversion Automation\"",
+                Some("CAD Drawing Conversion Automation"),
+            ),
+            (
+                b"  title : \"hello \\\"world\\\" \\\\ path\" \r\n",
+                Some("hello \"world\" \\ path"),
+            ),
+            (br#"title:"\347\224\265\350\204\221""#, Some("电脑")),
+            (
+                b"# header\ntitle_other:\"ignore\"\ntitle: \"final\"\n",
+                Some("final"),
+            ),
+            (b"title: \"   \"\n", None),
+        ] {
+            assert_eq!(parse_pbtxt_title(raw).as_deref(), expected);
+        }
     }
 
     #[test]
     fn renamed_session_survives_agy_sqlite_and_pbtxt_overwrite() {
-        let base = std::env::temp_dir().join(format!(
-            "ratatui_rename_persist_test_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-
+        let base = temp_test_dir("rt");
         let db_path = base.join("conversation_summaries.db");
         let sid = "4f20a1b4-7b1f-4bdf-8f34-d2606168a2fd";
         {
@@ -991,34 +928,19 @@ for raw in sys.stdin:
         let items = load_sessions_from_db(&db_path).expect("load db");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].title, "自定义永久标题");
+        assert_eq!(query_db_title(&db_path, sid), "自定义永久标题");
+        assert_eq!(
+            fs::read(base.join("annotations").join(format!("{sid}.pbtxt"))).unwrap(),
+            "title:\"自定义永久标题\"\n".as_bytes()
+        );
 
-        let conn = Connection::open(&db_path).unwrap();
-        let db_title: String = conn
-            .query_row(
-                "SELECT title FROM conversation_summaries WHERE conversation_id = ?1",
-                params![sid],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(db_title, "自定义永久标题");
-
-        let pb_raw = fs::read(base.join("annotations").join(format!("{sid}.pbtxt"))).unwrap();
-        assert_eq!(pb_raw, "title:\"自定义永久标题\"\n".as_bytes());
-
-        // Deleting removes custom title entry cleanly too
         delete_session_in_dir(&base, sid).unwrap();
         assert!(!load_custom_session_titles_in_dir(&base).contains_key(sid));
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn legacy_pbtxt_user_rename_backfills_and_heals_reverted_db() {
-        let base = std::env::temp_dir().join(format!(
-            "ratatui_legacy_backfill_test_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
+        let base = temp_test_dir("rt");
         fs::create_dir_all(base.join("annotations")).unwrap();
 
         let db_path = base.join("conversation_summaries.db");
@@ -1059,37 +981,18 @@ for raw in sys.stdin:
         let recovered = items.iter().find(|s| s.id == renamed_sid).unwrap();
         assert_eq!(recovered.title, "X长文处理");
 
-        // Backfilled into ratatui_session_titles.json ONLY for the user-renamed session
         let custom_titles = load_custom_session_titles_in_dir(&base);
         assert_eq!(
             custom_titles.get(renamed_sid).map(String::as_str),
             Some("X长文处理")
         );
         assert!(!custom_titles.contains_key(auto_sid));
-
-        // SQLite title column was also healed
-        let conn = Connection::open(&db_path).unwrap();
-        let db_title: String = conn
-            .query_row(
-                "SELECT title FROM conversation_summaries WHERE conversation_id = ?1",
-                params![renamed_sid],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(db_title, "X长文处理");
-
-        let _ = fs::remove_dir_all(&base);
+        assert_eq!(query_db_title(&db_path, renamed_sid), "X长文处理");
     }
 
     #[test]
     fn placeholder_promotion_migrates_mid_turn_custom_title() {
-        let base = std::env::temp_dir().join(format!(
-            "ratatui_placeholder_migrate_test_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-
+        let base = temp_test_dir("rt");
         let placeholder_id = "11111111-1111-4111-8111-111111111111";
         let real_id = "22222222-2222-4222-8222-222222222222";
 
@@ -1130,13 +1033,10 @@ for raw in sys.stdin:
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, real_id);
         assert_eq!(items[0].title, "中途重命名会话");
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn completed_reply_in_transcript_prevents_false_transient_retry() {
-        use std::os::unix::fs::PermissionsExt;
         // Also verify `"result"` event extracts nested `error.message` objects uniformly.
         let nested_err_ev = parse_stream_json_line(
             r#"{"event":"result","result":{"conversation_id":"cid-err","status":"ERROR","error":{"message":"unexpected EOF (response may be truncated)"}}}"#,
@@ -1152,30 +1052,13 @@ for raw in sys.stdin:
             })
         );
 
-        let uniq = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base = std::env::temp_dir().join(format!("ratatui_false_retry_test_{uniq}"));
+        let base = temp_test_dir("rt");
         let ws = base.join("ws");
         fs::create_dir_all(&ws).unwrap();
 
-        let conv_done = format!("conv-done-no-retry-{uniq}");
-        let conv_incomplete = format!("conv-incomplete-retry-{uniq}");
-
-        // Pre-seed an earlier completed turn in both transcripts so baseline_lines > 0 is exercised.
-        let logs_done = base
-            .join("brain")
-            .join(&conv_done)
-            .join(".system_generated")
-            .join("logs");
-        let logs_incomplete = base
-            .join("brain")
-            .join(&conv_incomplete)
-            .join(".system_generated")
-            .join("logs");
-        fs::create_dir_all(&logs_done).unwrap();
-        fs::create_dir_all(&logs_incomplete).unwrap();
+        let tag = base.file_name().unwrap().to_string_lossy().into_owned();
+        let conv_done = format!("conv-done-no-retry-{tag}");
+        let conv_incomplete = format!("conv-incomplete-retry-{tag}");
 
         let prior_lines = concat!(
             r#"{"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"old q"}"#,
@@ -1183,13 +1066,17 @@ for raw in sys.stdin:
             r#"{"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"old answer"}"#,
             "\n"
         );
-        fs::write(logs_done.join("transcript.jsonl"), prior_lines).unwrap();
-        fs::write(logs_incomplete.join("transcript.jsonl"), prior_lines).unwrap();
+        let logs_done = write_brain_transcript(&base, &conv_done, prior_lines)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let logs_incomplete = write_brain_transcript(&base, &conv_incomplete, prior_lines)
+            .parent()
+            .unwrap()
+            .to_path_buf();
 
         let invoke_done_log = base.join("invocations_done.txt");
         let invoke_incomplete_log = base.join("invocations_incomplete.txt");
-        let mock_bin = base.join("mock_agy_transcript.py");
-
         let script = format!(
             r#"#!/usr/bin/env python3
 import json, os, sys
@@ -1209,16 +1096,7 @@ if prompt == "done-then-eof":
         tf.write(json.dumps({{"source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": prompt}}) + "\n")
         tf.write(json.dumps({{"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "", "tool_calls": [{{"name": "read_file"}}]}}) + "\n")
         tf.write(json.dumps({{"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "已经完整回答完毕", "tool_calls": []}}) + "\n")
-    print(json.dumps({{
-        "event": "result",
-        "result": {{
-            "conversation_id": {conv_done:?},
-            "status": "ERROR",
-            "response": "",
-            "error": "stream terminated: unexpected EOF (response may be truncated)",
-            "finished_reason": "error"
-        }}
-    }}), flush=True)
+    print(json.dumps({{ "event": "result", "result": {{ "conversation_id": {conv_done:?}, "status": "ERROR", "response": "", "error": "stream terminated: unexpected EOF (response may be truncated)", "finished_reason": "error" }} }}), flush=True)
     sys.exit(1)
 else:
     count = 0
@@ -1232,28 +1110,11 @@ else:
         with open(tpath, "a", encoding="utf-8") as tf:
             tf.write(json.dumps({{"source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": prompt}}) + "\n")
             tf.write(json.dumps({{"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "", "tool_calls": [{{"name": "read_file"}}]}}) + "\n")
-        print(json.dumps({{
-            "event": "result",
-            "result": {{
-                "conversation_id": {conv_incomplete:?},
-                "status": "ERROR",
-                "response": "",
-                "error": "request failed: Post \"https://example\": EOF",
-                "finished_reason": "error"
-            }}
-        }}), flush=True)
+        print(json.dumps({{ "event": "result", "result": {{ "conversation_id": {conv_incomplete:?}, "status": "ERROR", "response": "", "error": "request failed: Post \"https://example\": EOF", "finished_reason": "error" }} }}), flush=True)
         sys.exit(1)
     with open(tpath, "a", encoding="utf-8") as tf:
         tf.write(json.dumps({{"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "重试后完成", "tool_calls": []}}) + "\n")
-    print(json.dumps({{
-        "event": "result",
-        "result": {{
-            "conversation_id": {conv_incomplete:?},
-            "status": "OK",
-            "response": "重试后完成",
-            "finished_reason": "stop"
-        }}
-    }}), flush=True)
+    print(json.dumps({{ "event": "result", "result": {{ "conversation_id": {conv_incomplete:?}, "status": "OK", "response": "重试后完成", "finished_reason": "stop" }} }}), flush=True)
 "#,
             logs_done = logs_done.to_string_lossy().into_owned(),
             logs_incomplete = logs_incomplete.to_string_lossy().into_owned(),
@@ -1262,35 +1123,24 @@ else:
             conv_done = conv_done,
             conv_incomplete = conv_incomplete,
         );
-        fs::write(&mock_bin, script).unwrap();
-        let mut perms = fs::metadata(&mock_bin).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&mock_bin, perms).unwrap();
+        let mock_bin = write_exec_script(&base, "mock_agy_transcript.py", &script);
 
         evict_persistent_agy_worker(&conv_done);
         evict_persistent_agy_worker(&conv_incomplete);
-
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let child_slot: TurnChildSlot = Arc::new(Mutex::new(None));
         let ws_str = ws.to_string_lossy().into_owned();
 
         // Case A: completed tool-free PLANNER_RESPONSE DONE already on disk -> must NOT retry!
-        let out_done = run_agy_turn_cancellable_in_dir(
-            AgyTurnRequest {
-                requested_session_id: conv_done.clone(),
-                workspace_dir: ws_str.clone(),
-                model_display: "Gemini 4 Hydrogen (High)".into(),
-                exec_mode: ExecutionMode::Plan,
-                prompt: "done-then-eof".into(),
-                custom_title: None,
-                orchestrator_settings_json: None,
-            },
+        let out_done = run_turn_test(
+            agy_req(
+                &conv_done,
+                &ws_str,
+                "Gemini 4 Hydrogen (High)",
+                ExecutionMode::Plan,
+                "done-then-eof",
+            ),
             &mock_bin,
             &[20, 20],
-            false,
             Some(&base),
-            Arc::clone(&cancel_flag),
-            Arc::clone(&child_slot),
         );
         assert!(
             out_done.error_message.is_none(),
@@ -1299,30 +1149,26 @@ else:
         );
         assert!(!out_done.cancelled);
         assert_eq!(out_done.response_text.as_deref(), Some("已经完整回答完毕"));
-        let done_attempts = fs::read_to_string(&invoke_done_log).unwrap();
         assert_eq!(
-            done_attempts.lines().count(),
-            1,
-            "must NOT retry once final DONE reply exists"
+            fs::read_to_string(&invoke_done_log)
+                .unwrap()
+                .lines()
+                .count(),
+            1
         );
 
         // Case B: only tool-call step on disk before EOF -> MUST still retry and recover on attempt 2!
-        let out_incomplete = run_agy_turn_cancellable_in_dir(
-            AgyTurnRequest {
-                requested_session_id: conv_incomplete.clone(),
-                workspace_dir: ws_str,
-                model_display: "Gemini 4 Hydrogen (High)".into(),
-                exec_mode: ExecutionMode::Plan,
-                prompt: "incomplete-then-eof".into(),
-                custom_title: None,
-                orchestrator_settings_json: None,
-            },
+        let out_incomplete = run_turn_test(
+            agy_req(
+                &conv_incomplete,
+                &ws_str,
+                "Gemini 4 Hydrogen (High)",
+                ExecutionMode::Plan,
+                "incomplete-then-eof",
+            ),
             &mock_bin,
             &[20, 20],
-            false,
             Some(&base),
-            cancel_flag,
-            child_slot,
         );
         assert!(
             out_incomplete.error_message.is_none(),
@@ -1339,238 +1185,76 @@ else:
 
         evict_persistent_agy_worker(&conv_done);
         evict_persistent_agy_worker(&conv_incomplete);
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn headless_usage_json_parsing_and_newest_wins_quota_cache_work() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let usage_payload = r#"{
-            "conversation_id": "",
-            "status": "SUCCESS",
-            "num_turns": 0,
-            "command": {
-                "name": "usage",
-                "data": {
-                    "groups": [
-                        {
-                            "name": "Gemini Models",
-                            "buckets": [
-                                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.768, "reset_time": "2026-11-21T01:11:45Z"},
-                                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.736, "reset_time": "2026-11-15T02:22:50Z"}
-                            ]
-                        },
-                        {
-                            "name": "Claude and GPT models",
-                            "buckets": [
-                                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": "2026-11-21T23:36:18Z"},
-                                {"id": "3p-5h", "window": "5h", "remaining_fraction": 0.92, "reset_time": "2026-11-15T04:36:18Z"}
-                            ]
-                        }
-                    ]
-                }
-            }
-        }"#;
+        let usage_payload = r#"{"conversation_id":"","status":"SUCCESS","num_turns":0,"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.768,"reset_time":"2026-11-21T01:11:45Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.736,"reset_time":"2026-11-15T02:22:50Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":1.0,"reset_time":"2026-11-21T23:36:18Z"},{"id":"3p-5h","window":"5h","remaining_fraction":0.92,"reset_time":"2026-11-15T04:36:18Z"}]}]}}}"#;
         let parsed = parse_quota_from_json_str(usage_payload);
         assert!(parsed.has_any_bucket());
-        assert!(
-            (parsed
-                .gemini_5h
-                .as_ref()
-                .unwrap()
-                .remaining_fraction
-                .unwrap()
-                - 0.736)
-                .abs()
-                < 1e-6
-        );
-        assert!(
-            (parsed
-                .gemini_weekly
-                .as_ref()
-                .unwrap()
-                .remaining_fraction
-                .unwrap()
-                - 0.768)
-                .abs()
-                < 1e-6
-        );
-        assert!(
-            (parsed
-                .third_party_5h
-                .as_ref()
-                .unwrap()
-                .remaining_fraction
-                .unwrap()
-                - 0.92)
-                .abs()
-                < 1e-6
-        );
-        assert!(
-            (parsed
-                .third_party_weekly
-                .as_ref()
-                .unwrap()
-                .remaining_fraction
-                .unwrap()
-                - 1.0)
-                .abs()
-                < 1e-6
-        );
+        assert_close(rem_frac(&parsed.gemini_5h), 0.736);
+        assert_close(rem_frac(&parsed.gemini_weekly), 0.768);
+        assert_close(rem_frac(&parsed.third_party_5h), 0.92);
+        assert_close(rem_frac(&parsed.third_party_weekly), 1.0);
         assert_eq!(
             parsed.gemini_5h.as_ref().unwrap().reset_epoch_secs,
             parse_iso8601_to_epoch("2026-11-15T02:22:50Z")
         );
 
-        let uniq = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base = std::env::temp_dir().join(format!("ratatui_quota_refresh_test_{uniq}"));
-        fs::create_dir_all(&base).unwrap();
-
+        let base = temp_test_dir("rt");
         let statusline_path = base.join("statusline.json");
         let cache_path = base.join("ratatui_quota_cache.json");
-        let mock_agy = base.join("mock_agy_usage.py");
 
-        // Pre-existing stale /tmp statusline file (90% remaining, 10s in the past)
         fs::write(
             &statusline_path,
             r#"{"quota":{"gemini-5h":{"remaining_fraction":0.90},"gemini-weekly":{"remaining_fraction":0.95},"3p-5h":{"remaining_fraction":1.0},"3p-weekly":{"remaining_fraction":1.0}}}"#,
         )
         .unwrap();
-        let past_time = SystemTime::now() - Duration::from_secs(10);
-        OpenOptions::new()
-            .write(true)
-            .open(&statusline_path)
-            .unwrap()
-            .set_modified(past_time)
-            .unwrap();
+        set_file_mtime(
+            &statusline_path,
+            SystemTime::now() - Duration::from_secs(10),
+        );
 
         let script = r#"#!/usr/bin/env python3
 import json, sys
 assert sys.argv[1:5] == ["-p", "/usage", "--output-format", "json"], sys.argv
-print(json.dumps({
-    "conversation_id": "",
-    "status": "SUCCESS",
-    "command": {
-        "name": "usage",
-        "data": {
-            "groups": [
-                {
-                    "name": "Gemini Models",
-                    "buckets": [
-                        {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.72, "reset_time": "2026-11-15T02:22:50Z"},
-                        {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.76, "reset_time": "2026-11-21T01:11:45Z"}
-                    ]
-                },
-                {
-                    "name": "Claude and GPT models",
-                    "buckets": [
-                        {"id": "3p-5h", "window": "5h", "remaining_fraction": 1.0},
-                        {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0}
-                    ]
-                }
-            ]
-        }
-    }
-}), flush=True)
+print(json.dumps({ "conversation_id": "", "status": "SUCCESS", "command": { "name": "usage", "data": { "groups": [ { "name": "Gemini Models", "buckets": [ {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.72, "reset_time": "2026-11-15T02:22:50Z"}, {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.76, "reset_time": "2026-11-21T01:11:45Z"} ] }, { "name": "Claude and GPT models", "buckets": [ {"id": "3p-5h", "window": "5h", "remaining_fraction": 1.0}, {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0} ] } ] } } }), flush=True)
 "#;
-        fs::write(&mock_agy, script).unwrap();
-        let mut perms = fs::metadata(&mock_agy).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&mock_agy, perms).unwrap();
+        let mock_agy = write_exec_script(&base, "mock_agy_usage.py", script);
 
         let refreshed =
             refresh_quota_via_agy_with_paths(&mock_agy, &cache_path, Duration::from_secs(5))
                 .expect("headless /usage refresh must succeed");
-        assert!(
-            (refreshed
-                .gemini_5h
-                .as_ref()
-                .unwrap()
-                .remaining_fraction
-                .unwrap()
-                - 0.72)
-                .abs()
-                < 1e-6
-        );
+        assert_close(rem_frac(&refreshed.gemini_5h), 0.72);
 
-        // Newest-wins: newer `cache_path` (0.72) must beat stale `statusline.json` (0.90)
         let snap1 = load_statusline_snapshot_from_paths(&statusline_path, Some(&cache_path));
-        assert!(
-            (snap1
-                .quota
-                .gemini_5h
-                .as_ref()
-                .unwrap()
-                .remaining_fraction
-                .unwrap()
-                - 0.72)
-                .abs()
-                < 1e-6,
-            "newer cache quota must win over stale /tmp statusline.json, got {:?}",
-            snap1.quota.gemini_5h
-        );
+        assert_close(rem_frac(&snap1.quota.gemini_5h), 0.72);
         let stamp_after_cache =
             check_statusline_stamp_from_paths(&statusline_path, Some(&cache_path));
 
-        // Now simulate a newer interactive statusline.json write (+10s in the future): must win & sync cache
         fs::write(
             &statusline_path,
             r#"{"quota":{"gemini-5h":{"remaining_fraction":0.65},"gemini-weekly":{"remaining_fraction":0.74},"3p-5h":{"remaining_fraction":1.0},"3p-weekly":{"remaining_fraction":1.0}}}"#,
         )
         .unwrap();
-        let future_time = SystemTime::now() + Duration::from_secs(10);
-        OpenOptions::new()
-            .write(true)
-            .open(&statusline_path)
-            .unwrap()
-            .set_modified(future_time)
-            .unwrap();
+        set_file_mtime(
+            &statusline_path,
+            SystemTime::now() + Duration::from_secs(10),
+        );
 
         let stamp_after_tmp =
             check_statusline_stamp_from_paths(&statusline_path, Some(&cache_path));
         assert_ne!(stamp_after_cache, stamp_after_tmp);
 
         let snap2 = load_statusline_snapshot_from_paths(&statusline_path, Some(&cache_path));
-        assert!(
-            (snap2
-                .quota
-                .gemini_5h
-                .as_ref()
-                .unwrap()
-                .remaining_fraction
-                .unwrap()
-                - 0.65)
-                .abs()
-                < 1e-6
-        );
+        assert_close(rem_frac(&snap2.quota.gemini_5h), 0.65);
         let (_, _, synced_cache) = read_quota_file(&cache_path).unwrap();
-        assert!(
-            (synced_cache
-                .gemini_5h
-                .as_ref()
-                .unwrap()
-                .remaining_fraction
-                .unwrap()
-                - 0.65)
-                .abs()
-                < 1e-6
-        );
-
-        let _ = fs::remove_dir_all(&base);
+        assert_close(rem_frac(&synced_cache.gemini_5h), 0.65);
     }
 
     #[test]
     fn non_git_workspace_and_transcript_files_populate_right_panel_cleanly() {
-        let base = std::env::temp_dir().join(format!(
-            "ratatui_non_git_right_panel_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
-
+        let base = temp_test_dir("rt");
         let ws = base.join("示例项目");
         let case_dir = ws.join("核心模块文档");
         let pycache_dir = case_dir.join("scripts").join("__pycache__");
@@ -1606,14 +1290,7 @@ print(json.dumps({
         fs::create_dir_all(settlement_pdf.parent().unwrap()).unwrap();
         fs::write(&settlement_pdf, "pdf").unwrap();
 
-        // Older mtime for hardware so newer files stay sorted deterministically
-        let older = SystemTime::now() - Duration::from_secs(60);
-        OpenOptions::new()
-            .write(true)
-            .open(&hardware)
-            .unwrap()
-            .set_modified(older)
-            .unwrap();
+        set_file_mtime(&hardware, SystemTime::now() - Duration::from_secs(60));
 
         // Percent-encode `技术规格书.docx` just like real Markdown file:// links do
         let agreement_uri = format!(
@@ -1623,34 +1300,18 @@ print(json.dumps({
         );
         let double_quoted_path = serde_json::to_string(settlement_pdf.to_str().unwrap()).unwrap();
         let line1 = serde_json::json!({
-            "source": "MODEL",
-            "type": "PLANNER_RESPONSE",
-            "status": "DONE",
-            "content": "",
+            "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "",
             "tool_calls": [
-                {
-                    "name": "write_file",
-                    "args": {
-                        "Path": double_quoted_path
-                    }
-                },
-                {
-                    "name": "write_file",
-                    "args": {
-                        "Path": stray_tmp_file.to_str().unwrap()
-                    }
-                }
+                {"name": "write_file", "args": {"Path": double_quoted_path}},
+                {"name": "write_file", "args": {"Path": stray_tmp_file.to_str().unwrap()}}
             ]
         });
         let line2 = serde_json::json!({
-            "source": "MODEL",
-            "type": "PLANNER_RESPONSE",
-            "status": "DONE",
+            "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
             "content": format!("已生成 [技术规格书.docx]({agreement_uri})，参考 [hosts](file:///etc/hosts)。"),
             "tool_calls": []
         });
-        let transcript_body = format!("{line1}\n{line2}\n");
-        fs::write(logs_dir.join("transcript.jsonl"), transcript_body).unwrap();
+        write_brain_transcript(&cli_dir, sid, &format!("{line1}\n{line2}\n"));
 
         let entries = collect_right_panel_files_with_cli_dir(
             Some(&cli_dir),
@@ -1660,20 +1321,13 @@ print(json.dumps({
         );
         let labels: Vec<&str> = entries.iter().map(|e| e.label.as_str()).collect();
 
-        // Expected deliverables present (most recent transcript links first, then mtime-ordered workspace files)
-        assert!(
-            labels.contains(&"核心模块文档/技术规格书.docx"),
-            "labels={labels:?}"
-        );
-        assert!(
-            labels.contains(&"导出文档/架构总览.pdf"),
-            "labels={labels:?}"
-        );
-        assert!(
-            labels.contains(&"核心模块文档/系统架构与模块配置明细表.docx"),
-            "labels={labels:?}"
-        );
-        // Transcript latest link comes before earlier tool_call write_file
+        for expected in [
+            "核心模块文档/技术规格书.docx",
+            "导出文档/架构总览.pdf",
+            "核心模块文档/系统架构与模块配置明细表.docx",
+        ] {
+            assert!(labels.contains(&expected), "labels={labels:?}");
+        }
         let pos_agreement = labels
             .iter()
             .position(|&l| l == "核心模块文档/技术规格书.docx")
@@ -1683,88 +1337,46 @@ print(json.dumps({
             .position(|&l| l == "导出文档/架构总览.pdf")
             .unwrap();
         assert!(pos_agreement < pos_pdf, "labels={labels:?}");
-
-        // Ignored & out-of-scope files must NOT leak
-        assert!(!labels.iter().any(|l| l.contains("GEMINI.md")));
-        assert!(!labels.iter().any(|l| l.contains(".~lock")));
-        assert!(!labels.iter().any(|l| l.contains("foo.pyc")));
-        assert!(!labels.iter().any(|l| l.contains("other.md")));
-        assert!(!labels.iter().any(|l| l.contains("hosts")));
-        assert!(!labels.iter().any(|l| l.contains("stray_scratch")));
+        for forbidden in [
+            "GEMINI.md",
+            ".~lock",
+            "foo.pyc",
+            "other.md",
+            "hosts",
+            "stray_scratch",
+        ] {
+            assert!(!labels.iter().any(|l| l.contains(forbidden)));
+        }
 
         // No duplicates
         let unique: HashSet<&str> = labels.iter().copied().collect();
         assert_eq!(unique.len(), labels.len(), "duplicate labels: {labels:?}");
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn token_usage_summary_aggregates_all_time_today_7d_and_per_session_cleanly() {
-        let base = std::env::temp_dir().join(format!(
-            "ratatui_token_usage_summary_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
-        let s1_logs = base
-            .join("brain")
-            .join("sess-1")
-            .join(".system_generated")
-            .join("logs");
-        let s2_logs = base
-            .join("brain")
-            .join("sess-2-unlisted")
-            .join(".system_generated")
-            .join("logs");
-        fs::create_dir_all(&s1_logs).unwrap();
-        fs::create_dir_all(&s2_logs).unwrap();
+        let base = temp_test_dir("rt");
+        write_brain_transcript(
+            &base,
+            "sess-1",
+            &[
+                r#"{"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-17T03:00:00Z","input_tokens":10000,"cache_read_tokens":90000,"output_tokens":2000}"#,
+                r#"{"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-01T03:00:00Z","input_tokens":5000,"cache_read_tokens":40000,"output_tokens":1000}"#,
+            ]
+            .join("\n"),
+        );
+        write_brain_transcript(
+            &base,
+            "sess-2-unlisted",
+            r#"{"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-15T04:00:00Z","input_tokens":20000,"cache_read_tokens":180000,"output_tokens":5000}"#,
+        );
 
-        // sess-1: one today step (2026-11-17 local) + one older step (2026-11-01)
-        let s1_lines = [
-            serde_json::json!({
-                "source": "MODEL",
-                "type": "PLANNER_RESPONSE",
-                "status": "DONE",
-                "created_at": "2026-11-17T03:00:00Z",
-                "input_tokens": 10_000u64,
-                "cache_read_tokens": 90_000u64,
-                "output_tokens": 2_000u64
-            })
-            .to_string(),
-            serde_json::json!({
-                "source": "MODEL",
-                "type": "PLANNER_RESPONSE",
-                "status": "DONE",
-                "created_at": "2026-11-01T03:00:00Z",
-                "input_tokens": 5_000u64,
-                "cache_read_tokens": 40_000u64,
-                "output_tokens": 1_000u64
-            })
-            .to_string(),
-        ]
-        .join("\n");
-        fs::write(s1_logs.join("transcript.jsonl"), s1_lines).unwrap();
-
-        // sess-2-unlisted (on disk under brain/ even if omitted from `sessions` slice): within 7d window (2026-11-15)
-        let s2_lines = serde_json::json!({
-            "source": "MODEL",
-            "type": "PLANNER_RESPONSE",
-            "status": "DONE",
-            "created_at": "2026-11-15T04:00:00Z",
-            "input_tokens": 20_000u64,
-            "cache_read_tokens": 180_000u64,
-            "output_tokens": 5_000u64
-        })
-        .to_string();
-        fs::write(s2_logs.join("transcript.jsonl"), s2_lines).unwrap();
-
-        let listed = vec![SessionItem {
-            id: "sess-1".into(),
-            title: "会话一".into(),
-            preview: String::new(),
-            workspace: "/tmp/ws".into(),
-            updated_at: "2026-11-17 11:00:00".into(),
-        }];
+        let listed = vec![rt_sess(
+            "sess-1",
+            "会话一",
+            "/tmp/ws",
+            "2026-11-17 11:00:00",
+        )];
         let summary = collect_token_usage_summary_in_dir(
             &base,
             &listed,
@@ -1774,70 +1386,40 @@ print(json.dumps({
         );
 
         assert_eq!(summary.session_count, 2);
-        assert_eq!(summary.all_time.input_tokens, 35_000);
-        assert_eq!(summary.all_time.cache_read_tokens, 310_000);
-        assert_eq!(summary.all_time.output_tokens, 8_000);
-        assert_eq!(summary.all_time.step_count, 3);
-        assert_eq!(summary.all_time.total(), 353_000);
-        assert_eq!(summary.all_time.cache_hit_pct(), 90);
-        // Default pricing ($2.00/M in, $0.10/M cache, $10.00/M out):
-        // 35k*2 + 310k*0.10 + 8k*10 = $0.07 + $0.031 + $0.08 = $0.181
-        assert!((summary.all_time.estimated_cost_usd() - 0.181).abs() < 1e-6);
-
-        // Model-aware per-step pricing verification: explicit `step.model` and `<USER_SETTINGS_CHANGE>`
-        let neon_nd =
-            estimate_step_cost_nanodollars("gemini-4-neon-high", 1_000_000, 1_000_000, 1_000_000);
-        assert_eq!(neon_nd, 18_150_000_000); // $3.00 + $0.15 + $15.00 = $18.15
-        let flash_nd = estimate_step_cost_nanodollars(
-            "gemini-3.8-flash-high",
-            1_000_000,
-            1_000_000,
-            1_000_000,
+        assert_eq!(
+            (
+                summary.all_time.input_tokens,
+                summary.all_time.cache_read_tokens,
+                summary.all_time.output_tokens,
+                summary.all_time.step_count,
+                summary.all_time.total(),
+                summary.all_time.cache_hit_pct(),
+            ),
+            (35_000, 310_000, 8_000, 3, 353_000, 90)
         );
-        assert_eq!(flash_nd, 4_575_000_000); // $0.75 + $0.075 + $3.75 = $4.575
-        let opus_nd = estimate_step_cost_nanodollars(
-            "Claude Opus 5.5 (High)",
-            1_000_000,
-            1_000_000,
-            1_000_000,
-        );
-        assert_eq!(opus_nd, 24_200_000_000); // $4.00 + $0.20 + $20.00 = $24.20
+        assert_close(summary.all_time.estimated_cost_usd(), 0.181);
 
-        let s3_logs = base
-            .join("brain")
-            .join("sess-3-model")
-            .join(".system_generated")
-            .join("logs");
-        fs::create_dir_all(&s3_logs).unwrap();
-        let s3_lines = [
-            serde_json::json!({
-                "source": "USER_EXPLICIT",
-                "type": "USER_INPUT",
-                "content": "<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Claude Opus 5.5 (High).\n</USER_SETTINGS_CHANGE>"
-            })
-            .to_string(),
-            serde_json::json!({
-                "source": "MODEL",
-                "type": "PLANNER_RESPONSE",
-                "created_at": "2026-11-17T03:10:00Z",
-                "input_tokens": 1_000_000u64,
-                "cache_read_tokens": 0u64,
-                "output_tokens": 0u64
-            })
-            .to_string(),
-            serde_json::json!({
-                "source": "MODEL",
-                "type": "PLANNER_RESPONSE",
-                "created_at": "2026-11-17T03:11:00Z",
-                "model": "gemini-3.8-flash-high",
-                "input_tokens": 1_000_000u64,
-                "cache_read_tokens": 0u64,
-                "output_tokens": 0u64
-            })
-            .to_string(),
-        ]
-        .join("\n");
-        fs::write(s3_logs.join("transcript.jsonl"), s3_lines).unwrap();
+        for (model, expected_nd) in [
+            ("gemini-4-neon-high", 18_150_000_000),
+            ("gemini-3.8-flash-high", 4_575_000_000),
+            ("Claude Opus 5.5 (High)", 24_200_000_000),
+        ] {
+            assert_eq!(
+                estimate_step_cost_nanodollars(model, 1_000_000, 1_000_000, 1_000_000),
+                expected_nd
+            );
+        }
+
+        write_brain_transcript(
+            &base,
+            "sess-3-model",
+            &[
+                r#"{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Claude Opus 5.5 (High).\n</USER_SETTINGS_CHANGE>"}"#,
+                r#"{"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-11-17T03:10:00Z","input_tokens":1000000,"cache_read_tokens":0,"output_tokens":0}"#,
+                r#"{"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-11-17T03:11:00Z","model":"gemini-3.8-flash-high","input_tokens":1000000,"cache_read_tokens":0,"output_tokens":0}"#,
+            ]
+            .join("\n"),
+        );
         let s3_summary = collect_token_usage_summary_in_dir(
             &base,
             &[],
@@ -1845,9 +1427,8 @@ print(json.dumps({
             "2026-11-17",
             "2026-11-11",
         );
-        // Step 1 uses active Claude Opus 5.5 ($4.00/M) + Step 2 uses explicit Flash ($0.75/M) -> +$4.75 over base $0.181
-        assert!((s3_summary.current_session.estimated_cost_usd() - 4.75).abs() < 1e-6);
-        assert!((s3_summary.all_time.estimated_cost_usd() - 4.931).abs() < 1e-6);
+        assert_close(s3_summary.current_session.estimated_cost_usd(), 4.75);
+        assert_close(s3_summary.all_time.estimated_cost_usd(), 4.931);
         assert_eq!(s3_summary.current_session_by_model.len(), 2);
         assert_eq!(s3_summary.today_by_model[0].model, "Claude Opus 5.5");
         assert_eq!(s3_summary.today_per_session.len(), 2);
@@ -1856,11 +1437,15 @@ print(json.dumps({
             Some(2_102_000)
         );
 
-        assert_eq!(format_token_cn(945), "945");
-        assert_eq!(format_token_cn(1_500), "1.5千");
-        assert_eq!(format_token_cn(102_000), "10.2万");
-        assert_eq!(format_token_cn(12_340_000), "1234万");
-        assert_eq!(format_token_cn(550_200_000), "5.50亿");
+        for (n, s) in [
+            (945, "945"),
+            (1_500, "1.5千"),
+            (102_000, "10.2万"),
+            (12_340_000, "1234万"),
+            (550_200_000, "5.50亿"),
+        ] {
+            assert_eq!(format_token_cn(n), s);
+        }
         assert_eq!(
             normalize_model_stat_name("gemini-4-hydrogen-tiered-high"),
             "Gemini 4 Hydrogen"
@@ -1870,70 +1455,70 @@ print(json.dumps({
             "Orchestrator"
         );
         let hm = recent_heatmap_weeks("2026-11-26", 4);
-        assert_eq!(hm.len(), 7);
-        assert_eq!(hm[0].len(), 4);
-        assert_eq!(hm[3][3].as_deref(), Some("2026-11-26")); // 2026-11-26 is Thursday -> Mon=0..Thu=3
+        assert_eq!((hm.len(), hm[0].len()), (7, 4));
+        assert_eq!(hm[3][3].as_deref(), Some("2026-11-26"));
         assert!(hm[4][3].is_none());
 
-        // Monthly heatmap calendar grid + earliest-recorded month range
         let mut dt_map = BTreeMap::new();
         dt_map.insert("2026-09-18".to_string(), 50_000);
         dt_map.insert("2026-11-26".to_string(), 120_000);
-        let months = available_heatmap_months(&dt_map, "2026-11-26");
-        assert_eq!(months, vec![(2026, 9), (2026, 10), (2026, 11)]);
-        let empty_months = available_heatmap_months(&BTreeMap::new(), "2026-11-26");
-        assert_eq!(empty_months, vec![(2026, 11)]);
+        assert_eq!(
+            available_heatmap_months(&dt_map, "2026-11-26"),
+            vec![(2026, 9), (2026, 10), (2026, 11)]
+        );
+        assert_eq!(
+            available_heatmap_months(&BTreeMap::new(), "2026-11-26"),
+            vec![(2026, 11)]
+        );
 
-        // 2026-11-01 is Sunday -> row 0 col 6; 2026-11-26 is Thursday -> row 4 col 3; future days are None
         let nov_grid = month_calendar_grid(2026, 11, "2026-11-26");
         assert_eq!(nov_grid.len(), 6);
         assert_eq!(nov_grid[0][6].as_deref(), Some("2026-11-01"));
-        assert!(nov_grid[0][0].is_none());
         assert_eq!(nov_grid[4][3].as_deref(), Some("2026-11-26"));
-        assert!(nov_grid[4][4].is_none());
-        assert!(nov_grid[5][0].is_none());
+        assert!(nov_grid[0][0].is_none() && nov_grid[4][4].is_none() && nov_grid[5][0].is_none());
 
-        // Past full month (2026-10) has all 31 days populated
         let oct_grid = month_calendar_grid(2026, 10, "2026-11-26");
-        let oct_count: usize = oct_grid
-            .iter()
-            .flat_map(|r| r.iter())
-            .filter(|c| c.is_some())
-            .count();
-        assert_eq!(oct_count, 31);
+        assert_eq!(
+            oct_grid.iter().flatten().filter(|c| c.is_some()).count(),
+            31
+        );
 
-        assert_eq!(format_api_cost_usd(0.0), "$0.00");
-        assert_eq!(format_api_cost_usd(0.0038), "$0.0038");
-        assert_eq!(format_api_cost_usd(206.42), "$206.42");
-        assert_eq!(format_api_cost_usd(1_250.0), "$1.25k");
-        assert_eq!(format_api_cost_cny(0.0), "¥0.00");
-        assert_eq!(format_api_cost_cny(12.34), "¥12.34");
-        assert_eq!(format_api_cost_cny(1378.72), "¥1379");
-
-        assert_eq!(summary.today.total(), 102_000);
-        assert_eq!(summary.last_7d.total(), 102_000 + 205_000);
-        assert_eq!(summary.current_session.total(), 148_000);
-
-        // Ranked descending by total token usage -> sess-2-unlisted (205k) before sess-1 (148k)
+        for (v, s) in [
+            (0.0, "$0.00"),
+            (0.0038, "$0.0038"),
+            (206.42, "$206.42"),
+            (1_250.0, "$1.25k"),
+        ] {
+            assert_eq!(format_api_cost_usd(v), s);
+        }
+        for (v, s) in [(0.0, "¥0.00"), (12.34, "¥12.34"), (1378.72, "¥1379")] {
+            assert_eq!(format_api_cost_cny(v), s);
+        }
+        assert_eq!(
+            (
+                summary.today.total(),
+                summary.last_7d.total(),
+                summary.current_session.total()
+            ),
+            (102_000, 307_000, 148_000)
+        );
         assert_eq!(summary.per_session[0].session_id, "sess-2-unlisted");
         assert_eq!(summary.per_session[1].session_id, "sess-1");
 
-        assert_eq!(format_token_compact(950), "950");
-        assert_eq!(format_token_compact(8_500), "8.5k");
-        assert_eq!(format_token_compact(128_400), "128k");
-        assert_eq!(format_token_compact(12_340_000), "12.3M");
-        assert_eq!(format_token_compact(1_250_000_000), "1.25B");
-
-        let _ = fs::remove_dir_all(&base);
+        for (n, s) in [
+            (950, "950"),
+            (8_500, "8.5k"),
+            (128_400, "128k"),
+            (12_340_000, "12.3M"),
+            (1_250_000_000, "1.25B"),
+        ] {
+            assert_eq!(format_token_compact(n), s);
+        }
     }
 
     #[test]
     fn skill_frontmatter_discovery_and_agy_command_fallback_work() {
-        let base = std::env::temp_dir().join(format!(
-            "antigravity_skill_scan_test_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
+        let base = temp_test_dir("rt");
         let ws_skills = base.join("ws/.agents/skills");
         let global_skills = base.join("global/skills");
         fs::create_dir_all(ws_skills.join("ffmpeg-skill")).unwrap();
@@ -1946,11 +1531,12 @@ print(json.dumps({
             "---\nname: ffmpeg-skill\ndescription: >-\n  Workspace override\n  for video processing.\n---\n",
         )
         .unwrap();
-        fs::write(
-            global_skills.join("ffmpeg-skill/SKILL.md"),
-            "---\nname: ffmpeg-skill\ndescription: Global lower-priority description\n---\n",
-        )
-        .unwrap();
+        write_skill_md(
+            &global_skills,
+            "ffmpeg-skill",
+            "ffmpeg-skill",
+            "Global lower-priority description",
+        );
         fs::write(
             global_skills.join("story-studio/SKILL.md"),
             "---\nname: \"story-studio\"\ndescription: \"历史与真实人物故事中文内容制作\"\n---\n",
@@ -1986,17 +1572,11 @@ print(json.dumps({
             }
             _ => panic!("expected Result event"),
         }
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn discover_categorized_skills_from_roots_groups_builtin_third_party_and_workspace() {
-        let base = std::env::temp_dir().join(format!(
-            "ratatui-anticli-categorized-skills-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
+        let base = temp_test_dir("rt");
         let builtin_dir = base.join("builtin/skills");
         let third_party_dir = base.join("config/skills");
         let external_repo = base.join("external/blender-skills");
@@ -2036,26 +1616,30 @@ print(json.dumps({
         )
         .unwrap();
 
-        fs::write(
-            builtin_dir.join("run-workflow/SKILL.md"),
-            "---\nname: run-workflow\ndescription: Built-in multi-agent workflow orchestrator.\n---\n",
-        )
-        .unwrap();
-        fs::write(
-            third_party_dir.join("story-studio/SKILL.md"),
-            "---\nname: story-studio\ndescription: 历史与真实人物故事的中文内容制作。\n---\n",
-        )
-        .unwrap();
-        fs::write(
-            third_party_dir.join("modern-web-guidance/SKILL.md"),
-            "---\nname: modern-web-guidance\ndescription: Modern web guidance.\n---\n",
-        )
-        .unwrap();
-        fs::write(
-            third_party_dir.join("gflow-cli/SKILL.md"),
-            "---\nname: gflow-cli\ndescription: Install with uv tool install gflow-cli (https://github.com/ffroliva/gflow-cli).\n---\n",
-        )
-        .unwrap();
+        write_skill_md(
+            &builtin_dir,
+            "run-workflow",
+            "run-workflow",
+            "Built-in multi-agent workflow orchestrator.",
+        );
+        write_skill_md(
+            &third_party_dir,
+            "story-studio",
+            "story-studio",
+            "历史与真实人物故事的中文内容制作。",
+        );
+        write_skill_md(
+            &third_party_dir,
+            "modern-web-guidance",
+            "modern-web-guidance",
+            "Modern web guidance.",
+        );
+        write_skill_md(
+            &third_party_dir,
+            "gflow-cli",
+            "gflow-cli",
+            "Install with uv tool install gflow-cli (https://github.com/ffroliva/gflow-cli).",
+        );
         fs::write(
             external_pkg.join("SKILL.md"),
             "---\nname: blender-core\ndescription: Foundation for Blender 5.x bpy workflows.\n---\n",
@@ -2072,11 +1656,12 @@ print(json.dumps({
                 .unwrap();
             std::os::unix::fs::symlink(&hyper_skill, third_party_dir.join("hyperframes")).unwrap();
         }
-        fs::write(
-            ws_dir.join("repo-helper/SKILL.md"),
-            "---\nname: repo-helper\ndescription: Project-specific test skill.\n---\n",
-        )
-        .unwrap();
+        write_skill_md(
+            &ws_dir,
+            "repo-helper",
+            "repo-helper",
+            "Project-specific test skill.",
+        );
 
         let entries = discover_categorized_skills_from_roots_with_locks(
             Some(&builtin_dir),
@@ -2112,8 +1697,10 @@ print(json.dumps({
             .entry("sess-1".into())
             .or_default()
             .insert(0, "自定义大纲一".into());
-        save_custom_outline_labels_to_path(&labels_path, &labels).unwrap();
-        let reloaded = load_custom_outline_labels_from_path(&labels_path);
+        OUTLINE_LABELS_STORE
+            .write_to_path(&labels_path, &labels)
+            .unwrap();
+        let reloaded = OUTLINE_LABELS_STORE.read_from_path(&labels_path);
         assert_eq!(
             reloaded
                 .get("sess-1")
@@ -2121,21 +1708,16 @@ print(json.dumps({
                 .map(String::as_str),
             Some("自定义大纲一")
         );
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn compact_checkpoint_prevents_retry_spam_and_renders_clean_transcript() {
-        use std::os::unix::fs::PermissionsExt;
-
-        // Helper predicates handle edge cases safely (including multi-byte UTF-8 and prefixes)
-        assert!(is_compact_slash_prompt("/compact"));
-        assert!(is_compact_slash_prompt("/compact 保留主题细节"));
-        assert!(is_compact_slash_prompt("  /COMPACT\n继续"));
-        assert!(!is_compact_slash_prompt("/compact-foo"));
-        assert!(!is_compact_slash_prompt("帮我说明/compact"));
-        assert!(!is_compact_slash_prompt("你好世界你好世界"));
+        for s in ["/compact", "/compact 保留主题细节", "  /COMPACT\n继续"] {
+            assert!(is_compact_slash_prompt(s));
+        }
+        for s in ["/compact-foo", "帮我说明/compact", "你好世界你好世界"] {
+            assert!(!is_compact_slash_prompt(s));
+        }
         assert_eq!(max_transient_attempts_for_prompt("/compact"), 1);
         assert_eq!(max_transient_attempts_for_prompt("/schedule"), 1);
         assert_eq!(
@@ -2147,30 +1729,21 @@ print(json.dumps({
             r#"{"event":"result","result":{"conversation_id":"","status":"SUCCESS","response":"","command":{"name":"compact","data":{}}}}"#,
         )
         .expect("compact result event parsed");
-        match ev_compact {
-            StreamJsonEvent::Result {
-                status_ok,
-                response,
-                ..
-            } => {
-                assert!(status_ok);
-                assert_eq!(response.as_deref(), Some(COMPACT_CHECKPOINT_DONE_REPLY));
-            }
-            _ => panic!("expected Result event"),
-        }
+        assert!(matches!(
+            ev_compact,
+            StreamJsonEvent::Result { status_ok: true, response: Some(ref r), .. }
+            if r == COMPACT_CHECKPOINT_DONE_REPLY
+        ));
 
-        let uniq = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base = std::env::temp_dir().join(format!("ratatui_compact_checkpoint_test_{uniq}"));
+        let base = temp_test_dir("rt");
         let ws = base.join("ws");
         fs::create_dir_all(&ws).unwrap();
 
-        let conv_ckpt = "conv-compact-ckpt";
-        let conv_early_eof = "conv-compact-early-eof";
-        let conv_auto_ckpt = "conv-normal-autockpt";
-
+        let (conv_ckpt, conv_early_eof, conv_auto_ckpt) = (
+            "conv-compact-ckpt",
+            "conv-compact-early-eof",
+            "conv-normal-autockpt",
+        );
         let prior = concat!(
             r#"{"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-17T09:00:00Z","content":"<USER_REQUEST>\nold ask\n</USER_REQUEST>"}"#,
             "\n",
@@ -2178,16 +1751,12 @@ print(json.dumps({
             "\n"
         );
         for cid in [conv_ckpt, conv_early_eof, conv_auto_ckpt] {
-            let log_dir = base.join("brain").join(cid).join(".system_generated/logs");
-            fs::create_dir_all(&log_dir).unwrap();
-            fs::write(log_dir.join("transcript.jsonl"), prior).unwrap();
+            write_brain_transcript(&base, cid, prior);
         }
 
         let inv_a = base.join("inv_a.txt");
         let inv_b = base.join("inv_b.txt");
         let inv_c = base.join("inv_c.txt");
-        let mock_bin = base.join("mock_agy_compact.py");
-
         let template = r##"#!/usr/bin/env python3
 import json, os, sys
 raw = sys.stdin.readline().strip()
@@ -2210,47 +1779,14 @@ def record_attempt(path):
 if prompt == "/compact":
     record_attempt("__INV_A__")
     with open(tpath("__CONV_CKPT__"), "a", encoding="utf-8") as tf:
-        tf.write(json.dumps({
-            "source": "USER_EXPLICIT",
-            "type": "USER_INPUT",
-            "status": "DONE",
-            "created_at": "2026-11-17T09:08:34Z",
-            "content": "<USER_REQUEST>\n/compact\n</USER_REQUEST>"
-        }) + "\n")
-        tf.write(json.dumps({
-            "source": "SYSTEM",
-            "type": "CHECKPOINT",
-            "status": "DONE",
-            "created_at": "2026-11-17T09:08:34Z",
-            "input_tokens": 268258,
-            "cache_read_tokens": 0,
-            "output_tokens": 4076,
-            "content": "# Resuming from a compaction\nsummary"
-        }) + "\n")
-    print(json.dumps({
-        "event": "result",
-        "result": {
-            "conversation_id": "__CONV_CKPT__",
-            "status": "ERROR",
-            "response": "",
-            "error": 'API error (attempt 2): request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": Post "https://oauth2.googleapis.com/token": EOF',
-            "finished_reason": "error"
-        }
-    }), flush=True)
+        tf.write(json.dumps({ "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-11-17T09:08:34Z", "content": "<USER_REQUEST>\n/compact\n</USER_REQUEST>" }) + "\n")
+        tf.write(json.dumps({ "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "created_at": "2026-11-17T09:08:34Z", "input_tokens": 268258, "cache_read_tokens": 0, "output_tokens": 4076, "content": "# Resuming from a compaction\nsummary" }) + "\n")
+    print(json.dumps({ "event": "result", "result": { "conversation_id": "__CONV_CKPT__", "status": "ERROR", "response": "", "error": 'API error (attempt 2): request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": Post "https://oauth2.googleapis.com/token": EOF', "finished_reason": "error" } }), flush=True)
     sys.exit(1)
 
 elif prompt.startswith("/compact "):
     record_attempt("__INV_B__")
-    print(json.dumps({
-        "event": "result",
-        "result": {
-            "conversation_id": "__CONV_EARLY__",
-            "status": "ERROR",
-            "response": "",
-            "error": 'Post "https://oauth2.googleapis.com/token": EOF',
-            "finished_reason": "error"
-        }
-    }), flush=True)
+    print(json.dumps({ "event": "result", "result": { "conversation_id": "__CONV_EARLY__", "status": "ERROR", "response": "", "error": 'Post "https://oauth2.googleapis.com/token": EOF', "finished_reason": "error" } }), flush=True)
     sys.exit(1)
 
 else:
@@ -2258,55 +1794,13 @@ else:
     tp = tpath("__CONV_AUTO__")
     if idx == 0:
         with open(tp, "a", encoding="utf-8") as tf:
-            tf.write(json.dumps({
-                "source": "USER_EXPLICIT",
-                "type": "USER_INPUT",
-                "status": "DONE",
-                "created_at": "2026-11-17T09:10:00Z",
-                "content": "<USER_REQUEST>\n" + prompt + "\n</USER_REQUEST>"
-            }) + "\n")
-            tf.write(json.dumps({
-                "source": "SYSTEM",
-                "type": "CHECKPOINT",
-                "status": "DONE",
-                "created_at": "2026-11-17T09:10:01Z",
-                "input_tokens": 120000,
-                "cache_read_tokens": 0,
-                "output_tokens": 3500,
-                "content": "# Resuming from automatic compaction"
-            }) + "\n")
-        print(json.dumps({
-            "event": "result",
-            "result": {
-                "conversation_id": "__CONV_AUTO__",
-                "status": "ERROR",
-                "response": "",
-                "error": 'Post "https://oauth2.googleapis.com/token": EOF',
-                "finished_reason": "error"
-            }
-        }), flush=True)
+            tf.write(json.dumps({ "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-11-17T09:10:00Z", "content": "<USER_REQUEST>\n" + prompt + "\n</USER_REQUEST>" }) + "\n")
+            tf.write(json.dumps({ "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "created_at": "2026-11-17T09:10:01Z", "input_tokens": 120000, "cache_read_tokens": 0, "output_tokens": 3500, "content": "# Resuming from automatic compaction" }) + "\n")
+        print(json.dumps({ "event": "result", "result": { "conversation_id": "__CONV_AUTO__", "status": "ERROR", "response": "", "error": 'Post "https://oauth2.googleapis.com/token": EOF', "finished_reason": "error" } }), flush=True)
         sys.exit(1)
     with open(tp, "a", encoding="utf-8") as tf:
-        tf.write(json.dumps({
-            "source": "MODEL",
-            "type": "PLANNER_RESPONSE",
-            "status": "DONE",
-            "created_at": "2026-11-17T09:10:05Z",
-            "input_tokens": 18000,
-            "cache_read_tokens": 0,
-            "output_tokens": 420,
-            "content": "排查结论已完成",
-            "tool_calls": []
-        }) + "\n")
-    print(json.dumps({
-        "event": "result",
-        "result": {
-            "conversation_id": "__CONV_AUTO__",
-            "status": "OK",
-            "response": "排查结论已完成",
-            "finished_reason": "stop"
-        }
-    }), flush=True)
+        tf.write(json.dumps({ "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-11-17T09:10:05Z", "input_tokens": 18000, "cache_read_tokens": 0, "output_tokens": 420, "content": "排查结论已完成", "tool_calls": [] }) + "\n")
+    print(json.dumps({ "event": "result", "result": { "conversation_id": "__CONV_AUTO__", "status": "OK", "response": "排查结论已完成", "finished_reason": "stop" } }), flush=True)
 "##;
         let script = template
             .replace("__BASE_DIR__", &base.to_string_lossy())
@@ -2316,37 +1810,28 @@ else:
             .replace("__CONV_CKPT__", conv_ckpt)
             .replace("__CONV_EARLY__", conv_early_eof)
             .replace("__CONV_AUTO__", conv_auto_ckpt);
-        fs::write(&mock_bin, script).unwrap();
-        let mut perms = fs::metadata(&mock_bin).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&mock_bin, perms).unwrap();
+        let mock_bin = write_exec_script(&base, "mock_agy_compact.py", &script);
 
         for cid in [conv_ckpt, conv_early_eof, conv_auto_ckpt] {
             evict_persistent_agy_worker(cid);
         }
-
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let child_slot: TurnChildSlot = Arc::new(Mutex::new(None));
         let ws_str = ws.to_string_lossy().into_owned();
 
-        // Scenario A: `/compact` writes CHECKPOINT DONE then hits oauth2 EOF -> succeeds in 1 attempt, no retry
-        let out_a = run_agy_turn_cancellable_in_dir(
-            AgyTurnRequest {
-                requested_session_id: conv_ckpt.into(),
-                workspace_dir: ws_str.clone(),
-                model_display: "Gemini 4 Hydrogen (High)".into(),
-                exec_mode: ExecutionMode::Plan,
-                prompt: "/compact".into(),
-                custom_title: None,
-                orchestrator_settings_json: None,
-            },
-            &mock_bin,
-            &[10, 10],
-            false,
-            Some(&base),
-            Arc::clone(&cancel_flag),
-            Arc::clone(&child_slot),
-        );
+        let run_c = |cid: &str, prompt: &str| {
+            run_turn_test(
+                agy_req(
+                    cid,
+                    &ws_str,
+                    "Gemini 4 Hydrogen (High)",
+                    ExecutionMode::Plan,
+                    prompt,
+                ),
+                &mock_bin,
+                &[10, 10],
+                Some(&base),
+            )
+        };
+        let out_a = run_c(conv_ckpt, "/compact");
         assert!(
             out_a.error_message.is_none(),
             "err_a: {:?}",
@@ -2356,78 +1841,23 @@ else:
             out_a.response_text.as_deref(),
             Some(COMPACT_CHECKPOINT_DONE_REPLY)
         );
-        assert_eq!(
-            fs::read_to_string(&inv_a).unwrap().lines().count(),
-            1,
-            "/compact after CHECKPOINT must execute only once"
-        );
+        assert_eq!(fs::read_to_string(&inv_a).unwrap().lines().count(), 1);
 
-        // Scenario B: `/compact <args>` hits EOF before CHECKPOINT -> still capped at 1 attempt (never replays 5x)
-        let out_b = run_agy_turn_cancellable_in_dir(
-            AgyTurnRequest {
-                requested_session_id: conv_early_eof.into(),
-                workspace_dir: ws_str.clone(),
-                model_display: "Gemini 4 Hydrogen (High)".into(),
-                exec_mode: ExecutionMode::Plan,
-                prompt: "/compact 保留主题细节".into(),
-                custom_title: None,
-                orchestrator_settings_json: None,
-            },
-            &mock_bin,
-            &[10, 10],
-            false,
-            Some(&base),
-            Arc::clone(&cancel_flag),
-            Arc::clone(&child_slot),
-        );
-        assert_eq!(
-            fs::read_to_string(&inv_b).unwrap().lines().count(),
-            1,
-            "/compact EOF before CHECKPOINT must NOT retry"
-        );
-        let err_b = out_b
-            .error_message
-            .expect("scenario B should surface friendly error");
-        assert!(err_b.contains("执行 1 次"), "err_b={err_b}");
+        let out_b = run_c(conv_early_eof, "/compact 保留主题细节");
+        assert_eq!(fs::read_to_string(&inv_b).unwrap().lines().count(), 1);
+        assert!(out_b.error_message.unwrap().contains("执行 1 次"));
 
-        // Scenario C: normal prompt hits mid-turn auto-compaction CHECKPOINT then EOF -> STILL retries and succeeds
-        let out_c = run_agy_turn_cancellable_in_dir(
-            AgyTurnRequest {
-                requested_session_id: conv_auto_ckpt.into(),
-                workspace_dir: ws_str.clone(),
-                model_display: "Gemini 4 Hydrogen (High)".into(),
-                exec_mode: ExecutionMode::Plan,
-                prompt: "帮我排查问题".into(),
-                custom_title: None,
-                orchestrator_settings_json: None,
-            },
-            &mock_bin,
-            &[10, 10],
-            false,
-            Some(&base),
-            cancel_flag,
-            child_slot,
-        );
+        let out_c = run_c(conv_auto_ckpt, "帮我排查问题");
         assert!(
             out_c.error_message.is_none(),
             "err_c: {:?}",
             out_c.error_message
         );
         assert_eq!(out_c.response_text.as_deref(), Some("排查结论已完成"));
-        assert_eq!(
-            fs::read_to_string(&inv_c).unwrap().lines().count(),
-            2,
-            "normal prompt with mid-turn auto CHECKPOINT must still retry"
-        );
+        assert_eq!(fs::read_to_string(&inv_c).unwrap().lines().count(), 2);
 
         // Scenario D: load_session_transcript_in_dir resolves `/compact` + CHECKPOINT DONE cleanly
-        let sess = SessionItem {
-            id: conv_ckpt.into(),
-            title: "Compact Test".into(),
-            preview: String::new(),
-            workspace: ws_str,
-            updated_at: "2026-11-17 17:08".into(),
-        };
+        let sess = rt_sess(conv_ckpt, "Compact Test", &ws_str, "2026-11-17 17:08");
         let tr = load_session_transcript_in_dir(Some(&base), &sess, "Gemini 4 Hydrogen (High)");
         assert!(
             !tr.is_turn_pending,
@@ -2448,65 +1878,38 @@ else:
         for cid in [conv_ckpt, conv_early_eof, conv_auto_ckpt] {
             evict_persistent_agy_worker(cid);
         }
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn fx_rates_parsing_caching_formatting_and_subagent_token_rollup_work() {
-        // 1. Parse open.er-api.com CNY JSON & format ¥100 amounts
-        let er_json = r#"{
-            "result": "success",
-            "base_code": "CNY",
-            "rates": {
-                "USD": 0.149718,
-                "JPY": 23.896499,
-                "AUD": 0.222178,
-                "TRY": 7.518797,
-                "ARS": 232.012795
-            }
-        }"#;
+        let er_json = r#"{"result":"success","base_code":"CNY","rates":{"USD":0.149718,"JPY":23.896499,"AUD":0.222178,"TRY":7.518797,"ARS":232.012795}}"#;
         let snap1 = parse_cny_fx_json(er_json, 1_794_873_751).expect("parse er-api JSON");
-        assert_eq!(format_cny_100_amount(snap1.usd), "14.97");
-        assert_eq!(format_cny_100_amount(snap1.jpy), "2,390");
-        assert_eq!(format_cny_100_amount(snap1.aud), "22.22");
-        assert_eq!(format_cny_100_amount(snap1.try_rate), "751.9");
-        assert_eq!(format_cny_100_amount(snap1.ars), "23,201");
-        assert_eq!(format_cny_100_amount(0.0), "--");
-        assert_eq!(format_foreign_100_to_cny(snap1.usd), "¥667.9");
-        assert_eq!(format_foreign_100_to_cny(snap1.jpy), "¥4.18");
-        assert_eq!(format_foreign_100_to_cny(snap1.aud), "¥450.1");
-        assert_eq!(format_foreign_100_to_cny(snap1.try_rate), "¥13.30");
-        assert_eq!(format_foreign_100_to_cny(snap1.ars), "¥0.431");
-        assert_eq!(format_foreign_100_to_cny(0.0), "--");
+        for (rate, cny100, f100) in [
+            (snap1.usd, "14.97", "¥667.9"),
+            (snap1.jpy, "2,390", "¥4.18"),
+            (snap1.aud, "22.22", "¥450.1"),
+            (snap1.try_rate, "751.9", "¥13.30"),
+            (snap1.ars, "23,201", "¥0.431"),
+            (0.0, "--", "--"),
+        ] {
+            assert_eq!(format_cny_100_amount(rate), cny100);
+            assert_eq!(format_foreign_100_to_cny(rate), f100);
+        }
 
         // 2. Parse jsdelivr fawazahmed0 currency-api fallback JSON
-        let jsdelivr_json = r#"{
-            "date": "2026-11-17",
-            "cny": {
-                "usd": 0.15,
-                "jpy": 24.0,
-                "aud": 0.22,
-                "try": 7.5,
-                "ars": 231.5
-            }
-        }"#;
+        let jsdelivr_json = r#"{"date":"2026-11-17","cny":{"usd":0.15,"jpy":24.0,"aud":0.22,"try":7.5,"ars":231.5}}"#;
         let snap2 = parse_cny_fx_json(jsdelivr_json, 1_794_900_000).expect("parse jsdelivr JSON");
         assert_eq!(format_cny_100_amount(snap2.usd), "15.00");
         assert_eq!(format_cny_100_amount(snap2.jpy), "2,400");
         assert!(parse_cny_fx_json(r#"{"rates":{"USD":0.0}}"#, 10).is_none());
 
         // 3. Cache roundtrip + subagent token rollup into parent session
-        let uniq = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base = std::env::temp_dir().join(format!("ratatui_fx_and_rollup_test_{uniq}"));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-
+        let base = temp_test_dir("rt");
         let cache_file = base.join("ratatui_fx_cache.json");
-        save_fx_rates_cache_to_path(&cache_file, &snap1).unwrap();
-        let loaded = load_fx_rates_cache_from_path(&cache_file).expect("load fx cache");
+        FX_CACHE_STORE.write_to_path(&cache_file, &snap1).unwrap();
+        let loaded = FX_CACHE_STORE
+            .read_from_path(&cache_file)
+            .expect("load fx cache");
         assert_eq!(loaded, snap1);
 
         let db_path = base.join("conversation_summaries.db");
@@ -2514,42 +1917,29 @@ else:
             let conn = create_test_summaries_db(&db_path);
             insert_test_summary_row(&conn, "parent-main", "主会话", "file:///tmp/ws", "");
             conn.execute(
-                "INSERT INTO conversation_summaries (
-                    conversation_id, title, preview, step_count,
-                    last_modified_time, workspace_uris, status, source,
-                    project_id, agent_name, parent_conversation_id, nesting_depth
-                 ) VALUES (
-                    'subagent-img', '', '', 6,
-                    '2026-11-17T10:00:00Z', '[\"file:///tmp/ws\"]', 'DONE', '',
-                    '', 'image-generator', 'parent-main', 1
-                 )",
+                "INSERT INTO conversation_summaries (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth) VALUES ('subagent-img', '', '', 6, '2026-11-17T10:00:00Z', '[\"file:///tmp/ws\"]', 'DONE', '', '', 'image-generator', 'parent-main', 1)",
                 [],
             )
             .unwrap();
         }
 
-        let p_logs = base.join("brain/parent-main/.system_generated/logs");
-        let c_logs = base.join("brain/subagent-img/.system_generated/logs");
-        fs::create_dir_all(&p_logs).unwrap();
-        fs::create_dir_all(&c_logs).unwrap();
-        fs::write(
-            p_logs.join("transcript.jsonl"),
+        write_brain_transcript(
+            &base,
+            "parent-main",
             r#"{"created_at":"2026-11-16T08:00:00Z","input_tokens":10000,"cache_read_tokens":80000,"output_tokens":2000}"#,
-        )
-        .unwrap();
-        fs::write(
-            c_logs.join("transcript.jsonl"),
+        );
+        write_brain_transcript(
+            &base,
+            "subagent-img",
             r#"{"created_at":"2026-11-17T08:00:00Z","input_tokens":5000,"cache_read_tokens":30000,"output_tokens":1000}"#,
-        )
-        .unwrap();
+        );
 
-        let sessions = vec![SessionItem {
-            id: "parent-main".into(),
-            title: "主会话".into(),
-            preview: String::new(),
-            workspace: "/tmp/ws".into(),
-            updated_at: "2026-11-17 10:00:00".into(),
-        }];
+        let sessions = vec![rt_sess(
+            "parent-main",
+            "主会话",
+            "/tmp/ws",
+            "2026-11-17 10:00:00",
+        )];
         let summary = collect_token_usage_summary_in_dir(
             &base,
             &sessions,
@@ -2564,18 +1954,11 @@ else:
         assert_eq!(summary.per_session[0].session_id, "parent-main");
         assert_eq!(summary.per_session[0].totals.total(), 128_000);
         assert_eq!(summary.current_session.total(), 128_000);
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn live_turn_activity_extracts_cli_checklist_tool_steps_results_and_subagents() {
-        let uniq = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base = std::env::temp_dir().join(format!("ratatui_live_steps_test_{uniq}"));
-        let _ = fs::remove_dir_all(&base);
+        let base = temp_test_dir("rt");
         let sid = "sess-main-live";
         let logs = base.join("brain").join(sid).join(".system_generated/logs");
         fs::create_dir_all(&logs).unwrap();
@@ -2599,15 +1982,7 @@ else:
             let conn = create_test_summaries_db(&db_path);
             insert_test_summary_row(&conn, sid, "主工作会话", "file:///tmp/ws", "");
             conn.execute(
-                "INSERT INTO conversation_summaries (
-                    conversation_id, title, preview, step_count,
-                    last_modified_time, workspace_uris, status, source,
-                    project_id, agent_name, parent_conversation_id, nesting_depth
-                 ) VALUES (
-                    'sub-research', '', '', 7,
-                    '2026-11-17T18:30:00Z', '[\"file:///tmp/ws\"]', 'DONE', '',
-                    '', 'research', ?1, 1
-                 )",
+                "INSERT INTO conversation_summaries (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth) VALUES ('sub-research', '', '', 7, '2026-11-17T18:30:00Z', '[\"file:///tmp/ws\"]', 'DONE', '', '', 'research', ?1, 1)",
                 params![sid],
             )
             .unwrap();
@@ -2629,26 +2004,41 @@ else:
         assert_eq!(act.checklist[2].state, LiveStepState::Pending);
 
         assert_eq!(act.tool_steps.len(), 5);
-        assert_eq!(act.tool_steps[0].tool_label, "Read");
-        assert_eq!(act.tool_steps[0].detail, "src/ui.rs (L2610-L2735)");
-        assert_eq!(act.tool_steps[0].state, LiveStepState::Done);
-
-        assert_eq!(act.tool_steps[1].tool_label, "Edit");
-        assert_eq!(act.tool_steps[1].detail, "src/app.rs");
-        assert_eq!(act.tool_steps[1].result_note.as_deref(), Some("已替换"));
-
-        assert_eq!(act.tool_steps[2].tool_label, "Bash");
-        assert_eq!(act.tool_steps[2].detail, "Run unit tests");
-        assert_eq!(act.tool_steps[2].state, LiveStepState::Done);
-        assert_eq!(act.tool_steps[2].result_note.as_deref(), Some("exit 0"));
-
-        assert_eq!(act.tool_steps[3].tool_label, "Bash");
-        assert_eq!(act.tool_steps[3].state, LiveStepState::Failed);
-        assert_eq!(act.tool_steps[3].result_note.as_deref(), Some("exit 101"));
-
-        assert_eq!(act.tool_steps[4].tool_label, "Bash");
-        assert_eq!(act.tool_steps[4].state, LiveStepState::Running);
-        assert_eq!(act.tool_steps[4].result_note.as_deref(), Some("后台运行中"));
+        for (idx, lbl, detail, state, note) in [
+            (
+                0,
+                "Read",
+                Some("src/ui.rs (L2610-L2735)"),
+                LiveStepState::Done,
+                None,
+            ),
+            (
+                1,
+                "Edit",
+                Some("src/app.rs"),
+                LiveStepState::Done,
+                Some("已替换"),
+            ),
+            (
+                2,
+                "Bash",
+                Some("Run unit tests"),
+                LiveStepState::Done,
+                Some("exit 0"),
+            ),
+            (3, "Bash", None, LiveStepState::Failed, Some("exit 101")),
+            (4, "Bash", None, LiveStepState::Running, Some("后台运行中")),
+        ] {
+            let step = &act.tool_steps[idx];
+            assert_eq!(step.tool_label, lbl);
+            if let Some(d) = detail {
+                assert_eq!(step.detail, d);
+            }
+            assert_eq!(step.state, state);
+            if note.is_some() {
+                assert_eq!(step.result_note.as_deref(), note);
+            }
+        }
 
         assert!(act.latest_thinking.contains("排版") || act.latest_thinking.contains("ui.rs"));
         assert_eq!(act.latest_commentary, "正在核查等待区渲染代码。");
@@ -2667,8 +2057,6 @@ else:
             resolve_companion_agent_identity_in_dir(&agents_dir),
             ("xiao-kui".to_string(), "小葵".to_string())
         );
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -2714,17 +2102,10 @@ else:
 
     #[test]
     fn mock_agy_version_and_update_pipeline_refreshes_version_and_models() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let base =
-            std::env::temp_dir().join(format!("antigravity_mock_update_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-
+        let base = temp_test_dir("rt");
         let ver_file = base.join("version.txt");
         fs::write(&ver_file, "1.5.12\n").unwrap();
 
-        let mock_bin = base.join("agy");
         let script = r#"#!/usr/bin/env python3
 import json, pathlib, sys
 ver_file = pathlib.Path(__file__).parent / "version.txt"
@@ -2752,10 +2133,7 @@ else:
     sys.stderr.write(f"unexpected args: {args}\n")
     sys.exit(2)
 "#;
-        fs::write(&mock_bin, script).unwrap();
-        let mut perms = fs::metadata(&mock_bin).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&mock_bin, perms).unwrap();
+        let mock_bin = write_exec_script(&base, "agy", script);
 
         assert_eq!(
             detect_agy_version_with_bin(&mock_bin).as_deref(),
@@ -2778,45 +2156,15 @@ else:
                 .contains("Updated agy 1.5.12 -> 1.5.13")
         );
         assert!(!outcome.detail_message.contains('\x1b'));
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn recovers_zero_step_transcript_session_and_persists_created_sessions() {
-        let base = std::env::temp_dir().join(format!(
-            "antigravity_recover_zero_step_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-
+        let base = temp_test_dir("rt");
         let db_path = base.join("conversation_summaries.db");
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
-            "CREATE TABLE conversation_summaries (
-                conversation_id text,
-                title text NOT NULL DEFAULT '',
-                preview text NOT NULL DEFAULT '',
-                step_count integer NOT NULL DEFAULT 0,
-                last_modified_time datetime NOT NULL,
-                workspace_uris text NOT NULL,
-                status text NOT NULL DEFAULT '',
-                source text NOT NULL DEFAULT '',
-                project_id text NOT NULL DEFAULT '',
-                agent_name text NOT NULL DEFAULT '',
-                parent_conversation_id text NOT NULL DEFAULT '',
-                nesting_depth integer NOT NULL DEFAULT 0,
-                battle_id text NOT NULL DEFAULT '',
-                winning_conversation_id text NOT NULL DEFAULT '',
-                not_fully_idle numeric NOT NULL DEFAULT false,
-                killed numeric NOT NULL DEFAULT false,
-                last_user_input_time datetime NOT NULL,
-                last_user_input_step_index integer NOT NULL DEFAULT -1,
-                app_data_dir text NOT NULL DEFAULT '',
-                group_id text NOT NULL DEFAULT '',
-                PRIMARY KEY (conversation_id)
-            );",
+            "CREATE TABLE conversation_summaries (conversation_id text, title text NOT NULL DEFAULT '', preview text NOT NULL DEFAULT '', step_count integer NOT NULL DEFAULT 0, last_modified_time datetime NOT NULL, workspace_uris text NOT NULL, status text NOT NULL DEFAULT '', source text NOT NULL DEFAULT '', project_id text NOT NULL DEFAULT '', agent_name text NOT NULL DEFAULT '', parent_conversation_id text NOT NULL DEFAULT '', nesting_depth integer NOT NULL DEFAULT 0, battle_id text NOT NULL DEFAULT '', winning_conversation_id text NOT NULL DEFAULT '', not_fully_idle numeric NOT NULL DEFAULT false, killed numeric NOT NULL DEFAULT false, last_user_input_time datetime NOT NULL, last_user_input_step_index integer NOT NULL DEFAULT -1, app_data_dir text NOT NULL DEFAULT '', group_id text NOT NULL DEFAULT '', PRIMARY KEY (conversation_id));",
         )
         .unwrap();
 
@@ -2837,19 +2185,12 @@ else:
         .unwrap();
         drop(conn);
 
-        // Put non-empty transcript on disk + custom title `"示例"` for the zeroed row
-        let tx_dir = base
-            .join("brain")
-            .join(sid_vanished)
-            .join(".system_generated/logs");
-        fs::create_dir_all(&tx_dir).unwrap();
-        fs::write(
-            tx_dir.join("transcript.jsonl"),
+        write_brain_transcript(
+            &base,
+            sid_vanished,
             "{\"type\":\"USER_INPUT\",\"created_at\":\"2026-11-20T10:34:58Z\"}\n{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-11-20T10:46:51Z\"}\n",
-        )
-        .unwrap();
-        let mut custom = BTreeMap::new();
-        custom.insert(sid_vanished.to_string(), "示例".to_string());
+        );
+        let custom = BTreeMap::from([(sid_vanished.to_string(), "示例".to_string())]);
         save_custom_session_titles_in_dir(&base, &custom).unwrap();
 
         // Also test creating a new session, then externally deleting its SQLite row before first message
@@ -2899,8 +2240,6 @@ else:
         let after_del = load_sessions_from_db_with_repairs(&db_path, false).unwrap();
         assert_eq!(after_del.len(), 1);
         assert_eq!(after_del[0].id, sid_vanished);
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -2931,13 +2270,12 @@ font=LXGW WenKai,10,-1,5,50,0,0,0,0,0
 
         let agy_bin = Path::new("/usr/local/bin/agy");
         let resume_args = vec!["--conversation".to_string(), "cid-9".to_string()];
-
         let (k_bin, k_args) =
             default_terminal_command_spec("konsole", "/tmp/ws", agy_bin, &resume_args);
         assert_eq!(k_bin, "konsole");
         assert_eq!(
             k_args,
-            vec![
+            [
                 "--workdir",
                 "/tmp/ws",
                 "-e",
@@ -2946,12 +2284,11 @@ font=LXGW WenKai,10,-1,5,50,0,0,0,0,0
                 "cid-9"
             ]
         );
-
         let (_, a_args) =
             default_terminal_command_spec("/usr/bin/alacritty", "/tmp/ws", agy_bin, &resume_args);
         assert_eq!(
             a_args,
-            vec![
+            [
                 "--working-directory",
                 "/tmp/ws",
                 "-e",
@@ -2960,13 +2297,9 @@ font=LXGW WenKai,10,-1,5,50,0,0,0,0,0
                 "cid-9"
             ]
         );
-
         let (_, xdg_args) =
             default_terminal_command_spec("xdg-terminal-exec", "/tmp/ws", agy_bin, &resume_args);
-        assert_eq!(
-            xdg_args,
-            vec!["/usr/local/bin/agy", "--conversation", "cid-9"]
-        );
+        assert_eq!(xdg_args, ["/usr/local/bin/agy", "--conversation", "cid-9"]);
 
         // Logged-in account parsing & recent log fallback
         let log_sample = "\
@@ -2979,14 +2312,7 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
         );
         assert_eq!(parse_logged_in_account_from_log("no auth info here"), None);
 
-        let base = std::env::temp_dir().join(format!(
-            "ratatui_anticli_account_detect_{}_{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let base = temp_test_dir("rt");
         let log_dir = base.join("log");
         fs::create_dir_all(&log_dir).unwrap();
         fs::write(base.join("cli.log"), "version check without auth\n").unwrap();
@@ -3007,14 +2333,16 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
             r#"{"model":"Orchestrator (Neon)","uiTheme":"light"}"#,
         )
         .unwrap();
-        let initial_orch = load_orchestrator_config_from_path(&settings_path);
+        let initial_orch = ORCHESTRATOR_STORE.read_from_path(&settings_path);
         assert_eq!(initial_orch.planner, "Gemini 4 Neon (High)");
         let custom_orch = OrchestratorConfig {
             planner: "Gemini 4 Neon (XHigh)".into(),
             executor: "Gemini 3.8 Flash (Medium)".into(),
         };
-        save_orchestrator_config_to_path(&settings_path, &custom_orch).unwrap();
-        let loaded_orch = load_orchestrator_config_from_path(&settings_path);
+        ORCHESTRATOR_STORE
+            .write_to_path(&settings_path, &custom_orch)
+            .unwrap();
+        let loaded_orch = ORCHESTRATOR_STORE.read_from_path(&settings_path);
         assert_eq!(loaded_orch, custom_orch);
         let raw_saved = fs::read_to_string(&settings_path).unwrap();
         assert!(raw_saved.contains("\"uiTheme\": \"light\""));
@@ -3036,60 +2364,60 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
         let human_p2 = ensure_human_profile_in_dir(&cfg_dir).unwrap();
         assert_eq!(fs::read_to_string(&human_p2).unwrap(), "# Custom Profile\n");
 
-        // Collapsed workspaces persistence round-trip
+        // Collapsed workspaces & archived session IDs persistence round-trip
         let collapsed_p = base.join("ratatui_collapsed_workspaces.json");
-        assert!(read_collapsed_workspaces_from_path(&collapsed_p).is_empty());
-        let mut collapsed_set = HashSet::new();
-        collapsed_set.insert("/mnt/mydata/Antigravity".to_string());
-        collapsed_set.insert("/workspace/示例项目".to_string());
-        write_collapsed_workspaces_to_path(&collapsed_p, &collapsed_set).unwrap();
-        let reloaded_collapsed = read_collapsed_workspaces_from_path(&collapsed_p);
-        assert_eq!(reloaded_collapsed, collapsed_set);
-
-        // Archived session IDs persistence round-trip
-        let archived_p = base.join("ratatui_archived_sessions.json");
-        assert!(read_archived_session_ids_from_path(&archived_p).is_empty());
-        let mut archived_set = HashSet::new();
-        archived_set.insert("sess-arch-1".to_string());
-        archived_set.insert("sess-arch-2".to_string());
-        write_archived_session_ids_to_path(&archived_p, &archived_set).unwrap();
+        assert!(
+            COLLAPSED_WORKSPACES_STORE
+                .read_from_path(&collapsed_p)
+                .is_empty()
+        );
+        let collapsed_set = HashSet::from([
+            "/mnt/mydata/Antigravity".to_string(),
+            "/workspace/示例项目".to_string(),
+        ]);
+        COLLAPSED_WORKSPACES_STORE
+            .write_to_path(&collapsed_p, &collapsed_set)
+            .unwrap();
         assert_eq!(
-            read_archived_session_ids_from_path(&archived_p),
+            COLLAPSED_WORKSPACES_STORE.read_from_path(&collapsed_p),
+            collapsed_set
+        );
+
+        let archived_p = base.join("ratatui_archived_sessions.json");
+        assert!(
+            ARCHIVE_STORE_FILE
+                .read_from_path(&archived_p)
+                .archived_ids
+                .is_empty()
+        );
+        let archived_set = HashSet::from(["sess-arch-1".to_string(), "sess-arch-2".to_string()]);
+        PINNED_SESSIONS_STORE
+            .write_to_path(&archived_p, &archived_set)
+            .unwrap();
+        let mut store = ARCHIVE_STORE_FILE.read_from_path(&archived_p);
+        assert_eq!(
+            store.archived_ids.iter().cloned().collect::<HashSet<_>>(),
             archived_set
         );
-
-        // ArchiveStore virtual folders + legacy array migration + normalization
-        let mut store = read_archive_store_from_path(&archived_p);
-        assert_eq!(store.archived_ids.len(), 2);
-        assert!(store.folders.is_empty());
-        assert!(store.session_folders.is_empty());
+        assert!(store.folders.is_empty() && store.session_folders.is_empty());
 
         store.folders = vec![
-            "  工作归档  ".to_string(),
-            "".to_string(),
-            "工作归档".to_string(),
-            "学习笔记".to_string(),
+            "  工作归档  ".into(),
+            "".into(),
+            "工作归档".into(),
+            "学习笔记".into(),
         ];
-        store
-            .session_folders
-            .insert("sess-arch-1".to_string(), "工作归档".to_string());
-        store
-            .session_folders
-            .insert("sess-stale".to_string(), "工作归档".to_string());
-        store
-            .session_folders
-            .insert("sess-arch-2".to_string(), "隐式新建".to_string());
-        write_archive_store_to_path(&archived_p, &store).unwrap();
+        store.session_folders = BTreeMap::from([
+            ("sess-arch-1".into(), "工作归档".into()),
+            ("sess-stale".into(), "工作归档".into()),
+            ("sess-arch-2".into(), "隐式新建".into()),
+        ]);
+        ARCHIVE_STORE_FILE
+            .write_to_path(&archived_p, &store)
+            .unwrap();
 
-        let reloaded_store = read_archive_store_from_path(&archived_p);
-        assert_eq!(
-            reloaded_store.folders,
-            vec![
-                "工作归档".to_string(),
-                "学习笔记".to_string(),
-                "隐式新建".to_string()
-            ]
-        );
+        let reloaded_store = ARCHIVE_STORE_FILE.read_from_path(&archived_p);
+        assert_eq!(reloaded_store.folders, ["工作归档", "学习笔记", "隐式新建"]);
         assert_eq!(
             reloaded_store
                 .session_folders
@@ -3106,58 +2434,38 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
         );
         assert!(!reloaded_store.session_folders.contains_key("sess-stale"));
         assert_eq!(
-            read_archived_session_ids_from_path(&archived_p),
+            reloaded_store
+                .archived_ids
+                .into_iter()
+                .collect::<HashSet<_>>(),
             archived_set
         );
 
-        // Per-session model map persistence & raw slug resolution
         let sm_p = base.join("ratatui_session_models.json");
-        assert!(read_session_models_from_path(&sm_p).is_empty());
-        let mut sm_map = HashMap::new();
-        sm_map.insert("sess-orch".to_string(), "Orchestrator (Neon)".to_string());
-        sm_map.insert("sess-neon".to_string(), "Gemini 4 Neon (High)".to_string());
-        write_session_models_to_path(&sm_p, &sm_map).unwrap();
-        assert_eq!(read_session_models_from_path(&sm_p), sm_map);
-        assert_eq!(
-            resolve_model_slug_to_display("gemini-pro-orchestrator-neon").as_deref(),
-            Some("Orchestrator (Neon)")
-        );
-        assert_eq!(
-            resolve_model_slug_to_display("gemini-4-neon-high").as_deref(),
-            Some("Gemini 4 Neon (High)")
-        );
-        assert_eq!(
-            resolve_model_slug_to_display("gemini-flash-worker-agy"),
-            None
-        );
-
-        let _ = fs::remove_dir_all(&base);
+        assert!(SESSION_MODELS_STORE.read_from_path(&sm_p).is_empty());
+        let sm_map = HashMap::from([
+            ("sess-orch".to_string(), "Orchestrator (Neon)".to_string()),
+            ("sess-neon".to_string(), "Gemini 4 Neon (High)".to_string()),
+        ]);
+        SESSION_MODELS_STORE.write_to_path(&sm_p, &sm_map).unwrap();
+        assert_eq!(SESSION_MODELS_STORE.read_from_path(&sm_p), sm_map);
+        for (slug, disp) in [
+            ("gemini-pro-orchestrator-neon", Some("Orchestrator (Neon)")),
+            ("gemini-4-neon-high", Some("Gemini 4 Neon (High)")),
+            ("gemini-flash-worker-agy", None),
+        ] {
+            assert_eq!(resolve_model_slug_to_display(slug).as_deref(), disp);
+        }
     }
 
     #[test]
     fn btw_side_question_uses_skip_permissions_plan_mode_retries_transient_eof_and_ignores_stderr_warnings()
      {
-        use std::os::unix::fs::PermissionsExt;
-
-        let uniq = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base = std::env::temp_dir().join(format!("ratatui_btw_test_{uniq}"));
-        let _ = fs::remove_dir_all(&base);
+        let base = temp_test_dir("rt");
         let btw_ws = base.join("btw_ws");
         let add_dir_ws = base.join("project_ws");
         fs::create_dir_all(&btw_ws).unwrap();
         fs::create_dir_all(&add_dir_ws).unwrap();
-
-        let make_exec = |name: &str, body: &str| {
-            let p = base.join(name);
-            fs::write(&p, body).unwrap();
-            let mut perms = fs::metadata(&p).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&p, perms).unwrap();
-            p
-        };
 
         // 1 & 2. Verify CLI flags (has --dangerously-skip-permissions + --mode plan, no --disable-slash-commands)
         //        and normal JSON `result` response succeeds.
@@ -3166,122 +2474,71 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
             "#!/usr/bin/env python3\nimport json, sys\nwith open({argv_log:?}, 'w') as f:\n    json.dump(sys.argv[1:], f)\nprint(json.dumps({{'event':'init','conversation_id':'btw-temp-1'}}))\nprint(json.dumps({{'event':'result','conversation_id':'btw-temp-1','result':{{'status':'SUCCESS','response':'已只读确认。'}}}}))\n",
             argv_log = argv_log.to_string_lossy()
         );
-        let ok_bin = make_exec("mock_btw_ok.py", &ok_script);
+        let ok_bin = write_exec_script(&base, "mock_btw_ok.py", &ok_script);
         let req = BtwRequest {
             workspace_dir: add_dir_ws.to_string_lossy().into_owned(),
             model_display: "Gemini 4 Neon (High)".into(),
             orchestrator_settings_json: None,
             prompt: "当前逻辑安全吗？".into(),
         };
-        let cancel = Arc::new(AtomicBool::new(false));
-        let slot: TurnChildSlot = Arc::new(Mutex::new(None));
-        let out_ok = run_btw_side_question_with_options(
-            req.clone(),
-            &ok_bin,
-            &btw_ws,
-            &[10],
-            false,
-            cancel,
-            slot,
-        );
+        let run_btw = |bin: &Path, delays: &[u64]| {
+            run_btw_side_question_with_options(
+                req.clone(),
+                bin,
+                &btw_ws,
+                delays,
+                false,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(Mutex::new(None)),
+            )
+        };
+        let out_ok = run_btw(&ok_bin, &[10]);
         assert_eq!(out_ok.response_text.as_deref(), Some("已只读确认。"));
         assert!(out_ok.error_message.is_none(), "{:?}", out_ok.error_message);
 
         let argv: Vec<String> =
             serde_json::from_str(&fs::read_to_string(&argv_log).unwrap()).unwrap();
-        assert!(
-            argv.contains(&"--dangerously-skip-permissions".to_string()),
-            "argv={argv:?}"
-        );
-        assert!(
-            argv.windows(2).any(|w| w == ["--mode", "plan"]),
-            "expected --mode plan in argv={argv:?}"
-        );
-        assert!(
-            argv.windows(2)
-                .any(|w| w == ["--output-format", "stream-json"]),
-            "expected --output-format stream-json in argv={argv:?}"
-        );
-        assert!(
-            argv.windows(2)
-                .any(|w| w == ["--add-dir", add_dir_ws.to_string_lossy().as_ref()]),
-            "expected --add-dir in argv={argv:?}"
-        );
-        assert!(
-            argv.windows(2)
-                .any(|w| w == ["--model", "gemini-4-neon-high"]),
-            "expected --model in argv={argv:?}"
-        );
-        assert!(
-            argv.iter().any(|a| a == "-p=当前逻辑安全吗？"),
-            "expected tight -p= prompt in argv={argv:?}"
-        );
-        assert!(
-            !argv.contains(&"--disable-slash-commands".to_string()),
-            "must NOT pass --disable-slash-commands in argv={argv:?}"
-        );
+        assert!(argv.contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(!argv.contains(&"--disable-slash-commands".to_string()));
+        assert!(argv.iter().any(|a| a == "-p=当前逻辑安全吗？"));
+        let add_dir_s = add_dir_ws.to_string_lossy();
+        for pair in [
+            ["--mode", "plan"],
+            ["--output-format", "stream-json"],
+            ["--add-dir", add_dir_s.as_ref()],
+            ["--model", "gemini-4-neon-high"],
+        ] {
+            assert!(
+                argv.windows(2).any(|w| w == pair),
+                "missing {pair:?} in {argv:?}"
+            );
+        }
 
-        // 3. Transient EOF on attempt 1 automatically retries attempt 2 and succeeds.
         let count_file = base.join("retry_count.txt");
         let retry_script = format!(
             "#!/usr/bin/env python3\nimport json, pathlib, sys\np = pathlib.Path({count_file:?})\nn = int(p.read_text()) + 1 if p.exists() else 1\np.write_text(str(n))\nif n == 1:\n    sys.stderr.write('stream failed: EOF\\n')\n    sys.exit(1)\nprint(json.dumps({{'event':'result','conversation_id':'btw-temp-2','result':{{'status':'SUCCESS','response':'重试后回答成功'}}}}))\n",
             count_file = count_file.to_string_lossy()
         );
-        let retry_bin = make_exec("mock_btw_retry.py", &retry_script);
-        let out_retry = run_btw_side_question_with_options(
-            req.clone(),
-            &retry_bin,
-            &btw_ws,
-            &[10],
-            false,
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(Mutex::new(None)),
-        );
+        let retry_bin = write_exec_script(&base, "mock_btw_retry.py", &retry_script);
+        let out_retry = run_btw(&retry_bin, &[10]);
         assert_eq!(out_retry.response_text.as_deref(), Some("重试后回答成功"));
-        assert!(
-            out_retry.error_message.is_none(),
-            "{:?}",
-            out_retry.error_message
-        );
+        assert!(out_retry.error_message.is_none());
         assert_eq!(fs::read_to_string(&count_file).unwrap().trim(), "2");
 
-        // 4. Non-JSON failure with only `warning:` on stderr falls back to exit-code error rather than warning noise.
         let warn_script = "#!/usr/bin/env python3\nimport sys\nsys.stderr.write('warning: --mode plan has no effect while slash command expansion is disabled.\\n')\nsys.exit(2)\n";
-        let warn_bin = make_exec("mock_btw_warn_only.py", warn_script);
-        let out_warn = run_btw_side_question_with_options(
-            req,
-            &warn_bin,
-            &btw_ws,
-            &[],
-            false,
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(Mutex::new(None)),
-        );
+        let warn_bin = write_exec_script(&base, "mock_btw_warn_only.py", warn_script);
+        let out_warn = run_btw(&warn_bin, &[]);
         assert!(out_warn.response_text.is_none());
-        let err_msg = out_warn
-            .error_message
-            .expect("expected fallback error message");
+        let err_msg = out_warn.error_message.expect("fallback error message");
         assert!(
-            err_msg.contains("`/btw` 未返回回答（退出码 Some(2)）"),
-            "err={err_msg}"
+            err_msg.contains("`/btw` 未返回回答（退出码 Some(2)）")
+                && !err_msg.contains("warning:")
         );
-        assert!(!err_msg.contains("warning:"), "err={err_msg}");
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn ask_question_hook_registration_and_unix_socket_bridge_work() {
-        let base = std::env::temp_dir().join(format!(
-            "rt_ask_{:x}_{:x}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| (d.as_nanos() & 0xffff_ffff) as u32)
-                .unwrap_or(0)
-        ));
-        fs::create_dir_all(&base).unwrap();
-
+        let base = temp_test_dir("rt");
         // 1. ensure_ask_question_hook_in_path preserves existing hook keys & is idempotent
         let hooks_p = base.join("hooks.json");
         fs::write(&hooks_p, "{\n  \"existing-user-hook\": {\"Stop\": []}\n}\n").unwrap();
@@ -3298,20 +2555,7 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
         assert_eq!(cmd_val, format!("{} --ask-hook-bridge", fake_exe.display()));
 
         // 2. Without RATATUI_ANTICLI_ASK_SOCK, bridge passes through with `allow` immediately
-        let hook_stdin = serde_json::json!({
-            "hookEventName": "PreToolUse",
-            "conversationId": "conv-ask-1",
-            "toolCall": {
-                "id": "call_123",
-                "name": "ask_question",
-                "args": {
-                    "questions": [
-                        {"question": "Pick DB", "options": ["SQLite", "Postgres"], "is_multi_select": false}
-                    ]
-                }
-            }
-        })
-        .to_string();
+        let hook_stdin = r#"{"hookEventName":"PreToolUse","conversationId":"conv-ask-1","toolCall":{"id":"call_123","name":"ask_question","args":{"questions":[{"question":"Pick DB","options":["SQLite","Postgres"],"is_multi_select":false}]}}}"#.to_string();
         assert_eq!(
             run_ask_hook_bridge_with_sock(&hook_stdin, None, Some("sess-ui-1")),
             "{\"decision\":\"allow\"}"
@@ -3364,28 +2608,20 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
 
         drop(server);
         assert!(!sock_verify.exists());
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn reap_expired_persistent_agy_workers_evicts_stale_and_keeps_fresh() {
-        use std::os::unix::fs::PermissionsExt;
-
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| (d.as_nanos() & 0xffff_ffff) as u32)
             .unwrap_or(0);
-        let base =
-            std::env::temp_dir().join(format!("rt_reap_pool_{:x}_{:x}", std::process::id(), nonce));
+        let base = temp_test_dir("rt");
         let ws = base.join("ws");
         fs::create_dir_all(&ws).unwrap();
 
-        let mock_bin = base.join("mock_warm_agy.py");
         let script = "#!/usr/bin/env python3\nimport sys\nfor _ in sys.stdin:\n    pass\n";
-        fs::write(&mock_bin, script).unwrap();
-        let mut perms = fs::metadata(&mock_bin).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&mock_bin, perms).unwrap();
+        let mock_bin = write_exec_script(&base, "mock_warm_agy.py", script);
 
         let ws_str = ws.to_string_lossy().into_owned();
         let stale_id = format!("conv-reap-stale-{:x}-{:x}", std::process::id(), nonce);
@@ -3393,33 +2629,13 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
 
         // 1. Isolated pool verification with short TTL (works regardless of system uptime)
         let iso_pool: Mutex<HashMap<String, PersistentAgyWorker>> = Mutex::new(HashMap::new());
-        let mut iso_stale = PersistentAgyWorker::spawn(
-            &mock_bin,
-            Some(&stale_id),
-            Some(&stale_id),
-            &ws_str,
-            &[],
-            None,
-            ExecutionMode::Auto,
-            None,
-        )
-        .expect("spawn iso stale");
+        let mut iso_stale = spawn_test_worker(&mock_bin, &stale_id, &ws_str);
         let iso_stale_child = Arc::clone(&iso_stale.child);
         iso_stale.last_used = Instant::now()
             .checked_sub(Duration::from_secs(2))
             .unwrap_or_else(Instant::now);
 
-        let iso_fresh = PersistentAgyWorker::spawn(
-            &mock_bin,
-            Some(&fresh_id),
-            Some(&fresh_id),
-            &ws_str,
-            &[],
-            None,
-            ExecutionMode::Auto,
-            None,
-        )
-        .expect("spawn iso fresh");
+        let iso_fresh = spawn_test_worker(&mock_bin, &fresh_id, &ws_str);
         {
             let mut guard = iso_pool.lock().unwrap();
             guard.insert(stale_id.clone(), iso_stale);
@@ -3451,29 +2667,9 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
         if let Some(expired_ts) =
             Instant::now().checked_sub(PERSISTENT_WORKER_IDLE_TTL + Duration::from_secs(5))
         {
-            let w_stale = PersistentAgyWorker::spawn(
-                &mock_bin,
-                Some(&stale_id),
-                Some(&stale_id),
-                &ws_str,
-                &[],
-                None,
-                ExecutionMode::Auto,
-                None,
-            )
-            .expect("spawn global stale");
+            let w_stale = spawn_test_worker(&mock_bin, &stale_id, &ws_str);
             let global_stale_child = Arc::clone(&w_stale.child);
-            let w_fresh = PersistentAgyWorker::spawn(
-                &mock_bin,
-                Some(&fresh_id),
-                Some(&fresh_id),
-                &ws_str,
-                &[],
-                None,
-                ExecutionMode::Auto,
-                None,
-            )
-            .expect("spawn global fresh");
+            let w_fresh = spawn_test_worker(&mock_bin, &fresh_id, &ws_str);
             return_persistent_worker(stale_id.clone(), w_stale);
             return_persistent_worker(fresh_id.clone(), w_fresh);
             {
@@ -3502,22 +2698,11 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
             assert!(global_alive_after.contains(&fresh_id));
             evict_persistent_agy_worker(&fresh_id);
         }
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn hooks_json_corrupt_or_non_object_never_clobbers_and_bom_and_spaces_work() {
-        let base = std::env::temp_dir().join(format!(
-            "ratatui_hooks_safety_{}_{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&base).unwrap();
-
+        let base = temp_test_dir("rt");
         let exe = base.join("my dir/it's ratatui-anticli");
         assert_eq!(
             shell_quote_posix_path(&exe),
@@ -3579,21 +2764,11 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
             cmd_str,
             format!("{} --ask-hook-bridge", shell_quote_posix_path(&exe))
         );
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn atomic_write_bytes_concurrent_threads_leave_no_tmp_and_valid_json() {
-        let base = std::env::temp_dir().join(format!(
-            "ratatui_atomic_conc_{}_{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&base).unwrap();
+        let base = temp_test_dir("rt");
         let target = base.join("shared.json");
 
         let mut handles = Vec::new();
@@ -3625,8 +2800,6 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
             .filter(|name| name.contains(".tmp."))
             .collect();
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]
@@ -3647,14 +2820,7 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
 
     #[test]
     fn transcript_incremental_tailer_handles_appends_partial_lines_reset_and_truncation() {
-        let base = std::env::temp_dir().join(format!(
-            "ratatui_tailer_test_{}_{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
+        let base = temp_test_dir("rt");
         let sid = "sess-tailer";
         let tpath = transcript_path_in_dir(&base, sid);
         fs::create_dir_all(tpath.parent().unwrap()).unwrap();
@@ -3704,8 +2870,6 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
         fs::write(&tpath, format!("{line1}\n")).unwrap();
         let act5 = extract_live_turn_activity_in_dir(&base, sid, "first", ExecutionMode::Auto, 5);
         assert!(act5.tool_steps.is_empty());
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]
@@ -3753,7 +2917,9 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
         .unwrap();
         assert!(client.send_window_action(1, "minimize"));
         assert!(client.send_ui_settings(&UiSettings::default()));
-        assert!(client.send_modal_overlay_json(&serde_json::json!({"active": true, "col": 5})));
+        assert!(client.send_modal_overlay_json(
+            &serde_json::from_str::<serde_json::Value>(r#"{"active":true,"col":5}"#).unwrap()
+        ));
 
         srv_handle.join().unwrap();
         let got_max = state_rx.recv_timeout(Duration::from_secs(2)).unwrap();

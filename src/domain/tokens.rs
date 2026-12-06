@@ -1,60 +1,32 @@
 use crate::app::ChatMessage;
-use crate::domain::session::TranscriptStamp;
+use crate::domain::session::{TranscriptStamp, now_epoch_secs};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
 
+#[rustfmt::skip]
 pub fn format_token_count(n: u64) -> String {
-    if n >= 1_000_000 {
-        let val = n as f64 / 1_000_000.0;
-        if val < 10.0 {
-            format!("{val:.1}M")
-        } else {
-            format!("{}M", val as u64)
-        }
-    } else if n >= 1_000 {
-        let val = n as f64 / 1_000.0;
-        if val < 10.0 {
-            format!("{val:.1}k")
-        } else {
-            format!("{}k", val as u64)
-        }
-    } else {
-        n.to_string()
-    }
+    if n >= 1_000_000 { let v = n as f64 / 1_000_000.0; if v < 10.0 { format!("{v:.1}M") } else { format!("{}M", v as u64) } }
+    else if n >= 1_000 { let v = n as f64 / 1_000.0; if v < 10.0 { format!("{v:.1}k") } else { format!("{}k", v as u64) } }
+    else { n.to_string() }
 }
 
-/// Formats token counts compactly with Billion/Million/kilo suffixes (e.g. `550.2M`, `128k`, `945`).
 #[cfg(test)]
+#[rustfmt::skip]
 pub fn format_token_compact(n: u64) -> String {
-    if n >= 1_000_000_000 {
-        format!("{:.2}B", n as f64 / 1_000_000_000.0)
-    } else if n >= 1_000_000 {
-        format!("{:.1}M", n as f64 / 1_000_000.0)
-    } else if n >= 1_000 {
-        if n < 10_000 {
-            format!("{:.1}k", n as f64 / 1_000.0)
-        } else {
-            format!("{}k", (n + 500) / 1_000)
-        }
-    } else {
-        n.to_string()
-    }
+    if n >= 1_000_000_000 { format!("{:.2}B", n as f64 / 1_000_000_000.0) }
+    else if n >= 1_000_000 { format!("{:.1}M", n as f64 / 1_000_000.0) }
+    else if n >= 10_000 { format!("{}k", (n + 500) / 1_000) }
+    else if n >= 1_000 { format!("{:.1}k", n as f64 / 1_000.0) }
+    else { n.to_string() }
 }
 
-/// Formats token counts using standard Chinese counting units (`千` / `万` / `亿`).
+#[rustfmt::skip]
 pub fn format_token_cn(n: u64) -> String {
-    if n >= 100_000_000 {
-        format!("{:.2}亿", n as f64 / 100_000_000.0)
-    } else if n >= 10_000_000 {
-        format!("{:.0}万", n as f64 / 10_000.0)
-    } else if n >= 10_000 {
-        format!("{:.1}万", n as f64 / 10_000.0)
-    } else if n >= 1_000 {
-        format!("{:.1}千", n as f64 / 1_000.0)
-    } else {
-        n.to_string()
-    }
+    if n >= 100_000_000 { format!("{:.2}亿", n as f64 / 100_000_000.0) }
+    else if n >= 10_000_000 { format!("{:.0}万", n as f64 / 10_000.0) }
+    else if n >= 10_000 { format!("{:.1}万", n as f64 / 10_000.0) }
+    else if n >= 1_000 { format!("{:.1}千", n as f64 / 1_000.0) }
+    else { n.to_string() }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -63,7 +35,6 @@ pub struct TokenBucketTotals {
     pub cache_read_tokens: u64,
     pub output_tokens: u64,
     pub step_count: u64,
-    /// Estimated API value accumulated in integer nanodollars (`1 USD = 1_000_000_000`).
     pub cost_nanodollars: u64,
 }
 
@@ -93,7 +64,6 @@ impl TokenBucketTotals {
         }
     }
 
-    /// Returns the estimated API value in USD (falling back to default rates if `cost_nanodollars == 0`).
     pub fn estimated_cost_usd(&self) -> f64 {
         let nd = if self.cost_nanodollars > 0 {
             self.cost_nanodollars
@@ -139,92 +109,66 @@ pub struct TokenUsageSummary {
     pub daily_totals: BTreeMap<String, u64>,
 }
 
-/// Official API rates per token in nanodollars (`1.00 USD / 1M tokens = 1_000 nanodollars / token`).
 pub fn api_rates_nanodollars_per_token(model: &str) -> (u64, u64, u64) {
-    let lower = model.trim().to_ascii_lowercase();
-    if lower.contains("opus") {
-        if lower.contains("4.") || lower.contains("-4-") {
-            return (5_000, 500, 25_000);
-        }
-        return (4_000, 200, 20_000);
+    let lc = model.trim().to_ascii_lowercase();
+    if lc.contains("opus") {
+        return if lc.contains("4.") || lc.contains("-4-") {
+            (5_000, 500, 25_000)
+        } else {
+            (4_000, 200, 20_000)
+        };
     }
-    if lower.contains("sonnet") {
-        return (2_000, 100, 10_000);
-    }
-    if lower.contains("haiku") {
-        return (800, 80, 4_000);
-    }
-    if lower.contains("gpt-oss") || lower.contains("120b") {
-        return (150, 75, 600);
-    }
-    if lower.contains("neon") {
-        return (3_000, 150, 15_000);
-    }
-    if lower.contains("hydrogen") {
-        return (1_500, 75, 7_500);
-    }
-    if lower.contains("flash") {
-        return (750, 75, 3_750);
-    }
-    // Gemini 4 Carbon / Argon / Orchestrator / default
-    (2_000, 100, 10_000)
+    type RateRule = (&'static [&'static str], (u64, u64, u64));
+    #[rustfmt::skip]
+    const RATES: &[RateRule] = &[
+        (&["sonnet"], (2_000, 100, 10_000)), (&["haiku"], (800, 80, 4_000)),
+        (&["gpt-oss", "120b"], (150, 75, 600)), (&["neon"], (3_000, 150, 15_000)),
+        (&["hydrogen"], (1_500, 75, 7_500)), (&["flash"], (750, 75, 3_750)),
+    ];
+    RATES
+        .iter()
+        .find_map(|(pats, r)| pats.iter().any(|p| lc.contains(p)).then_some(*r))
+        .unwrap_or((2_000, 100, 10_000))
 }
 
-/// Estimates API value for one step in nanodollars using model-specific input/cache-read/output rates.
 pub fn estimate_step_cost_nanodollars(
     model: &str,
     input_tokens: u64,
     cache_read_tokens: u64,
     output_tokens: u64,
 ) -> u64 {
-    let (in_nd, cache_nd, out_nd) = api_rates_nanodollars_per_token(model);
-    let total_nd = (input_tokens as u128) * (in_nd as u128)
-        + (cache_read_tokens as u128) * (cache_nd as u128)
-        + (output_tokens as u128) * (out_nd as u128);
-    total_nd.min(u64::MAX as u128) as u64
+    let (i, c, o) = api_rates_nanodollars_per_token(model);
+    let tot = (input_tokens as u128) * (i as u128)
+        + (cache_read_tokens as u128) * (c as u128)
+        + (output_tokens as u128) * (o as u128);
+    tot.min(u64::MAX as u128) as u64
 }
 
-/// Formats an API USD value compactly (e.g. `$0.00`, `$0.0038`, `$206.42`, `$1.25k`).
+#[rustfmt::skip]
 pub fn format_api_cost_usd(usd: f64) -> String {
-    if !usd.is_finite() || usd <= 0.0 {
-        return "$0.00".to_string();
-    }
-    if usd < 0.01 {
-        format!("${usd:.4}")
-    } else if usd < 1_000.0 {
-        format!("${usd:.2}")
-    } else if usd < 1_000_000.0 {
-        format!("${:.2}k", usd / 1_000.0)
-    } else {
-        format!("${:.2}M", usd / 1_000_000.0)
-    }
+    if !usd.is_finite() || usd <= 0.0 { "$0.00".into() }
+    else if usd < 0.01 { format!("${usd:.4}") }
+    else if usd < 1_000.0 { format!("${usd:.2}") }
+    else if usd < 1_000_000.0 { format!("${:.2}k", usd / 1_000.0) }
+    else { format!("${:.2}M", usd / 1_000_000.0) }
 }
 
-/// Formats an API CNY value compactly (e.g. `¥0.00`, `¥12.34`, `¥1379`, `¥12.5k`).
+#[rustfmt::skip]
 pub fn format_api_cost_cny(cny: f64) -> String {
-    if !cny.is_finite() || cny <= 0.0 {
-        return "¥0.00".to_string();
-    }
-    if cny < 0.01 {
-        format!("¥{cny:.3}")
-    } else if cny < 100.0 {
-        format!("¥{cny:.2}")
-    } else if cny < 10_000.0 {
-        format!("¥{cny:.0}")
-    } else if cny < 1_000_000.0 {
-        format!("¥{:.1}k", cny / 1_000.0)
-    } else {
-        format!("¥{:.2}M", cny / 1_000_000.0)
-    }
+    if !cny.is_finite() || cny <= 0.0 { "¥0.00".into() }
+    else if cny < 0.01 { format!("¥{cny:.3}") }
+    else if cny < 100.0 { format!("¥{cny:.2}") }
+    else if cny < 10_000.0 { format!("¥{cny:.0}") }
+    else if cny < 1_000_000.0 { format!("¥{:.1}k", cny / 1_000.0) }
+    else { format!("¥{:.2}M", cny / 1_000_000.0) }
 }
 
-/// Formats token throughput in `tok/s` (lowercase `tok/s`, strictly avoiding `"Token"`).
 pub fn format_token_speed(tps: Option<f64>) -> String {
-    match tps {
-        Some(v) if v.is_finite() && v >= 1000.0 => format!("{:.1}k tok/s", v / 1000.0),
-        Some(v) if v.is_finite() && v >= 10.0 => format!("{v:.0} tok/s"),
-        Some(v) if v.is_finite() && v > 0.0 => format!("{v:.1} tok/s"),
-        _ => "-- tok/s".to_string(),
+    match tps.filter(|v| v.is_finite() && *v > 0.0) {
+        Some(v) if v >= 1000.0 => format!("{:.1}k tok/s", v / 1000.0),
+        Some(v) if v >= 10.0 => format!("{v:.0} tok/s"),
+        Some(v) => format!("{v:.1} tok/s"),
+        None => "-- tok/s".into(),
     }
 }
 
@@ -237,7 +181,6 @@ pub struct SessionTranscript {
     pub stamp: Option<TranscriptStamp>,
 }
 
-/// Foreign exchange rates relative to 1 CNY (display multiplies by 100.0 for the `¥100` quick panel).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FxRatesSnapshot {
     pub usd: f64,
@@ -249,7 +192,6 @@ pub struct FxRatesSnapshot {
 }
 
 impl FxRatesSnapshot {
-    /// Baseline CNY rates used before the first live sync finishes (or when offline).
     pub fn default_baseline() -> Self {
         Self {
             usd: 0.149718,
@@ -261,16 +203,9 @@ impl FxRatesSnapshot {
         }
     }
 
-    /// Returns `true` when rates have never been fetched live or exceed `max_age_secs`.
     pub fn is_stale(&self, max_age_secs: i64) -> bool {
-        if self.updated_epoch_secs <= 0 {
-            return true;
-        }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        now.saturating_sub(self.updated_epoch_secs) >= max_age_secs
+        self.updated_epoch_secs <= 0
+            || now_epoch_secs().saturating_sub(self.updated_epoch_secs) >= max_age_secs
     }
 }
 
@@ -285,22 +220,18 @@ pub(crate) fn parse_cny_fx_json(raw: &str, now_epoch: i64) -> Option<FxRatesSnap
     let (map, upper) = if let Some(r) = val.get("rates").and_then(|v| v.as_object()) {
         (r, true)
     } else {
-        let r = val.get("cny").and_then(|v| v.as_object())?;
-        (r, false)
+        (val.get("cny").and_then(|v| v.as_object())?, false)
     };
-
-    let read_rate = |up_key: &str, low_key: &str| -> Option<f64> {
-        let k = if upper { up_key } else { low_key };
-        let v = map.get(k)?.as_f64()?;
+    let read = |up: &str, low: &str| {
+        let v = map.get(if upper { up } else { low })?.as_f64()?;
         (v.is_finite() && v > 0.0).then_some(v)
     };
-
     Some(FxRatesSnapshot {
-        usd: read_rate("USD", "usd")?,
-        jpy: read_rate("JPY", "jpy")?,
-        aud: read_rate("AUD", "aud")?,
-        try_rate: read_rate("TRY", "try")?,
-        ars: read_rate("ARS", "ars")?,
+        usd: read("USD", "usd")?,
+        jpy: read("JPY", "jpy")?,
+        aud: read("AUD", "aud")?,
+        try_rate: read("TRY", "try")?,
+        ars: read("ARS", "ars")?,
         updated_epoch_secs: now_epoch,
     })
 }
@@ -317,44 +248,27 @@ pub(crate) fn format_u64_commas(n: u64) -> String {
     out.chars().rev().collect()
 }
 
-/// Formats how much foreign currency `¥100` CNY converts into, fitting cleanly inside compact columns.
+#[rustfmt::skip]
 pub fn format_cny_100_amount(rate_per_cny: f64) -> String {
-    if !rate_per_cny.is_finite() || rate_per_cny <= 0.0 {
-        return "--".into();
-    }
+    if !rate_per_cny.is_finite() || rate_per_cny <= 0.0 { return "--".into(); }
     let val = (rate_per_cny * 100.0).max(0.0);
-    if val >= 1_000_000.0 {
-        format!("{:.2}M", val / 1_000_000.0)
-    } else if val >= 100_000.0 {
-        format!("{:.1}k", val / 1_000.0)
-    } else if val >= 1_000.0 {
-        format_u64_commas(val.round() as u64)
-    } else if val >= 100.0 {
-        format!("{val:.1}")
-    } else {
-        format!("{val:.2}")
-    }
+    if val >= 1_000_000.0 { format!("{:.2}M", val / 1_000_000.0) }
+    else if val >= 100_000.0 { format!("{:.1}k", val / 1_000.0) }
+    else if val >= 1_000.0 { format_u64_commas(val.round() as u64) }
+    else if val >= 100.0 { format!("{val:.1}") }
+    else { format!("{val:.2}") }
 }
 
-/// Formats how much CNY `100` units of the foreign currency buy (`100.0 / rate_per_cny`), prefixed with `¥`.
+#[rustfmt::skip]
 pub fn format_foreign_100_to_cny(rate_per_cny: f64) -> String {
-    if !rate_per_cny.is_finite() || rate_per_cny <= 0.0 {
-        return "--".into();
-    }
+    if !rate_per_cny.is_finite() || rate_per_cny <= 0.0 { return "--".into(); }
     let cny = (100.0 / rate_per_cny).max(0.0);
-    if cny >= 100_000.0 {
-        format!("¥{:.1}k", cny / 1_000.0)
-    } else if cny >= 1_000.0 {
-        format!("¥{}", format_u64_commas(cny.round() as u64))
-    } else if cny >= 100.0 {
-        format!("¥{cny:.1}")
-    } else if cny >= 1.0 {
-        format!("¥{cny:.2}")
-    } else if cny >= 0.01 {
-        format!("¥{cny:.3}")
-    } else {
-        format!("¥{cny:.4}")
-    }
+    if cny >= 100_000.0 { format!("¥{:.1}k", cny / 1_000.0) }
+    else if cny >= 1_000.0 { format!("¥{}", format_u64_commas(cny.round() as u64)) }
+    else if cny >= 100.0 { format!("¥{cny:.1}") }
+    else if cny >= 1.0 { format!("¥{cny:.2}") }
+    else if cny >= 0.01 { format!("¥{cny:.3}") }
+    else { format!("¥{cny:.4}") }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -380,8 +294,6 @@ pub struct LiveToolStep {
     pub result_note: Option<String>,
 }
 
-/// Real-time execution steps, checklist, and subagent progress parsed passively
-/// from local `transcript.jsonl` and read-only SQLite while waiting for the main model.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LiveTurnActivity {
     pub signature: (usize, u64),

@@ -6,7 +6,7 @@
 - `src/main.rs`：CLI 入口、Wayland 宿主壳拉起、信号守卫、Dirty-Flag 按需重绘事件循环与集成 UI 测试套件（含 `UiTestRig` 与架构 Lint 守卫）。
 - `src/domain/`：纯领域模型与确定性计算（`session.rs`、`tokens.rs`、`models.rs`），零磁盘与外部进程 I/O。
 - `src/state/`：客户端状态机与交互控制器（`mod.rs`、`types.rs`、`input.rs`、`hit_registry.rs`、`sidebar.rs`、`modals.rs`、`turns.rs`、`controller.rs`），包含 `App` 全局状态、统一弹窗/菜单状态机、声明式 Z-order `HitZones`、斜杠命令与 `on_tick` 事件总线。
-- `src/runtime/`：副作用与外部运行时层（`mod.rs`、`json_store.rs` 表驱动泛型原子 `JsonStore<T>`、`sqlite_repo.rs`、`agy_pool.rs` 常驻进程池与 `/btw` 执行器、`transcript_tail.rs` 增量 Tailer 与 Token 账本、`ask_bridge.rs`、`host_ipc.rs` 双向 Unix Socket、`workspace_scan.rs`），在 `#[cfg(test)]` 下编译期 Hermetic 隔离 `~/.gemini`。
+- `src/runtime/`：副作用与外部运行时层（`mod.rs`、`port.rs` `RuntimePort` 副作用边界抽象、`json_store.rs` 表驱动泛型原子 `JsonStore<T>`、`sqlite_repo.rs`、`agy_pool.rs` 常驻进程池与 `/btw` 执行器、`transcript_tail.rs` 增量 Tailer 与 Token 账本、`ask_bridge.rs`、`host_ipc.rs` 双向 Unix Socket、`workspace_scan.rs`），在 `#[cfg(test)]` 下编译期 Hermetic 隔离 `~/.gemini`（禁止构造 `LiveRuntime`）。
 - `src/ui/`：三栏布局渲染与磨砂弹窗层（`mod.rs`、`sidebar.rs`、`chat.rs` 视口虚拟化、`inspector.rs`、`modals.rs`、`aged_paper.rs` LUT 宣纸纹理）。
 - `src/text/`：Extended Grapheme Cluster 安全的宽字符导航、截断与对齐工具。
 - `src/markdown.rs`：CommonMark/GFM + CJK 友好排版与纯文本提取。
@@ -39,7 +39,7 @@
 1. **底层协议**（`lint_agy_protocol_invariants` 强制校验）：严禁使用 `agy acp`；主对话走常驻 `agy --input-format stream-json --output-format stream-json` 进程池，`/btw` 走隔离只读 `--dangerously-skip-permissions --mode plan -p=<prompt>`（`-p=` 必须紧贴参数值；必须传 `--dangerously-skip-permissions` 避免无头模式工具审批触发 `soft-denying` 中止，且不得与 `--disable-slash-commands` 混用以免 `--mode plan` 失效）并在结束后清理临时会话。
 2. **字体与宽字符防重叠**（`lint_no_unpadded_ambiguous_glyphs_in_brackets` 强制校验）：全局字体固定 `LXGW WenKai Mono`（`/usr/local/share/fonts/l/LXGWWenKaiMono_Regular.ttf`）。凡是字形宽度为 `1000/1000 em` 的东亚歧义宽度符号（如 `□`、`⧉`、`⇄`、`↗`、`▼`、`▶`），放入中括号时**必须在符号后补一个空格**（如 `[□ ]`、`[⧉ ]`、`[⇄ ]`），否则会与右侧 `]` 重叠；新增图标前务必先用 `fontTools` 核查字形覆盖与 `adv`/`xMax`。
 3. **原子写入与文案不变量**（`lint_no_raw_non_atomic_fs_write_in_prod` / `lint_ui_copy_invariants_across_views` 强制校验）：所有生产落盘统一使用 `atomic_write_bytes` / `save_json_atomic`；`汇率` 页严禁中文字符，状态栏严禁大写 `"Token"`。
-4. **单测必须 100% Hermetic**：测试中始终使用 `persist = false`、`live_backend = false` 与 `std::env::temp_dir()`，严禁读写用户真实的 `~/.gemini/antigravity-cli/` 配置或拉起真实 `agy`/外部进程。
+4. **单测必须 100% Hermetic**（`RuntimePort` 编译期隔离 + `lint_no_persist_bool_threading_in_state` 强制校验）：测试统一通过 `App::new_hermetic()`（绑定零副作用 `HermeticRuntime`）与 `std::env::temp_dir()` 运行，在 `src/state/` 中禁止 `persist: bool` / `live_backend` 穿透，严禁读写用户真实的 `~/.gemini/antigravity-cli/` 配置或拉起真实 `agy`/外部进程。
 5. **内部临时工作区过滤**：已彻底移除 `progress-companion` 后台模型调用，执行步骤完全基于本地只读解析 `transcript.jsonl`；侧边栏仍保留对 `ratatui-anticli-companion` 与 `ratatui-anticli-btw` 工作区的过滤，避免污染左侧会话树。
 
 ## 5. 每次改动后的标准验证与发布命令

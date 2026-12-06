@@ -9,7 +9,7 @@ use crate::domain::{
 };
 use crate::runtime::agy_pool::{
     COMPACT_CHECKPOINT_DONE_REPLY, COMPANION_AGENT_NAME, is_compact_slash_prompt,
-    resolve_agy_binary, resolve_model_slug_to_display, spawn_with_etxtbsy_retry,
+    resolve_agy_binary, resolve_model_slug_to_display, run_command_output_with_timeout,
 };
 use crate::runtime::antigravity_cli_dir;
 use crate::runtime::ask_bridge::RATATUI_ASK_ANSWER_PREFIX;
@@ -17,15 +17,16 @@ use crate::runtime::json_store::save_json_atomic;
 use crate::runtime::workspace_scan::resolve_companion_agent_identity;
 use rusqlite::{Connection, OpenFlags, params};
 use serde::Deserialize;
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Default)]
 pub struct StatuslineSnapshot {
@@ -41,22 +42,23 @@ pub(crate) fn quota_cache_path() -> Option<PathBuf> {
     crate::runtime::json_store::QUOTA_CACHE_STORE.path()
 }
 
+pub(crate) fn path_stamp(path: &Path) -> Option<TranscriptStamp> {
+    let m = fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
 pub fn check_statusline_stamp() -> Option<TranscriptStamp> {
-    let cache = quota_cache_path();
-    check_statusline_stamp_from_paths(Path::new(STATUSLINE_JSON_PATH), cache.as_deref())
+    check_statusline_stamp_from_paths(
+        Path::new(STATUSLINE_JSON_PATH),
+        quota_cache_path().as_deref(),
+    )
 }
 
 pub(crate) fn check_statusline_stamp_from_paths(
     statusline_path: &Path,
     cache_path: Option<&Path>,
 ) -> Option<TranscriptStamp> {
-    let m_tmp = fs::metadata(statusline_path)
-        .ok()
-        .and_then(|m| m.modified().ok().map(|t| (m.len(), t)));
-    let m_cache = cache_path
-        .and_then(|p| fs::metadata(p).ok())
-        .and_then(|m| m.modified().ok().map(|t| (m.len(), t)));
-    match (m_tmp, m_cache) {
+    match (path_stamp(statusline_path), cache_path.and_then(path_stamp)) {
         (Some((l1, t1)), Some((l2, t2))) => {
             Some((l1.wrapping_mul(1_000_003).wrapping_add(l2), t1.max(t2)))
         }
@@ -67,42 +69,37 @@ pub(crate) fn check_statusline_stamp_from_paths(
 
 #[cfg(test)]
 pub fn parse_quota_from_json_str(raw: &str) -> QuotaInfo {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return QuotaInfo::default();
-    };
-    parse_quota_from_value(&val)
+    serde_json::from_str::<Value>(raw)
+        .map(|v| parse_quota_from_value(&v))
+        .unwrap_or_default()
 }
 
-pub(crate) fn parse_quota_bucket(obj: &serde_json::Map<String, serde_json::Value>) -> QuotaBucket {
+pub(crate) fn parse_quota_bucket(obj: &Map<String, Value>) -> QuotaBucket {
     QuotaBucket {
-        remaining_fraction: obj.get("remaining_fraction").and_then(|v| v.as_f64()),
-        reset_in_seconds: obj.get("reset_in_seconds").and_then(|v| v.as_i64()),
+        remaining_fraction: obj.get("remaining_fraction").and_then(Value::as_f64),
+        reset_in_seconds: obj.get("reset_in_seconds").and_then(Value::as_i64),
         reset_epoch_secs: obj
             .get("reset_epoch_secs")
-            .and_then(|v| v.as_i64())
+            .and_then(Value::as_i64)
             .or_else(|| {
                 obj.get("reset_time")
-                    .and_then(|v| v.as_str())
+                    .and_then(Value::as_str)
                     .and_then(parse_iso8601_to_epoch)
             }),
     }
 }
 
-pub(crate) fn parse_quota_from_value(val: &serde_json::Value) -> QuotaInfo {
-    if let Some(q) = val.get("quota").and_then(|v| v.as_object()) {
-        let parse_named_bucket = |keys: &[&str]| -> Option<QuotaBucket> {
-            for key in keys {
-                if let Some(obj) = q.get(*key).and_then(|v| v.as_object()) {
-                    return Some(parse_quota_bucket(obj));
-                }
-            }
-            None
+pub(crate) fn parse_quota_from_value(val: &Value) -> QuotaInfo {
+    if let Some(q) = val.get("quota").and_then(Value::as_object) {
+        let pick = |keys: &[&str]| {
+            keys.iter()
+                .find_map(|k| q.get(*k).and_then(Value::as_object).map(parse_quota_bucket))
         };
         let info = QuotaInfo {
-            gemini_5h: parse_named_bucket(&["gemini-5h", "5h"]),
-            gemini_weekly: parse_named_bucket(&["gemini-weekly", "weekly"]),
-            third_party_5h: parse_named_bucket(&["3p-5h", "claude-5h"]),
-            third_party_weekly: parse_named_bucket(&["3p-weekly", "claude-weekly"]),
+            gemini_5h: pick(&["gemini-5h", "5h"]),
+            gemini_weekly: pick(&["gemini-weekly", "weekly"]),
+            third_party_5h: pick(&["3p-5h", "claude-5h"]),
+            third_party_weekly: pick(&["3p-weekly", "claude-weekly"]),
         };
         if info.has_any_bucket() {
             return info;
@@ -110,53 +107,43 @@ pub(crate) fn parse_quota_from_value(val: &serde_json::Value) -> QuotaInfo {
     }
 
     let mut info = QuotaInfo::default();
-    if let Some(groups) = val
+    let groups = val
         .get("command")
         .and_then(|c| c.get("data"))
         .and_then(|d| d.get("groups"))
         .or_else(|| val.get("groups"))
-        .and_then(|g| g.as_array())
-    {
-        for group in groups {
-            let group_is_gemini = group
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .contains("gemini");
-            let Some(buckets) = group.get("buckets").and_then(|v| v.as_array()) else {
-                continue;
-            };
-            for bucket_val in buckets {
-                let Some(obj) = bucket_val.as_object() else {
-                    continue;
-                };
-                let bucket = parse_quota_bucket(obj);
-                let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                let window = obj.get("window").and_then(|v| v.as_str()).unwrap_or("");
-                match (id, window) {
-                    ("gemini-5h", _) => info.gemini_5h = Some(bucket),
-                    ("gemini-weekly", _) => info.gemini_weekly = Some(bucket),
-                    ("3p-5h" | "claude-5h", _) => info.third_party_5h = Some(bucket),
-                    ("3p-weekly" | "claude-weekly", _) => info.third_party_weekly = Some(bucket),
-                    (_, "5h") if group_is_gemini => info.gemini_5h = Some(bucket),
-                    (_, "weekly") if group_is_gemini => info.gemini_weekly = Some(bucket),
-                    (_, "5h") => info.third_party_5h = Some(bucket),
-                    (_, "weekly") => info.third_party_weekly = Some(bucket),
-                    _ => {}
-                }
+        .and_then(Value::as_array);
+    for group in groups.into_iter().flatten() {
+        let is_gem = group
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("gemini");
+        for obj in group
+            .get("buckets")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object)
+        {
+            let bucket = parse_quota_bucket(obj);
+            let id = obj.get("id").and_then(Value::as_str).unwrap_or("");
+            let win = obj.get("window").and_then(Value::as_str).unwrap_or("");
+            match (id, win) {
+                ("gemini-5h", _) => info.gemini_5h = Some(bucket),
+                ("gemini-weekly", _) => info.gemini_weekly = Some(bucket),
+                ("3p-5h" | "claude-5h", _) => info.third_party_5h = Some(bucket),
+                ("3p-weekly" | "claude-weekly", _) => info.third_party_weekly = Some(bucket),
+                (_, "5h") if is_gem => info.gemini_5h = Some(bucket),
+                (_, "weekly") if is_gem => info.gemini_weekly = Some(bucket),
+                (_, "5h") => info.third_party_5h = Some(bucket),
+                (_, "weekly") => info.third_party_weekly = Some(bucket),
+                _ => {}
             }
         }
     }
     info
-}
-
-pub(crate) fn bucket_to_json(b: &QuotaBucket) -> serde_json::Value {
-    serde_json::json!({
-        "remaining_fraction": b.remaining_fraction,
-        "reset_in_seconds": b.reset_in_seconds,
-        "reset_epoch_secs": b.reset_epoch_secs,
-    })
 }
 
 pub(crate) fn write_quota_cache_atomic(cache_path: &Path, quota: &QuotaInfo) -> io::Result<()> {
@@ -167,37 +154,42 @@ pub(crate) fn write_quota_cache_atomic(cache_path: &Path, quota: &QuotaInfo) -> 
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let mut quota_map = serde_json::Map::new();
-    for (key, bucket_opt) in [
+    let mut map = Map::new();
+    for (k, b) in [
         ("gemini-5h", &quota.gemini_5h),
         ("gemini-weekly", &quota.gemini_weekly),
         ("3p-5h", &quota.third_party_5h),
         ("3p-weekly", &quota.third_party_weekly),
     ] {
-        if let Some(bucket) = bucket_opt {
-            quota_map.insert(key.to_string(), bucket_to_json(bucket));
+        if let Some(b) = b {
+            map.insert(
+                k.to_string(),
+                json!({
+                    "remaining_fraction": b.remaining_fraction,
+                    "reset_in_seconds": b.reset_in_seconds,
+                    "reset_epoch_secs": b.reset_epoch_secs,
+                }),
+            );
         }
     }
-    let payload = serde_json::json!({
-        "updated_at_epoch": now_secs,
-        "quota": serde_json::Value::Object(quota_map),
-    });
-    save_json_atomic(cache_path, &payload)
+    save_json_atomic(
+        cache_path,
+        &json!({ "updated_at_epoch": now_secs, "quota": Value::Object(map) }),
+    )
 }
 
-pub(crate) fn read_quota_file(
-    path: &Path,
-) -> Option<(Option<SystemTime>, serde_json::Value, QuotaInfo)> {
+pub(crate) fn read_quota_file(path: &Path) -> Option<(Option<SystemTime>, Value, QuotaInfo)> {
     let mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
-    let raw = fs::read_to_string(path).ok()?;
-    let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    let val = serde_json::from_str::<Value>(&fs::read_to_string(path).ok()?).ok()?;
     let quota = parse_quota_from_value(&val);
     Some((mtime, val, quota))
 }
 
 pub fn load_statusline_snapshot() -> StatuslineSnapshot {
-    let cache = quota_cache_path();
-    load_statusline_snapshot_from_paths(Path::new(STATUSLINE_JSON_PATH), cache.as_deref())
+    load_statusline_snapshot_from_paths(
+        Path::new(STATUSLINE_JSON_PATH),
+        quota_cache_path().as_deref(),
+    )
 }
 
 pub(crate) fn load_statusline_snapshot_from_paths(
@@ -206,61 +198,55 @@ pub(crate) fn load_statusline_snapshot_from_paths(
 ) -> StatuslineSnapshot {
     let tmp_entry = read_quota_file(statusline_path);
     let cache_entry = cache_path.and_then(read_quota_file);
-
-    let conversation_id = tmp_entry.as_ref().and_then(|(_, val, _)| {
-        val.get("conversation_id")
-            .or_else(|| val.get("session_id"))
-            .and_then(|v| v.as_str())
+    let conversation_id = tmp_entry.as_ref().and_then(|(_, v, _)| {
+        v.get("conversation_id")
+            .or_else(|| v.get("session_id"))
+            .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
+            .map(str::to_owned)
     });
-    let total_output_tokens = tmp_entry.as_ref().and_then(|(_, val, _)| {
-        val.get("context_window")
+    let total_output_tokens = tmp_entry.as_ref().and_then(|(_, v, _)| {
+        v.get("context_window")
             .and_then(|cw| cw.get("total_output_tokens"))
-            .and_then(|v| v.as_u64())
+            .and_then(Value::as_u64)
     });
-
-    let tmp_quota = tmp_entry
+    let tmp_q = tmp_entry
         .as_ref()
         .map(|(m, _, q)| (*m, q))
         .filter(|(_, q)| q.has_any_bucket());
-    let cache_quota = cache_entry
+    let cache_q = cache_entry
         .as_ref()
         .map(|(m, _, q)| (*m, q))
         .filter(|(_, q)| q.has_any_bucket());
-
-    let quota = match (tmp_quota, cache_quota) {
-        (Some((Some(tm), q_tmp)), Some((Some(cm), q_cache))) => {
+    let quota = match (tmp_q, cache_q) {
+        (Some((Some(tm), qt)), Some((Some(cm), qc))) => {
             if tm > cm {
                 if let Some(cp) = cache_path {
-                    let _ = write_quota_cache_atomic(cp, q_tmp);
+                    let _ = write_quota_cache_atomic(cp, qt);
                 }
-                q_tmp.clone()
+                qt.clone()
             } else {
-                q_cache.clone()
+                qc.clone()
             }
         }
-        (Some((_, q_tmp)), Some((_, _))) => q_tmp.clone(),
-        (Some((tm, q_tmp)), None) => {
+        (Some((_, qt)), Some(_)) => qt.clone(),
+        (Some((tm, qt)), None) => {
             if let Some(cp) = cache_path {
-                let cache_mtime = fs::metadata(cp).ok().and_then(|m| m.modified().ok());
-                if cache_mtime.is_none() || matches!((tm, cache_mtime), (Some(t), Some(c)) if t > c)
-                {
-                    let _ = write_quota_cache_atomic(cp, q_tmp);
+                let cm = fs::metadata(cp).ok().and_then(|m| m.modified().ok());
+                if cm.is_none() || matches!((tm, cm), (Some(t), Some(c)) if t > c) {
+                    let _ = write_quota_cache_atomic(cp, qt);
                 }
             }
-            q_tmp.clone()
+            qt.clone()
         }
-        (None, Some((_, q_cache))) => q_cache.clone(),
+        (None, Some((_, qc))) => qc.clone(),
         (None, None) => QuotaInfo::default(),
     };
-
-    let stamp = check_statusline_stamp_from_paths(statusline_path, cache_path);
     StatuslineSnapshot {
         quota,
         conversation_id,
         total_output_tokens,
-        stamp,
+        stamp: check_statusline_stamp_from_paths(statusline_path, cache_path),
     }
 }
 
@@ -269,9 +255,7 @@ pub fn load_quota_info() -> QuotaInfo {
 }
 
 static QUOTA_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-
 struct QuotaRefreshGuard;
-
 impl Drop for QuotaRefreshGuard {
     fn drop(&mut self) {
         QUOTA_REFRESH_IN_FLIGHT.store(false, Ordering::Release);
@@ -289,95 +273,51 @@ pub(crate) fn refresh_quota_via_agy_with_paths(
     timeout: Duration,
 ) -> Result<QuotaInfo, String> {
     let mut cmd = Command::new(agy_bin);
-    cmd.args(["-p", "/usage", "--output-format", "json"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args(["-p", "/usage", "--output-format", "json"]);
     if Path::new("/tmp").is_dir() {
         cmd.current_dir("/tmp");
     }
-
-    let mut child = spawn_with_etxtbsy_retry(&mut cmd)
-        .map_err(|err| format!("无法启动 `agy -p /usage` 获取配额：{err}"))?;
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let stdout_handle = thread::spawn(move || {
-        stdout_pipe
-            .and_then(|p| io::read_to_string(p).ok())
-            .unwrap_or_default()
-    });
-    let stderr_handle = thread::spawn(move || {
-        stderr_pipe
-            .and_then(|p| io::read_to_string(p).ok())
-            .unwrap_or_default()
-    });
-
-    let started = Instant::now();
-    let exit_status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if started.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
-                    return Err("`agy -p /usage` 获取配额超时".to_string());
-                }
-                thread::sleep(Duration::from_millis(40));
-            }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
-                return Err(format!("等待 `agy -p /usage` 失败：{err}"));
-            }
+    let out = run_command_output_with_timeout(&mut cmd, timeout).map_err(|e| {
+        if e.kind() == io::ErrorKind::TimedOut {
+            "`agy -p /usage` 获取配额超时".to_string()
+        } else {
+            format!("无法启动 `agy -p /usage` 获取配额：{e}")
         }
-    };
-
-    let stdout_str = stdout_handle.join().unwrap_or_default();
-    let stderr_str = stderr_handle.join().unwrap_or_default();
+    })?;
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let stderr_str = String::from_utf8_lossy(&out.stderr);
     let trimmed = stdout_str.trim();
-
-    let val = serde_json::from_str::<serde_json::Value>(trimmed)
+    let val = serde_json::from_str::<Value>(trimmed)
         .ok()
         .or_else(|| {
             trimmed
                 .lines()
                 .rev()
-                .find(|line| line.trim_start().starts_with('{'))
-                .and_then(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+                .find(|l| l.trim_start().starts_with('{'))
+                .and_then(|l| serde_json::from_str::<Value>(l.trim()).ok())
         })
         .ok_or_else(|| {
-            let err_hint = stderr_str.lines().next().unwrap_or("").trim();
+            let hint = stderr_str.lines().next().unwrap_or("").trim();
+            let suffix = if hint.is_empty() {
+                String::new()
+            } else {
+                format!(": {hint}")
+            };
             format!(
-                "`agy -p /usage` 返回非 JSON 输出（exit {:?}）{}",
-                exit_status.code(),
-                if err_hint.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {err_hint}")
-                }
+                "`agy -p /usage` 返回非 JSON 输出（exit {:?}）{suffix}",
+                out.status.code()
             )
         })?;
-
     let quota = parse_quota_from_value(&val);
     if !quota.has_any_bucket() {
         return Err("`agy -p /usage` 返回结果缺少有效配额桶".to_string());
     }
-    write_quota_cache_atomic(cache_path, &quota)
-        .map_err(|err| format!("写入配额缓存失败：{err}"))?;
+    write_quota_cache_atomic(cache_path, &quota).map_err(|e| format!("写入配额缓存失败：{e}"))?;
     Ok(quota)
 }
 
-/// Triggers a non-blocking deduplicated background `/usage` quota refresh.
 pub fn trigger_background_quota_refresh() -> bool {
-    if cfg!(test) {
-        return false;
-    }
-    let Some(cache_path) = quota_cache_path() else {
+    let Some(cache_path) = (!cfg!(test)).then(quota_cache_path).flatten() else {
         return false;
     };
     if QUOTA_REFRESH_IN_FLIGHT
@@ -417,9 +357,48 @@ pub(crate) struct TranscriptStep {
     #[serde(default)]
     model: String,
     #[serde(default)]
-    pub(crate) tool_calls: Vec<serde_json::Value>,
+    pub(crate) tool_calls: Vec<Value>,
     #[serde(default)]
     truncated_fields: Vec<String>,
+}
+
+impl TranscriptStep {
+    fn is_user(&self) -> bool {
+        self.source == "USER_EXPLICIT" && self.step_type == "USER_INPUT"
+    }
+    fn is_checkpoint(&self) -> bool {
+        self.source == "SYSTEM" && self.step_type == "CHECKPOINT"
+    }
+    fn is_planner(&self) -> bool {
+        self.source == "MODEL" && self.step_type == "PLANNER_RESPONSE"
+    }
+    fn is_done(&self) -> bool {
+        self.status.eq_ignore_ascii_case("DONE")
+    }
+    fn content_truncated(&self) -> bool {
+        self.truncated_fields.iter().any(|f| f == "content")
+    }
+}
+
+fn for_each_transcript_step(
+    path: &Path,
+    skip: usize,
+    mut f: impl FnMut(usize, TranscriptStep),
+) -> Option<()> {
+    let file = File::open(path).ok()?;
+    for (idx, line) in BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .enumerate()
+        .skip(skip)
+    {
+        if !line.trim().is_empty()
+            && let Ok(step) = serde_json::from_str::<TranscriptStep>(&line)
+        {
+            f(idx, step);
+        }
+    }
+    Some(())
 }
 
 pub(crate) struct PendingAssistantTurn {
@@ -450,27 +429,16 @@ impl PendingAssistantTurn {
         if !self.has_user_prompt && self.final_answer.is_none() && self.fallback_partial.is_none() {
             return false;
         }
-
-        // At EOF, if the latest user prompt has not yet received a completed tool-free response,
-        // keep the turn pending so the UI renders the live waiting animation instead of partial replies!
         if is_eof && self.has_user_prompt && !self.completed {
             return true;
         }
-
-        let chosen = self.final_answer.take().or_else(|| {
-            if !is_eof {
-                self.fallback_partial.take()
-            } else {
-                None
-            }
-        });
-
+        let chosen = self
+            .final_answer
+            .take()
+            .or_else(|| (!is_eof).then(|| self.fallback_partial.take()).flatten());
         if let Some((line_idx, content, content_truncated, ts)) = chosen {
-            let thinking = if self.thinking_parts.is_empty() {
-                None
-            } else {
-                Some(self.thinking_parts.join("\n\n"))
-            };
+            let thinking =
+                (!self.thinking_parts.is_empty()).then(|| self.thinking_parts.join("\n\n"));
             let msg_idx = messages.len();
             messages.push(ChatMessage {
                 role: MessageRole::Assistant,
@@ -482,7 +450,6 @@ impl PendingAssistantTurn {
                 truncated_targets.push((line_idx, msg_idx, false));
             }
         }
-
         *self = Self::new(false);
         false
     }
@@ -502,16 +469,11 @@ pub fn transcript_path_for_session(session_id: &str) -> Option<PathBuf> {
 }
 
 pub(crate) fn transcript_line_count_in_dir(base_dir: &Path, session_id: &str) -> usize {
-    let path = transcript_path_in_dir(base_dir, session_id);
-    let Ok(file) = File::open(path) else {
-        return 0;
-    };
-    BufReader::new(file).lines().count()
+    File::open(transcript_path_in_dir(base_dir, session_id))
+        .map(|f| BufReader::new(f).lines().count())
+        .unwrap_or(0)
 }
 
-/// Checks whether `transcript.jsonl` already recorded a completed tool-free `PLANNER_RESPONSE`
-/// (`status == "DONE"`) or a completed `/compact` `CHECKPOINT` (`status == "DONE"`)
-/// at or after `baseline_lines` with no newer unfinished turn behind it.
 pub(crate) fn find_completed_planner_reply_since_in_dir(
     base_dir: &Path,
     session_id: &str,
@@ -519,91 +481,76 @@ pub(crate) fn find_completed_planner_reply_since_in_dir(
     submitted_prompt: &str,
 ) -> Option<String> {
     let path = transcript_path_in_dir(base_dir, session_id);
-    let file = File::open(&path).ok()?;
-    let mut latest_completed_reply: Option<(usize, String, bool)> = None;
+    let mut latest: Option<(usize, String, bool)> = None;
     let mut pending_turn = false;
-    let mut current_turn_is_compact = is_compact_slash_prompt(submitted_prompt);
-    let mut checkpoint_done_in_turn = false;
+    let mut is_compact = is_compact_slash_prompt(submitted_prompt);
+    let mut ckpt_done = false;
 
-    for (line_idx, line) in BufReader::new(file)
-        .lines()
-        .map_while(Result::ok)
-        .enumerate()
-        .skip(baseline_lines)
-    {
-        let Ok(step) = serde_json::from_str::<TranscriptStep>(&line) else {
-            continue;
-        };
-        if step.source == "USER_EXPLICIT" && step.step_type == "USER_INPUT" {
-            let user_req = extract_user_request(&step.content);
-            current_turn_is_compact = is_compact_slash_prompt(&user_req);
-            checkpoint_done_in_turn = false;
-            latest_completed_reply = None;
+    for_each_transcript_step(&path, baseline_lines, |line_idx, step| {
+        if step.is_user() {
+            is_compact = is_compact_slash_prompt(&extract_user_request(&step.content));
+            ckpt_done = false;
+            latest = None;
             pending_turn = true;
-            continue;
-        }
-        if step.source == "SYSTEM"
-            && step.step_type == "CHECKPOINT"
-            && step.status.eq_ignore_ascii_case("DONE")
-        {
-            if current_turn_is_compact {
-                checkpoint_done_in_turn = true;
-                if latest_completed_reply.is_none() {
-                    latest_completed_reply =
-                        Some((line_idx, COMPACT_CHECKPOINT_DONE_REPLY.to_string(), false));
+        } else if step.is_checkpoint() && step.is_done() {
+            if is_compact {
+                ckpt_done = true;
+                if latest.is_none() {
+                    latest = Some((line_idx, COMPACT_CHECKPOINT_DONE_REPLY.to_string(), false));
                 }
                 pending_turn = false;
             }
-            continue;
-        }
-        if step.source == "MODEL" && step.step_type == "PLANNER_RESPONSE" {
-            let is_done = step.status.eq_ignore_ascii_case("DONE");
+        } else if step.is_planner() {
+            let is_done = step.is_done();
             let has_tools = !step.tool_calls.is_empty();
-            let content_truncated = step.truncated_fields.iter().any(|f| f == "content");
-            let has_text = !step.content.trim().is_empty() || content_truncated;
-
+            let trunc = step.content_truncated();
+            let has_text = !step.content.trim().is_empty() || trunc;
             if is_done && !has_tools && has_text {
-                latest_completed_reply =
-                    Some((line_idx, step.content.trim().to_string(), content_truncated));
+                latest = Some((line_idx, step.content.trim().to_string(), trunc));
                 pending_turn = false;
-            } else if (has_tools || !is_done) && !checkpoint_done_in_turn {
-                latest_completed_reply = None;
+            } else if (has_tools || !is_done) && !ckpt_done {
+                latest = None;
                 pending_turn = true;
             }
         }
-    }
+    })?;
 
     if pending_turn {
         return None;
     }
-
-    let (target_line_idx, mut text, content_truncated) = latest_completed_reply?;
-    if content_truncated {
-        let full_path = path.with_file_name("transcript_full.jsonl");
-        if let Ok(full_file) = File::open(full_path)
-            && let Some(Ok(full_line)) = BufReader::new(full_file).lines().nth(target_line_idx)
-            && let Ok(full_step) = serde_json::from_str::<TranscriptStep>(&full_line)
-        {
-            let full_text = full_step.content.trim().to_string();
-            if !full_text.is_empty() {
-                text = full_text;
-            }
-        }
+    let (target_idx, mut text, trunc) = latest?;
+    if trunc
+        && let Ok(f) = File::open(path.with_file_name("transcript_full.jsonl"))
+        && let Some(Ok(line)) = BufReader::new(f).lines().nth(target_idx)
+        && let Ok(full_step) = serde_json::from_str::<TranscriptStep>(&line)
+        && !full_step.content.trim().is_empty()
+    {
+        text = full_step.content.trim().to_string();
     }
-
     (!text.trim().is_empty()).then_some(text)
 }
 
 pub fn check_session_transcript_stamp(session_id: &str) -> Option<TranscriptStamp> {
-    let path = transcript_path_for_session(session_id)?;
-    let meta = fs::metadata(path).ok()?;
-    let mtime = meta.modified().ok()?;
-    Some((meta.len(), mtime))
+    path_stamp(&transcript_path_for_session(session_id)?)
 }
 
 pub fn load_session_transcript(session: &SessionItem, default_model: &str) -> SessionTranscript {
-    let base_dir = antigravity_cli_dir();
-    load_session_transcript_in_dir(base_dir.as_deref(), session, default_model)
+    load_session_transcript_in_dir(antigravity_cli_dir().as_deref(), session, default_model)
+}
+
+fn empty_transcript(
+    session: &SessionItem,
+    model_name: String,
+    stamp: Option<TranscriptStamp>,
+) -> SessionTranscript {
+    SessionTranscript {
+        messages: fallback_messages_for_session(session),
+        model_name,
+        context_tokens: 0,
+        token_speed_tps: None,
+        is_turn_pending: false,
+        stamp,
+    }
 }
 
 pub(crate) fn load_session_transcript_in_dir(
@@ -612,89 +559,53 @@ pub(crate) fn load_session_transcript_in_dir(
     default_model: &str,
 ) -> SessionTranscript {
     let mut detected_model = default_model.to_string();
-    let mut context_tokens: u64 = 0;
-
     let Some(path) = base_dir
         .map(|dir| transcript_path_in_dir(dir, &session.id))
         .filter(|p| p.exists())
     else {
-        return SessionTranscript {
-            messages: fallback_messages_for_session(session),
-            model_name: detected_model,
-            context_tokens: 0,
-            token_speed_tps: None,
-            is_turn_pending: false,
-            stamp: None,
-        };
+        return empty_transcript(session, detected_model, None);
     };
-
-    let stamp = fs::metadata(&path)
-        .ok()
-        .and_then(|m| m.modified().ok().map(|t| (m.len(), t)));
-
-    let Ok(file) = File::open(&path) else {
-        return SessionTranscript {
-            messages: fallback_messages_for_session(session),
-            model_name: detected_model,
-            context_tokens: 0,
-            token_speed_tps: None,
-            is_turn_pending: false,
-            stamp,
-        };
-    };
-
-    let reader = BufReader::new(file);
+    let stamp = path_stamp(&path);
+    let mut context_tokens = 0u64;
     let mut messages = Vec::new();
-    // Pairs of (line_idx_in_jsonl, message_idx, is_user_input) needing untruncated content
     let mut truncated_targets: Vec<(usize, usize, bool)> = Vec::new();
     let mut turn = PendingAssistantTurn::new(false);
-    let mut current_turn_is_compact = false;
-    let mut checkpoint_done_in_turn = false;
-    let mut turn_gen_tokens: u64 = 0;
-    let mut turn_gen_secs: i64 = 0;
-    let mut last_measured_tps: Option<f64> = None;
-    let mut pending_model_gen: Option<(i64, u64)> = None;
+    let (mut is_compact, mut ckpt_done) = (false, false);
+    let (mut gen_tok, mut gen_secs) = (0u64, 0i64);
+    let mut last_tps: Option<f64> = None;
+    let mut pending_gen: Option<(i64, u64)> = None;
 
-    for (line_idx, line) in reader.lines().map_while(Result::ok).enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(step) = serde_json::from_str::<TranscriptStep>(&line) else {
-            continue;
+    let acc_gen =
+        |pending: Option<(i64, u64)>, end_ep: Option<i64>, tok: &mut u64, secs: &mut i64| {
+            if let (Some((s, o)), Some(e)) = (pending, end_ep)
+                && o > 0
+                && e >= s
+                && (e - s) <= 600
+            {
+                *tok = tok.saturating_add(o);
+                *secs = secs.saturating_add((e - s).max(1));
+            }
         };
 
-        let step_epoch = parse_iso8601_to_epoch(step.created_at.trim());
-        if let (Some((start_ep, out_tok)), Some(end_ep)) = (pending_model_gen.take(), step_epoch)
-            && out_tok > 0
-            && end_ep >= start_ep
-            && (end_ep - start_ep) <= 600
-        {
-            let dt = (end_ep - start_ep).max(1);
-            turn_gen_tokens = turn_gen_tokens.saturating_add(out_tok);
-            turn_gen_secs = turn_gen_secs.saturating_add(dt);
-        }
-
-        let content_truncated = step.truncated_fields.iter().any(|f| f == "content");
+    if for_each_transcript_step(&path, 0, |line_idx, step| {
+        let step_ep = parse_iso8601_to_epoch(step.created_at.trim());
+        acc_gen(pending_gen.take(), step_ep, &mut gen_tok, &mut gen_secs);
+        let trunc = step.content_truncated();
         let ts = format_iso_local_datetime(&step.created_at);
 
-        if step.source == "USER_EXPLICIT" && step.step_type == "USER_INPUT" {
+        if step.is_user() {
             if let Some(m) = extract_model_selection(&step.content) {
                 detected_model = m;
             }
             let user_text = extract_user_request(&step.content);
             if !user_text.is_empty() {
-                if turn_gen_tokens > 0 && turn_gen_secs > 0 {
-                    last_measured_tps = Some(turn_gen_tokens as f64 / turn_gen_secs as f64);
+                if gen_tok > 0 && gen_secs > 0 {
+                    last_tps = Some(gen_tok as f64 / gen_secs as f64);
                 }
-                turn_gen_tokens = 0;
-                turn_gen_secs = 0;
-
-                // Flush any previous user turn as at most ONE assistant reply before starting new turn.
+                (gen_tok, gen_secs) = (0, 0);
                 turn.flush_into(&mut messages, &mut truncated_targets, false);
-
-                current_turn_is_compact = is_compact_slash_prompt(&user_text);
-                checkpoint_done_in_turn = false;
-
+                is_compact = is_compact_slash_prompt(&user_text);
+                ckpt_done = false;
                 let msg_idx = messages.len();
                 messages.push(ChatMessage {
                     role: MessageRole::User,
@@ -702,20 +613,17 @@ pub(crate) fn load_session_transcript_in_dir(
                     thinking: None,
                     content: user_text,
                 });
-                if content_truncated {
+                if trunc {
                     truncated_targets.push((line_idx, msg_idx, true));
                 }
                 turn = PendingAssistantTurn::new(true);
             }
-        } else if step.source == "SYSTEM"
-            && step.step_type == "CHECKPOINT"
-            && step.status.eq_ignore_ascii_case("DONE")
-        {
+        } else if step.is_checkpoint() && step.is_done() {
             if step.output_tokens > 0 {
                 context_tokens = step.output_tokens;
             }
-            if current_turn_is_compact {
-                checkpoint_done_in_turn = true;
+            if is_compact {
+                ckpt_done = true;
                 turn.completed = true;
                 if turn.final_answer.is_none() {
                     turn.final_answer = Some((
@@ -726,7 +634,7 @@ pub(crate) fn load_session_transcript_in_dir(
                     ));
                 }
             }
-        } else if step.source == "MODEL" && step.step_type == "PLANNER_RESPONSE" {
+        } else if step.is_planner() {
             if let Some(disp) = resolve_model_slug_to_display(&step.model) {
                 detected_model = disp;
             }
@@ -735,92 +643,79 @@ pub(crate) fn load_session_transcript_in_dir(
                 context_tokens = total_in;
             }
             if step.output_tokens > 0 {
-                pending_model_gen = step_epoch.map(|ep| (ep, step.output_tokens));
+                pending_gen = step_ep.map(|ep| (ep, step.output_tokens));
             }
-
-            let trimmed_thinking = step.thinking.trim();
-            if !trimmed_thinking.is_empty() {
-                turn.thinking_parts.push(trimmed_thinking.to_string());
+            if !step.thinking.trim().is_empty() {
+                turn.thinking_parts.push(step.thinking.trim().to_string());
             }
-
             let content = step.content.trim().to_string();
+            let has_body = !content.is_empty() || trunc;
             if step.tool_calls.is_empty() {
-                if !content.is_empty() || content_truncated {
-                    turn.final_answer = Some((line_idx, content, content_truncated, ts));
+                if has_body {
+                    turn.final_answer = Some((line_idx, content, trunc, ts));
                     turn.completed = true;
                 }
             } else {
-                // Model invoked tools — turn is still actively working! Never emit per-tool reply spam.
-                if !checkpoint_done_in_turn {
+                if !ckpt_done {
                     turn.completed = false;
                 }
-                if !content.is_empty() || content_truncated {
-                    turn.fallback_partial = Some((line_idx, content, content_truncated, ts));
+                if has_body {
+                    turn.fallback_partial = Some((line_idx, content, trunc, ts));
                 }
             }
         }
+    })
+    .is_none()
+    {
+        return empty_transcript(session, detected_model, stamp);
     }
 
     let is_turn_pending = turn.flush_into(&mut messages, &mut truncated_targets, true);
-
-    if !truncated_targets.is_empty() {
-        let full_path = path.with_file_name("transcript_full.jsonl");
-        if let Ok(full_file) = File::open(full_path) {
-            let full_reader = BufReader::new(full_file);
-            let mut target_pos = 0usize;
-            for (idx, full_line) in full_reader.lines().map_while(Result::ok).enumerate() {
-                if target_pos >= truncated_targets.len() {
-                    break;
-                }
-                let (want_line, msg_idx, is_user) = truncated_targets[target_pos];
-                if idx == want_line {
-                    if let Ok(full_step) = serde_json::from_str::<TranscriptStep>(&full_line) {
-                        if is_user {
-                            if let Some(m) = extract_model_selection(&full_step.content) {
-                                detected_model = m;
-                            }
-                            let full_req = extract_user_request(&full_step.content);
-                            if !full_req.is_empty() {
-                                messages[msg_idx].content = full_req;
-                            }
-                        } else {
-                            let full_text = full_step.content.trim().to_string();
-                            if !full_text.is_empty() {
-                                messages[msg_idx].content = full_text;
-                            }
+    if !truncated_targets.is_empty()
+        && let Ok(full_file) = File::open(path.with_file_name("transcript_full.jsonl"))
+    {
+        let mut pos = 0;
+        for (idx, line) in BufReader::new(full_file)
+            .lines()
+            .map_while(Result::ok)
+            .enumerate()
+        {
+            let Some(&(want_line, msg_idx, is_user)) = truncated_targets.get(pos) else {
+                break;
+            };
+            if idx == want_line {
+                if let Ok(fs) = serde_json::from_str::<TranscriptStep>(&line) {
+                    if is_user {
+                        if let Some(m) = extract_model_selection(&fs.content) {
+                            detected_model = m;
                         }
+                        let req = extract_user_request(&fs.content);
+                        if !req.is_empty() {
+                            messages[msg_idx].content = req;
+                        }
+                    } else if !fs.content.trim().is_empty() {
+                        messages[msg_idx].content = fs.content.trim().to_string();
                     }
-                    target_pos += 1;
                 }
+                pos += 1;
             }
         }
     }
 
-    if let Some((start_ep, out_tok)) = pending_model_gen.take()
-        && let Some((_, mtime)) = stamp
-        && let Some(end_ep) = mtime
-            .duration_since(UNIX_EPOCH)
+    let mtime_ep = stamp.and_then(|(_, m)| {
+        m.duration_since(UNIX_EPOCH)
             .ok()
             .map(|d| d.as_secs() as i64)
-        && out_tok > 0
-        && end_ep >= start_ep
-        && (end_ep - start_ep) <= 600
-    {
-        let dt = (end_ep - start_ep).max(1);
-        turn_gen_tokens = turn_gen_tokens.saturating_add(out_tok);
-        turn_gen_secs = turn_gen_secs.saturating_add(dt);
-    }
-
-    let token_speed_tps = if turn_gen_tokens > 0 && turn_gen_secs > 0 {
-        Some(turn_gen_tokens as f64 / turn_gen_secs as f64)
+    });
+    acc_gen(pending_gen.take(), mtime_ep, &mut gen_tok, &mut gen_secs);
+    let token_speed_tps = if gen_tok > 0 && gen_secs > 0 {
+        Some(gen_tok as f64 / gen_secs as f64)
     } else {
-        last_measured_tps
+        last_tps
     };
-
     if messages.is_empty() && !is_turn_pending {
         messages = fallback_messages_for_session(session);
     }
-
     SessionTranscript {
         messages,
         model_name: detected_model,
@@ -843,36 +738,33 @@ struct CachedTranscriptTokens {
 type TokenCacheMap = HashMap<PathBuf, (TranscriptStamp, CachedTranscriptTokens)>;
 static SESSION_TOKEN_CACHE: OnceLock<Mutex<TokenCacheMap>> = OnceLock::new();
 
+fn add_bucket(
+    map: &mut HashMap<String, TokenBucketTotals>,
+    key: String,
+    delta: &TokenBucketTotals,
+) {
+    map.entry(key).or_default().add_assign(delta);
+}
+
 fn load_cached_transcript_tokens(path: &Path) -> Option<CachedTranscriptTokens> {
-    let meta = fs::metadata(path).ok()?;
-    let modified = meta.modified().ok()?;
-    let stamp: TranscriptStamp = (meta.len(), modified);
-
+    let stamp = path_stamp(path)?;
     let cache = SESSION_TOKEN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some((cached_stamp, cached)) = guard.get(path)
-        && *cached_stamp == stamp
+    if let Ok(g) = cache.lock()
+        && let Some((st, c)) = g.get(path)
+        && *st == stamp
     {
-        return Some(cached.clone());
+        return Some(c.clone());
     }
-
-    let file = File::open(path).ok()?;
     let mut cached = CachedTranscriptTokens::default();
     let mut active_model = String::new();
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(step) = serde_json::from_str::<TranscriptStep>(&line) else {
-            continue;
-        };
+    for_each_transcript_step(path, 0, |_, step| {
         if !step.content.is_empty()
             && let Some(m) = extract_model_selection(&step.content)
         {
             active_model = m;
         }
         if step.input_tokens == 0 && step.cache_read_tokens == 0 && step.output_tokens == 0 {
-            continue;
+            return;
         }
         let step_model = if !step.model.trim().is_empty() {
             step.model.trim()
@@ -893,36 +785,27 @@ fn load_cached_transcript_tokens(path: &Path) -> Option<CachedTranscriptTokens> 
             ),
         };
         cached.totals.add_assign(&step_tot);
-        cached
-            .by_model
-            .entry(norm_model.clone())
-            .or_default()
-            .add_assign(&step_tot);
-
-        let local_dt = format_iso_local_datetime(&step.created_at);
-        if local_dt.len() >= 10 && local_dt.as_bytes()[4] == b'-' && local_dt.as_bytes()[7] == b'-'
-        {
-            let ymd = local_dt[..10].to_string();
+        add_bucket(&mut cached.by_model, norm_model.clone(), &step_tot);
+        let dt = format_iso_local_datetime(&step.created_at);
+        if dt.len() >= 10 && dt.as_bytes()[4] == b'-' && dt.as_bytes()[7] == b'-' {
+            let ymd = dt[..10].to_string();
             cached
                 .by_ymd
                 .entry(ymd.clone())
                 .or_default()
                 .add_assign(&step_tot);
-            cached
-                .by_ymd_model
-                .entry(ymd.clone())
-                .or_default()
-                .entry(norm_model)
-                .or_default()
-                .add_assign(&step_tot);
+            add_bucket(
+                cached.by_ymd_model.entry(ymd.clone()).or_default(),
+                norm_model,
+                &step_tot,
+            );
             if ymd > cached.last_ymd {
                 cached.last_ymd = ymd;
             }
         }
-    }
-
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(path.to_path_buf(), (stamp, cached.clone()));
+    })?;
+    if let Ok(mut g) = cache.lock() {
+        g.insert(path.to_path_buf(), (stamp, cached.clone()));
     }
     Some(cached)
 }
@@ -944,14 +827,6 @@ fn token_ledger_cache() -> &'static Mutex<HashMap<PathBuf, CachedTokenLedgerStat
     LEDGER.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub(crate) fn path_stamp(path: &Path) -> Option<TranscriptStamp> {
-    let meta = fs::metadata(path).ok()?;
-    let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-    Some((meta.len(), modified))
-}
-
-/// Aggregates total, today, 7-day, current-session, and ranked per-session token usage from `transcript.jsonl` files,
-/// rolling subagent sessions (via SQLite `parent_conversation_id`) up into their parent root session.
 pub fn collect_token_usage_summary_in_dir(
     cli_dir: &Path,
     sessions: &[SessionItem],
@@ -973,185 +848,134 @@ pub fn collect_token_usage_summary_in_dir(
         cutoff_7d_ymd.to_string(),
     );
 
-    let mut prev_state = token_ledger_cache()
+    let mut prev = token_ledger_cache()
         .lock()
         .ok()
-        .and_then(|guard| guard.get(cli_dir).cloned())
+        .and_then(|g| g.get(cli_dir).cloned())
         .unwrap_or_default();
 
-    let brain_unchanged =
-        prev_state.brain_dir_stamp == brain_dir_stamp && brain_dir_stamp.is_some();
+    let brain_unchanged = prev.brain_dir_stamp == brain_dir_stamp && brain_dir_stamp.is_some();
     if !brain_unchanged {
-        let mut scanned = BTreeSet::new();
-        if let Ok(rd) = fs::read_dir(&brain_dir) {
-            for entry in rd.flatten() {
-                if entry.path().is_dir()
-                    && let Some(sid) = entry.file_name().to_str()
-                    && !sid.starts_with('.')
-                {
-                    scanned.insert(sid.to_string());
-                }
-            }
-        }
-        prev_state.brain_ids = scanned;
-        prev_state.brain_dir_stamp = brain_dir_stamp;
+        prev.brain_ids = fs::read_dir(&brain_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| {
+                e.file_name()
+                    .to_str()
+                    .filter(|s| !s.starts_with('.'))
+                    .map(str::to_owned)
+            })
+            .collect();
+        prev.brain_dir_stamp = brain_dir_stamp;
     }
 
-    let mut seen_ids: BTreeSet<String> = prev_state.brain_ids.clone();
-    for sid in &session_ids {
-        seen_ids.insert(sid.clone());
-    }
+    let mut seen_ids = prev.brain_ids.clone();
+    seen_ids.extend(session_ids);
 
-    let db_unchanged = prev_state.db_stamp == db_stamp;
+    let db_unchanged = prev.db_stamp == db_stamp;
     if !db_unchanged {
-        prev_state.parent_map.clear();
-        prev_state.hidden_companion_ids.clear();
-        if db_path.is_file()
-            && let Ok(conn) = Connection::open_with_flags(
-                &db_path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-        {
+        prev.parent_map.clear();
+        prev.hidden_companion_ids.clear();
+        let _ = with_cached_readonly_sqlite(&db_path, |conn| {
             if let Ok(mut stmt) = conn.prepare(
-                "SELECT conversation_id, COALESCE(parent_conversation_id, '')
-                 FROM conversation_summaries
-                 WHERE parent_conversation_id IS NOT NULL AND parent_conversation_id != ''",
-            ) && let Ok(rows) = stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            }) {
-                for (cid, parent) in rows.flatten() {
-                    if !cid.is_empty() && !parent.is_empty() {
-                        prev_state.parent_map.insert(cid, parent);
-                    }
-                }
-            }
-            let (dynamic_agent, _) = resolve_companion_agent_identity();
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT conversation_id
-                 FROM conversation_summaries
-                 WHERE agent_name = ?1
-                    OR agent_name = ?2
-                    OR workspace_uris LIKE '%ratatui-anticli-companion%'",
-            ) && let Ok(rows) = stmt
-                .query_map(params![COMPANION_AGENT_NAME, dynamic_agent], |row| {
-                    row.get::<_, String>(0)
-                })
+                "SELECT conversation_id, COALESCE(parent_conversation_id, '') FROM conversation_summaries WHERE parent_conversation_id IS NOT NULL AND parent_conversation_id != ''",
+            ) && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
             {
-                for cid in rows.flatten() {
-                    if !cid.is_empty() {
-                        prev_state.hidden_companion_ids.insert(cid);
-                    }
+                for (cid, p) in rows.flatten().filter(|(c, p)| !c.is_empty() && !p.is_empty()) {
+                    prev.parent_map.insert(cid, p);
                 }
             }
-        }
-        prev_state.db_stamp = db_stamp;
+            let (dyn_agent, _) = resolve_companion_agent_identity();
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT conversation_id FROM conversation_summaries WHERE agent_name = ?1 OR agent_name = ?2 OR workspace_uris LIKE '%ratatui-anticli-companion%'",
+            ) && let Ok(rows) = stmt.query_map(params![COMPANION_AGENT_NAME, dyn_agent], |r| r.get::<_, String>(0))
+            {
+                prev.hidden_companion_ids.extend(rows.flatten().filter(|c| !c.is_empty()));
+            }
+        });
+        prev.db_stamp = db_stamp;
     }
 
-    let mut stamps_changed = !brain_unchanged
+    let mut changed = !brain_unchanged
         || !db_unchanged
-        || prev_state.last_key.as_ref() != Some(&req_key)
-        || prev_state.transcript_stamps.len() != seen_ids.len();
-    let mut fresh_stamps: HashMap<String, Option<TranscriptStamp>> =
-        HashMap::with_capacity(seen_ids.len());
+        || prev.last_key.as_ref() != Some(&req_key)
+        || prev.transcript_stamps.len() != seen_ids.len();
+    let mut fresh_stamps = HashMap::with_capacity(seen_ids.len());
     for sid in &seen_ids {
-        if prev_state.hidden_companion_ids.contains(sid) {
-            fresh_stamps.insert(sid.clone(), None);
-            continue;
-        }
-        let st = path_stamp(&transcript_path_in_dir(cli_dir, sid));
-        if !stamps_changed && prev_state.transcript_stamps.get(sid) != Some(&st) {
-            stamps_changed = true;
+        let st = (!prev.hidden_companion_ids.contains(sid))
+            .then(|| path_stamp(&transcript_path_in_dir(cli_dir, sid)))
+            .flatten();
+        if !changed && prev.transcript_stamps.get(sid) != Some(&st) {
+            changed = true;
         }
         fresh_stamps.insert(sid.clone(), st);
     }
-    if !stamps_changed {
-        return prev_state.summary;
+    if !changed {
+        return prev.summary;
     }
 
     let mut summary = TokenUsageSummary::default();
-    let parent_map = &prev_state.parent_map;
-    let hidden_companion_ids = &prev_state.hidden_companion_ids;
-
-    let resolve_owner = |sid: &str| -> String {
-        let mut cur = sid.to_string();
-        for _ in 0..8 {
-            let Some(parent) = parent_map.get(&cur) else {
-                break;
-            };
-            if parent.is_empty() || parent == &cur {
-                break;
-            }
-            cur = parent.clone();
-        }
-        cur
-    };
-
-    let mut per_session_map: HashMap<String, (TokenBucketTotals, String)> = HashMap::new();
-    let mut today_session_map: HashMap<String, TokenBucketTotals> = HashMap::new();
-    let mut all_model_map: HashMap<String, TokenBucketTotals> = HashMap::new();
-    let mut today_model_map: HashMap<String, TokenBucketTotals> = HashMap::new();
-    let mut current_model_map: HashMap<String, TokenBucketTotals> = HashMap::new();
+    let (mut per_sess, mut today_sess, mut all_m, mut today_m, mut cur_m) = (
+        HashMap::<String, (TokenBucketTotals, String)>::new(),
+        HashMap::<String, TokenBucketTotals>::new(),
+        HashMap::<String, TokenBucketTotals>::new(),
+        HashMap::<String, TokenBucketTotals>::new(),
+        HashMap::<String, TokenBucketTotals>::new(),
+    );
 
     for sid in &seen_ids {
-        if hidden_companion_ids.contains(sid) {
+        if prev.hidden_companion_ids.contains(sid) {
             continue;
         }
-        let path = transcript_path_in_dir(cli_dir, sid);
-        let Some(cached) = load_cached_transcript_tokens(&path) else {
+        let Some(c) = load_cached_transcript_tokens(&transcript_path_in_dir(cli_dir, sid)) else {
             continue;
         };
-        if cached.totals.total() == 0 {
+        if c.totals.total() == 0 {
             continue;
         }
-        summary.all_time.add_assign(&cached.totals);
-        for (model, bucket) in &cached.by_model {
-            all_model_map
-                .entry(model.clone())
-                .or_default()
-                .add_assign(bucket);
+        summary.all_time.add_assign(&c.totals);
+        for (m, b) in &c.by_model {
+            add_bucket(&mut all_m, m.clone(), b);
         }
-        let owner_sid = resolve_owner(sid);
-        for (ymd, bucket) in &cached.by_ymd {
-            *summary.daily_totals.entry(ymd.clone()).or_insert(0) += bucket.total();
+        let mut owner = sid.clone();
+        for _ in 0..8 {
+            match prev.parent_map.get(&owner) {
+                Some(p) if !p.is_empty() && p != &owner => owner = p.clone(),
+                _ => break,
+            }
+        }
+        for (ymd, b) in &c.by_ymd {
+            *summary.daily_totals.entry(ymd.clone()).or_insert(0) += b.total();
             if ymd == today_ymd {
-                summary.today.add_assign(bucket);
-                today_session_map
-                    .entry(owner_sid.clone())
-                    .or_default()
-                    .add_assign(bucket);
+                summary.today.add_assign(b);
+                add_bucket(&mut today_sess, owner.clone(), b);
             }
             if !cutoff_7d_ymd.is_empty() && ymd.as_str() >= cutoff_7d_ymd {
-                summary.last_7d.add_assign(bucket);
+                summary.last_7d.add_assign(b);
             }
         }
-        if let Some(today_models) = cached.by_ymd_model.get(today_ymd) {
-            for (model, bucket) in today_models {
-                today_model_map
-                    .entry(model.clone())
-                    .or_default()
-                    .add_assign(bucket);
+        if let Some(tm) = c.by_ymd_model.get(today_ymd) {
+            for (m, b) in tm {
+                add_bucket(&mut today_m, m.clone(), b);
             }
         }
-        if active_session_id == Some(owner_sid.as_str()) {
-            summary.current_session.add_assign(&cached.totals);
-            for (model, bucket) in &cached.by_model {
-                current_model_map
-                    .entry(model.clone())
-                    .or_default()
-                    .add_assign(bucket);
+        if active_session_id == Some(owner.as_str()) {
+            summary.current_session.add_assign(&c.totals);
+            for (m, b) in &c.by_model {
+                add_bucket(&mut cur_m, m.clone(), b);
             }
         }
-        let entry = per_session_map
-            .entry(owner_sid)
-            .or_insert_with(|| (TokenBucketTotals::default(), String::new()));
-        entry.0.add_assign(&cached.totals);
-        if cached.last_ymd > entry.1 {
-            entry.1 = cached.last_ymd;
+        let entry = per_sess.entry(owner).or_default();
+        entry.0.add_assign(&c.totals);
+        if c.last_ymd > entry.1 {
+            entry.1 = c.last_ymd;
         }
     }
 
-    let sort_models = |map: HashMap<String, TokenBucketTotals>| -> Vec<ModelTokenSummary> {
-        let mut out: Vec<ModelTokenSummary> = map
+    let sort_models = |map: HashMap<String, TokenBucketTotals>| {
+        let mut out: Vec<_> = map
             .into_iter()
             .filter(|(_, t)| t.total() > 0)
             .map(|(model, totals)| ModelTokenSummary { model, totals })
@@ -1164,51 +988,52 @@ pub fn collect_token_usage_summary_in_dir(
         });
         out
     };
-    summary.all_time_by_model = sort_models(all_model_map);
-    summary.today_by_model = sort_models(today_model_map);
-    summary.current_session_by_model = sort_models(current_model_map);
+    (
+        summary.all_time_by_model,
+        summary.today_by_model,
+        summary.current_session_by_model,
+    ) = (sort_models(all_m), sort_models(today_m), sort_models(cur_m));
 
-    summary.today_per_session = today_session_map
-        .into_iter()
-        .filter(|(_, t)| t.total() > 0)
-        .map(|(session_id, totals)| SessionTokenSummary {
-            session_id,
-            totals,
-            last_active_ymd: today_ymd.to_string(),
-        })
-        .collect();
-    summary.today_per_session.sort_by(|a, b| {
-        b.totals
-            .total()
-            .cmp(&a.totals.total())
-            .then_with(|| a.session_id.cmp(&b.session_id))
-    });
-
-    summary.per_session = per_session_map
-        .into_iter()
-        .map(
-            |(session_id, (totals, last_active_ymd))| SessionTokenSummary {
+    let sort_sessions = |mut list: Vec<SessionTokenSummary>| {
+        list.retain(|s| s.totals.total() > 0);
+        list.sort_by(|a, b| {
+            b.totals
+                .total()
+                .cmp(&a.totals.total())
+                .then_with(|| b.last_active_ymd.cmp(&a.last_active_ymd))
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        list
+    };
+    summary.today_per_session = sort_sessions(
+        today_sess
+            .into_iter()
+            .map(|(session_id, totals)| SessionTokenSummary {
                 session_id,
                 totals,
-                last_active_ymd,
-            },
-        )
-        .collect();
-
-    summary.per_session.sort_by(|a, b| {
-        b.totals
-            .total()
-            .cmp(&a.totals.total())
-            .then_with(|| b.last_active_ymd.cmp(&a.last_active_ymd))
-            .then_with(|| a.session_id.cmp(&b.session_id))
-    });
+                last_active_ymd: today_ymd.into(),
+            })
+            .collect(),
+    );
+    summary.per_session = sort_sessions(
+        per_sess
+            .into_iter()
+            .map(
+                |(session_id, (totals, last_active_ymd))| SessionTokenSummary {
+                    session_id,
+                    totals,
+                    last_active_ymd,
+                },
+            )
+            .collect(),
+    );
     summary.session_count = summary.per_session.len();
 
-    prev_state.last_key = Some(req_key);
-    prev_state.transcript_stamps = fresh_stamps;
-    prev_state.summary = summary.clone();
-    if let Ok(mut guard) = token_ledger_cache().lock() {
-        guard.insert(cli_dir.to_path_buf(), prev_state);
+    prev.last_key = Some(req_key);
+    prev.transcript_stamps = fresh_stamps;
+    prev.summary = summary.clone();
+    if let Ok(mut g) = token_ledger_cache().lock() {
+        g.insert(cli_dir.to_path_buf(), prev);
     }
     summary
 }
@@ -1220,14 +1045,12 @@ pub fn collect_token_usage_summary(
     let Some(cli_dir) = antigravity_cli_dir() else {
         return TokenUsageSummary::default();
     };
-    let today_ymd = today_local_ymd_str();
-    let cutoff_7d_ymd = local_ymd_days_ago(6);
     collect_token_usage_summary_in_dir(
         &cli_dir,
         sessions,
         active_session_id,
-        &today_ymd,
-        &cutoff_7d_ymd,
+        &today_local_ymd_str(),
+        &local_ymd_days_ago(6),
     )
 }
 
@@ -1247,17 +1070,20 @@ pub(crate) fn clean_step_text_field(raw: &str) -> String {
         .join(" ")
 }
 
-fn unquote_tool_arg(val: Option<&serde_json::Value>) -> String {
+fn unquote_tool_arg(val: Option<&Value>) -> String {
     let raw = match val {
-        Some(serde_json::Value::String(s)) => s.trim().to_string(),
-        Some(serde_json::Value::Number(n)) => return n.to_string(),
-        Some(serde_json::Value::Bool(b)) => return b.to_string(),
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => return n.to_string(),
+        Some(Value::Bool(b)) => return b.to_string(),
         _ => return String::new(),
     };
-    if let Ok(inner) = serde_json::from_str::<String>(&raw) {
-        return inner.trim().to_string();
-    }
-    raw.trim_matches('"').trim().to_string()
+    serde_json::from_str::<String>(&raw)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| raw.trim_matches('"').trim().to_string())
+}
+
+fn arg_str(args: Option<&Value>, key: &str) -> String {
+    unquote_tool_arg(args.and_then(|a| a.get(key)))
 }
 
 fn basename_display(path_str: &str) -> String {
@@ -1270,11 +1096,11 @@ fn basename_display(path_str: &str) -> String {
 }
 
 fn short_path_display(path_str: &str) -> String {
-    let trimmed = path_str.trim();
-    if trimmed.is_empty() {
+    let t = path_str.trim();
+    if t.is_empty() {
         return String::new();
     }
-    let parts: Vec<&str> = Path::new(trimmed)
+    let parts: Vec<&str> = Path::new(t)
         .components()
         .filter_map(|c| match c {
             std::path::Component::Normal(s) => s.to_str(),
@@ -1284,291 +1110,149 @@ fn short_path_display(path_str: &str) -> String {
     if parts.len() >= 2 {
         format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
     } else {
-        basename_display(trimmed)
+        basename_display(t)
     }
 }
 
-fn parse_update_steps_arg(args: Option<&serde_json::Value>) -> Option<Vec<LiveChecklistItem>> {
-    let steps_val = args.and_then(|a| a.get("steps"))?;
+fn parse_update_steps_arg(args: Option<&Value>) -> Option<Vec<LiveChecklistItem>> {
     let parsed_val;
-    let arr = match steps_val {
-        serde_json::Value::Array(items) => items,
-        serde_json::Value::String(raw) => {
+    let arr = match args.and_then(|a| a.get("steps"))? {
+        Value::Array(items) => items,
+        Value::String(raw) => {
             let trimmed = raw.trim();
-            let unquoted = serde_json::from_str::<String>(trimmed)
-                .ok()
-                .unwrap_or_else(|| trimmed.to_string());
-            parsed_val = serde_json::from_str::<serde_json::Value>(&unquoted).ok()?;
+            let unq =
+                serde_json::from_str::<String>(trimmed).unwrap_or_else(|_| trimmed.to_string());
+            parsed_val = serde_json::from_str::<Value>(&unq).ok()?;
             parsed_val.as_array()?
         }
         _ => return None,
     };
-
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        let title = item
-            .get("title")
-            .and_then(|v| v.as_str())
-            .map(clean_step_text_field)
-            .unwrap_or_default();
-        if title.is_empty() {
-            continue;
-        }
-        let status = item
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let state = match status.as_str() {
-            "done" | "completed" => LiveStepState::Done,
-            "in_progress" | "running" | "active" => LiveStepState::Running,
-            "failed" | "error" => LiveStepState::Failed,
-            "skipped" => LiveStepState::Skipped,
-            _ => LiveStepState::Pending,
-        };
-        out.push(LiveChecklistItem { title, state });
-    }
+    let out: Vec<_> = arr
+        .iter()
+        .filter_map(|item| {
+            let title = clean_step_text_field(item.get("title")?.as_str()?);
+            if title.is_empty() {
+                return None;
+            }
+            let st = item
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let state = match st.as_str() {
+                "done" | "completed" => LiveStepState::Done,
+                "in_progress" | "running" | "active" => LiveStepState::Running,
+                "failed" | "error" => LiveStepState::Failed,
+                "skipped" => LiveStepState::Skipped,
+                _ => LiveStepState::Pending,
+            };
+            Some(LiveChecklistItem { title, state })
+        })
+        .collect();
     (!out.is_empty()).then_some(out)
 }
 
-fn describe_tool_call_cli(tc: &serde_json::Value) -> Option<(String, String)> {
-    let name = tc.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
-    if name.is_empty() {
-        return None;
-    }
+#[rustfmt::skip]
+fn describe_tool_call_cli(tc: &Value) -> Option<(String, String)> {
+    let name = tc.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    if name.is_empty() { return None; }
     let args = tc.get("args");
-    let path_str =
-        unquote_tool_arg(args.and_then(|a| a.get("Path").or_else(|| a.get("AbsolutePath"))));
-    let target_file = unquote_tool_arg(args.and_then(|a| a.get("TargetFile")));
-
-    let pair = match name {
+    let path_str = unquote_tool_arg(args.and_then(|a| a.get("Path").or_else(|| a.get("AbsolutePath"))));
+    let file_or = |fb: &str| {
+        let p = if !path_str.is_empty() { path_str.clone() } else { arg_str(args, "TargetFile") };
+        if p.is_empty() { fb.into() } else { short_path_display(&p) }
+    };
+    let query_at = |q: String, p: String| match (q.is_empty(), p.is_empty()) {
+        (false, false) => format!("{} @ {}", truncate_chars_with_ellipsis(&q, 20), basename_display(&p)),
+        (false, true) => truncate_chars_with_ellipsis(&q, 32),
+        _ => short_path_display(&p),
+    };
+    let (lbl, detail) = match name {
         "read_file" | "view_file" => {
-            let p = if !path_str.is_empty() {
-                short_path_display(&path_str)
-            } else {
-                "文件".to_string()
-            };
-            let start_l = unquote_tool_arg(args.and_then(|a| a.get("StartLine")));
-            let end_l = unquote_tool_arg(args.and_then(|a| a.get("EndLine")));
-            let detail = match (start_l.is_empty(), end_l.is_empty()) {
-                (false, false) => format!("{p} (L{start_l}-L{end_l})"),
-                (false, true) => format!("{p} (L{start_l}+)"),
+            let p = if path_str.is_empty() { "文件".into() } else { short_path_display(&path_str) };
+            let (s, e) = (arg_str(args, "StartLine"), arg_str(args, "EndLine"));
+            let d = match (s.is_empty(), e.is_empty()) {
+                (false, false) => format!("{p} (L{s}-L{e})"),
+                (false, true) => format!("{p} (L{s}+)"),
                 _ => p,
             };
-            ("Read".to_string(), detail)
+            ("Read", d)
         }
-        "edit_file" | "replace_file_content" | "multi_replace_file_content" => {
-            let raw_p = if !path_str.is_empty() {
-                path_str
-            } else {
-                target_file
-            };
-            let p = if raw_p.is_empty() {
-                "代码文件".to_string()
-            } else {
-                short_path_display(&raw_p)
-            };
-            ("Edit".to_string(), p)
-        }
-        "write_file" | "write_to_file" => {
-            let raw_p = if !path_str.is_empty() {
-                path_str
-            } else {
-                target_file
-            };
-            let p = if raw_p.is_empty() {
-                "新文件".to_string()
-            } else {
-                short_path_display(&raw_p)
-            };
-            ("Write".to_string(), p)
-        }
+        "edit_file" | "replace_file_content" | "multi_replace_file_content" => ("Edit", file_or("代码文件")),
+        "write_file" | "write_to_file" => ("Write", file_or("新文件")),
         "run_command" => {
-            let summary = unquote_tool_arg(args.and_then(|a| a.get("toolSummary")));
-            let detail = if !summary.is_empty() {
-                truncate_chars_with_ellipsis(&summary, 36)
-            } else {
-                let cmd_line = unquote_tool_arg(args.and_then(|a| a.get("CommandLine")));
-                if cmd_line.is_empty() {
-                    "终端命令".to_string()
-                } else {
-                    truncate_chars_with_ellipsis(&cmd_line, 36)
-                }
-            };
-            ("Bash".to_string(), detail)
+            let s = arg_str(args, "toolSummary");
+            let c = if !s.is_empty() { s } else { arg_str(args, "CommandLine") };
+            ("Bash", if c.is_empty() { "终端命令".into() } else { truncate_chars_with_ellipsis(&c, 36) })
         }
-        "grep_search" => {
-            let query = unquote_tool_arg(args.and_then(|a| a.get("Query")));
-            let spath = unquote_tool_arg(args.and_then(|a| a.get("SearchPath")));
-            let detail = if !query.is_empty() && !spath.is_empty() {
-                format!(
-                    "{} @ {}",
-                    truncate_chars_with_ellipsis(&query, 20),
-                    basename_display(&spath)
-                )
-            } else if !query.is_empty() {
-                truncate_chars_with_ellipsis(&query, 32)
-            } else {
-                short_path_display(&spath)
-            };
-            ("Grep".to_string(), detail)
-        }
-        "find_by_name" => {
-            let pat = unquote_tool_arg(args.and_then(|a| a.get("Pattern")));
-            let dir = unquote_tool_arg(args.and_then(|a| a.get("SearchDirectory")));
-            let detail = if !pat.is_empty() && !dir.is_empty() {
-                format!(
-                    "{} @ {}",
-                    truncate_chars_with_ellipsis(&pat, 20),
-                    basename_display(&dir)
-                )
-            } else if !pat.is_empty() {
-                truncate_chars_with_ellipsis(&pat, 32)
-            } else {
-                short_path_display(&dir)
-            };
-            ("Find".to_string(), detail)
-        }
+        "grep_search" => ("Grep", query_at(arg_str(args, "Query"), arg_str(args, "SearchPath"))),
+        "find_by_name" => ("Find", query_at(arg_str(args, "Pattern"), arg_str(args, "SearchDirectory"))),
         "list_dir" => {
-            let dir = unquote_tool_arg(args.and_then(|a| a.get("DirectoryPath")));
-            let detail = if dir.is_empty() {
-                "目录".to_string()
-            } else {
-                short_path_display(&dir)
-            };
-            ("List".to_string(), detail)
+            let d = arg_str(args, "DirectoryPath");
+            ("List", if d.is_empty() { "目录".into() } else { short_path_display(&d) })
         }
-        "search_web" => {
-            let q = unquote_tool_arg(args.and_then(|a| a.get("query")));
-            ("Web".to_string(), truncate_chars_with_ellipsis(&q, 32))
-        }
+        "search_web" => ("Web", truncate_chars_with_ellipsis(&arg_str(args, "query"), 32)),
         "invoke_subagent" => {
-            let role = unquote_tool_arg(args.and_then(|a| a.get("Role")));
-            let kind = unquote_tool_arg(args.and_then(|a| a.get("TypeName")));
-            let detail = match (role.is_empty(), kind.is_empty()) {
-                (false, false) => format!("{role} ({kind})"),
-                (false, true) => role,
-                (true, false) => kind,
-                (true, true) => "子智能体".to_string(),
+            let (r, k) = (arg_str(args, "Role"), arg_str(args, "TypeName"));
+            let d = match (r.is_empty(), k.is_empty()) {
+                (false, false) => format!("{r} ({k})"), (false, true) => r, (true, false) => k, _ => "子智能体".into(),
             };
-            (
-                "Agent".to_string(),
-                truncate_chars_with_ellipsis(&detail, 34),
-            )
+            ("Agent", truncate_chars_with_ellipsis(&d, 34))
         }
-        "manage_task" => {
-            let act = unquote_tool_arg(args.and_then(|a| a.get("Action")));
-            ("Task".to_string(), act)
-        }
-        "manage_subagents" => {
-            let act = unquote_tool_arg(args.and_then(|a| a.get("Action")));
-            ("Agent".to_string(), format!("manage:{act}"))
-        }
+        "manage_task" => ("Task", arg_str(args, "Action")),
+        "manage_subagents" => ("Agent", format!("manage:{}", arg_str(args, "Action"))),
         "send_message" => {
-            let rec = unquote_tool_arg(args.and_then(|a| a.get("Recipient")));
-            (
-                "Agent".to_string(),
-                if rec.is_empty() {
-                    "发送协同消息".to_string()
-                } else {
-                    format!("msg -> {}", truncate_chars_with_ellipsis(&rec, 20))
-                },
-            )
+            let r = arg_str(args, "Recipient");
+            ("Agent", if r.is_empty() { "发送协同消息".into() } else { format!("msg -> {}", truncate_chars_with_ellipsis(&r, 20)) })
         }
-        "exit_plan_mode" => ("Plan".to_string(), "完成规划，切换执行阶段".to_string()),
-        "enter_plan_mode" => ("Plan".to_string(), "进入方案评审模式".to_string()),
+        "exit_plan_mode" => ("Plan", "完成规划，切换执行阶段".into()),
+        "enter_plan_mode" => ("Plan", "进入方案评审模式".into()),
         "ask_question" => {
-            let first_q = args
-                .and_then(|a| a.get("questions"))
-                .and_then(|q| match q {
-                    serde_json::Value::Array(arr) => arr.first().cloned(),
-                    serde_json::Value::String(s) => {
-                        serde_json::from_str::<Vec<serde_json::Value>>(s)
-                            .ok()
-                            .and_then(|v| v.into_iter().next())
-                    }
-                    _ => None,
-                })
-                .and_then(|item| {
-                    item.get("question")
-                        .and_then(|v| v.as_str())
-                        .map(ToOwned::to_owned)
-                })
-                .unwrap_or_else(|| "等待用户选择".to_string());
-            (
-                "Ask".to_string(),
-                truncate_chars_with_ellipsis(&first_q, 34),
-            )
+            let q = args.and_then(|a| a.get("questions")).and_then(|q| match q {
+                Value::Array(arr) => arr.first().cloned(),
+                Value::String(s) => serde_json::from_str::<Vec<Value>>(s).ok().and_then(|v| v.into_iter().next()),
+                _ => None,
+            }).and_then(|i| i.get("question").and_then(Value::as_str).map(str::to_owned)).unwrap_or_else(|| "等待用户选择".into());
+            ("Ask", truncate_chars_with_ellipsis(&q, 34))
         }
         "call_mcp_tool" => {
-            let srv = unquote_tool_arg(args.and_then(|a| a.get("ServerName")));
-            let tool = unquote_tool_arg(args.and_then(|a| a.get("ToolName")));
-            let detail = match (srv.is_empty(), tool.is_empty()) {
-                (false, false) => format!("{srv}/{tool}"),
-                (true, false) => tool,
-                _ => "MCP 工具".to_string(),
-            };
-            ("MCP".to_string(), truncate_chars_with_ellipsis(&detail, 34))
+            let (s, t) = (arg_str(args, "ServerName"), arg_str(args, "ToolName"));
+            let d = match (s.is_empty(), t.is_empty()) { (false, false) => format!("{s}/{t}"), (true, false) => t, _ => "MCP 工具".into() };
+            ("MCP", truncate_chars_with_ellipsis(&d, 34))
         }
         _ => {
-            let fallback_arg = args
-                .and_then(|a| a.as_object())
-                .and_then(|map| {
-                    map.values()
-                        .map(|v| unquote_tool_arg(Some(v)))
-                        .find(|s| !s.is_empty())
-                })
-                .unwrap_or_default();
-            (
-                name.to_string(),
-                truncate_chars_with_ellipsis(&fallback_arg, 32),
-            )
+            let fb = args.and_then(Value::as_object).and_then(|m| m.values().map(|v| unquote_tool_arg(Some(v))).find(|s| !s.is_empty())).unwrap_or_default();
+            (name, truncate_chars_with_ellipsis(&fb, 32))
         }
     };
-    Some(pair)
+    Some((lbl.into(), detail))
 }
 
-pub(crate) fn summarize_tool_result_step(
-    status: &str,
-    content: &str,
-) -> (LiveStepState, Option<String>) {
-    let st_upper = status.trim().to_ascii_uppercase();
-    let running_bg = content.contains("Tool is running as a background task");
-    if running_bg || matches!(st_upper.as_str(), "RUNNING" | "PENDING" | "ACTIVE") {
-        let note = running_bg.then(|| "后台运行中".to_string());
-        return (LiveStepState::Running, note);
+#[rustfmt::skip]
+pub(crate) fn summarize_tool_result_step(status: &str, content: &str) -> (LiveStepState, Option<String>) {
+    let st = status.trim().to_ascii_uppercase();
+    let bg = content.contains("Tool is running as a background task");
+    if bg || matches!(st.as_str(), "RUNNING" | "PENDING" | "ACTIVE") {
+        return (LiveStepState::Running, bg.then(|| "后台运行中".into()));
     }
     if content.contains(RATATUI_ASK_ANSWER_PREFIX) {
-        let note = if content.contains("cancelled") {
-            "已跳过"
-        } else {
-            "已提交选择"
-        };
-        return (LiveStepState::Done, Some(note.to_string()));
+        return (LiveStepState::Done, Some(if content.contains("cancelled") { "已跳过" } else { "已提交选择" }.into()));
     }
-    if matches!(st_upper.as_str(), "ERROR" | "FAILED" | "CANCELLED") {
-        return (LiveStepState::Failed, Some("失败".to_string()));
+    if matches!(st.as_str(), "ERROR" | "FAILED" | "CANCELLED") {
+        return (LiveStepState::Failed, Some("失败".into()));
     }
-
     if let Some(pos) = content.find("Command exited with code ") {
-        let rest = &content[pos + "Command exited with code ".len()..];
-        let code_str: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || *c == '-')
-            .collect();
-        if let Ok(code) = code_str.parse::<i32>() {
-            if code != 0 {
-                return (LiveStepState::Failed, Some(format!("exit {code}")));
-            }
-            return (LiveStepState::Done, Some("exit 0".to_string()));
+        let code: String = content[pos + 25..].chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
+        if let Ok(n) = code.parse::<i32>() {
+            return if n != 0 { (LiveStepState::Failed, Some(format!("exit {n}"))) } else { (LiveStepState::Done, Some("exit 0".into())) };
         }
     }
     if content.contains("Made ") && content.contains(" replacement") {
-        return (LiveStepState::Done, Some("已替换".to_string()));
+        return (LiveStepState::Done, Some("已替换".into()));
     }
     if content.starts_with("Error:") || content.contains("\nError:") {
-        return (LiveStepState::Failed, Some("错误".to_string()));
+        return (LiveStepState::Failed, Some("错误".into()));
     }
     (LiveStepState::Done, None)
 }
@@ -1594,42 +1278,38 @@ impl TranscriptTailCursor {
     }
 
     fn ingest_step(&mut self, step: &TranscriptStep) {
-        if step.source == "USER_EXPLICIT" && step.step_type == "USER_INPUT" {
+        if step.is_user() {
             self.checklist.clear();
             self.tool_steps.clear();
             self.pending_tool_indices.clear();
             self.latest_thinking.clear();
             self.latest_commentary.clear();
-            return;
-        }
-        if step.source == "SYSTEM" && step.step_type == "CHECKPOINT" {
+        } else if step.is_checkpoint() {
             self.tool_steps.push(LiveToolStep {
                 tool_label: "Checkpoint".to_string(),
                 detail: "上下文压缩检查点".to_string(),
                 state: LiveStepState::Done,
                 result_note: None,
             });
-        } else if step.source == "MODEL" && step.step_type == "PLANNER_RESPONSE" {
-            let tk = step.thinking.trim();
-            if !tk.is_empty() {
+        } else if step.is_planner() {
+            if !step.thinking.trim().is_empty() {
                 self.latest_thinking =
-                    clean_step_text_field(&truncate_chars_with_ellipsis(tk, 160));
+                    clean_step_text_field(&truncate_chars_with_ellipsis(step.thinking.trim(), 160));
             }
-            let body = step.content.trim();
-            if !body.is_empty() && !step.tool_calls.is_empty() {
-                let first_line = body
+            if !step.content.trim().is_empty()
+                && !step.tool_calls.is_empty()
+                && let Some(l) = step
+                    .content
+                    .trim()
                     .lines()
                     .map(str::trim)
                     .find(|l| !l.is_empty())
-                    .unwrap_or("");
-                if !first_line.is_empty() {
-                    self.latest_commentary =
-                        clean_step_text_field(&truncate_chars_with_ellipsis(first_line, 140));
-                }
+            {
+                self.latest_commentary =
+                    clean_step_text_field(&truncate_chars_with_ellipsis(l, 140));
             }
             for tc in &step.tool_calls {
-                let name = tc.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
-                if name == "update_steps" {
+                if tc.get("name").and_then(Value::as_str).map(str::trim) == Some("update_steps") {
                     if let Some(items) = parse_update_steps_arg(tc.get("args")) {
                         self.checklist = items;
                     }
@@ -1691,13 +1371,11 @@ pub(crate) fn with_cached_readonly_sqlite<R>(
         return None;
     }
     let fid = file_dev_ino(&meta);
-    let cache = DB_CACHE.get_or_init(|| Mutex::new(None));
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    let needs_open = !matches!(
-        guard.as_ref(),
-        Some(c) if c.path == db_path && c.file_id == fid
-    );
-    if needs_open {
+    let mut guard = DB_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !matches!(guard.as_ref(), Some(c) if c.path == db_path && c.file_id == fid) {
         let conn = Connection::open_with_flags(
             db_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -1712,8 +1390,6 @@ pub(crate) fn with_cached_readonly_sqlite<R>(
     guard.as_ref().map(|c| f(&c.conn))
 }
 
-/// Reads the live transcript and child subagent steps under `cli_dir` passively
-/// using an incremental `(dev, ino, byte_offset)` tailer and persistent read-only SQLite connection.
 pub(crate) fn extract_live_turn_activity_in_dir(
     cli_dir: &Path,
     session_id: &str,
@@ -1723,12 +1399,11 @@ pub(crate) fn extract_live_turn_activity_in_dir(
 ) -> LiveTurnActivity {
     let tpath = transcript_path_in_dir(cli_dir, session_id);
     let cursor = if let Ok(meta) = fs::metadata(&tpath) {
-        let file_len = meta.len();
-        let fid = file_dev_ino(&meta);
-        let mut cache_guard = transcript_tail_cache()
+        let (file_len, fid) = (meta.len(), file_dev_ino(&meta));
+        let mut guard = transcript_tail_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let entry = cache_guard.entry(tpath.clone()).or_default();
+        let entry = guard.entry(tpath.clone()).or_default();
         if entry.file_id != fid || file_len < entry.byte_offset {
             entry.reset(fid);
         }
@@ -1740,76 +1415,61 @@ pub(crate) fn extract_live_turn_activity_in_dir(
             let mut line_buf = String::new();
             loop {
                 line_buf.clear();
-                let bytes_read = match reader.read_line(&mut line_buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => n,
+                let Ok(n) = reader.read_line(&mut line_buf) else {
+                    break;
                 };
-                let ends_newline = line_buf.ends_with('\n');
+                if n == 0 {
+                    break;
+                }
+                let ends_nl = line_buf.ends_with('\n');
                 let trimmed = line_buf.trim();
                 if trimmed.is_empty() {
-                    if ends_newline {
-                        entry.byte_offset += bytes_read as u64;
+                    if ends_nl {
+                        entry.byte_offset += n as u64;
                     }
                     continue;
                 }
                 match serde_json::from_str::<TranscriptStep>(trimmed) {
                     Ok(step) => {
-                        entry.byte_offset += bytes_read as u64;
+                        entry.byte_offset += n as u64;
                         entry.line_count += 1;
                         entry.ingest_step(&step);
                     }
-                    Err(_) if ends_newline => {
-                        entry.byte_offset += bytes_read as u64;
+                    Err(_) if ends_nl => {
+                        entry.byte_offset += n as u64;
                         entry.line_count += 1;
                     }
-                    Err(_) => {
-                        // Incomplete mid-write trailing line without newline: retry next poll.
-                        break;
-                    }
+                    Err(_) => break,
                 }
             }
         }
         entry.clone()
     } else {
-        if let Ok(mut cache_guard) = transcript_tail_cache().lock() {
-            cache_guard.remove(&tpath);
+        if let Ok(mut g) = transcript_tail_cache().lock() {
+            g.remove(&tpath);
         }
         TranscriptTailCursor::default()
     };
 
-    let line_count = cursor.line_count;
-    let checklist = cursor.checklist;
     let total_tool_count = cursor.tool_steps.len();
     let mut tool_steps = cursor.tool_steps;
     if tool_steps.len() > 8 {
-        let keep_from = tool_steps.len() - 8;
-        tool_steps.drain(..keep_from);
+        tool_steps.drain(..tool_steps.len() - 8);
     }
-    let latest_thinking = cursor.latest_thinking;
-    let latest_commentary = cursor.latest_commentary;
 
-    let mut subagent_steps: u64 = 0;
-    let mut subagent_notes: Vec<String> = Vec::new();
-    let db_path = cli_dir.join("conversation_summaries.db");
+    let mut subagent_steps = 0u64;
+    let mut subagent_notes = Vec::new();
     if !session_id.is_empty() {
-        let _ = with_cached_readonly_sqlite(&db_path, |conn| {
+        let _ = with_cached_readonly_sqlite(&cli_dir.join("conversation_summaries.db"), |conn| {
             if let Ok(mut stmt) = conn.prepare(
-                "SELECT COALESCE(agent_name, ''), COALESCE(step_count, 0)
-                 FROM conversation_summaries
-                 WHERE parent_conversation_id = ?1
-                 ORDER BY last_modified_time DESC",
-            ) && let Ok(rows) = stmt.query_map(params![session_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            }) {
-                for (agent_name, steps) in rows.flatten() {
+                "SELECT COALESCE(agent_name, ''), COALESCE(step_count, 0) FROM conversation_summaries WHERE parent_conversation_id = ?1 ORDER BY last_modified_time DESC",
+            ) && let Ok(rows) = stmt.query_map(params![session_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            {
+                for (name, steps) in rows.flatten() {
                     let sc = steps.max(0) as u64;
                     subagent_steps = subagent_steps.saturating_add(sc);
                     if subagent_notes.len() < 3 && sc > 0 {
-                        let lbl = if agent_name.trim().is_empty() {
-                            "子智能体"
-                        } else {
-                            agent_name.trim()
-                        };
+                        let lbl = if name.trim().is_empty() { "子智能体" } else { name.trim() };
                         subagent_notes.push(format!("{lbl}({sc}步)"));
                     }
                 }
@@ -1817,31 +1477,31 @@ pub(crate) fn extract_live_turn_activity_in_dir(
         });
     }
 
-    let local_progress = if let Some(last_step) = tool_steps.last() {
-        let mut msg = if last_step.detail.is_empty() {
-            last_step.tool_label.clone()
+    let local_progress = if let Some(last) = tool_steps.last() {
+        let mut msg = if last.detail.is_empty() {
+            last.tool_label.clone()
         } else {
-            format!("{} {}", last_step.tool_label, last_step.detail)
+            format!("{} {}", last.tool_label, last.detail)
         };
         if subagent_steps > 0 {
             msg.push_str(&format!("（子智能体已推进 {subagent_steps} 步）"));
         }
         msg
-    } else if !latest_thinking.is_empty() {
+    } else if !cursor.latest_thinking.is_empty() {
         format!(
             "已进入深度思考：{}",
-            truncate_chars_with_ellipsis(&latest_thinking, 36)
+            truncate_chars_with_ellipsis(&cursor.latest_thinking, 36)
         )
     } else {
         format!("已接收请求，正在组织推演思路（已等待 {elapsed_secs}s）…")
     };
 
     LiveTurnActivity {
-        signature: (line_count, subagent_steps),
+        signature: (cursor.line_count, subagent_steps),
         local_progress,
-        latest_thinking,
-        latest_commentary,
-        checklist,
+        latest_thinking: cursor.latest_thinking,
+        latest_commentary: cursor.latest_commentary,
+        checklist: cursor.checklist,
         tool_steps,
         subagent_notes,
         total_tool_count,
@@ -1854,8 +1514,9 @@ pub fn extract_live_turn_activity(
     exec_mode: ExecutionMode,
     elapsed_secs: u64,
 ) -> LiveTurnActivity {
-    let Some(cli_dir) = antigravity_cli_dir() else {
-        return LiveTurnActivity::default();
-    };
-    extract_live_turn_activity_in_dir(&cli_dir, session_id, user_prompt, exec_mode, elapsed_secs)
+    antigravity_cli_dir()
+        .map(|d| {
+            extract_live_turn_activity_in_dir(&d, session_id, user_prompt, exec_mode, elapsed_secs)
+        })
+        .unwrap_or_default()
 }
