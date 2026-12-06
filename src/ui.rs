@@ -28,7 +28,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 struct PaperRenderContext {
     textured: bool,
     viewport: Rect,
-    scroll_regions: Vec<(Rect, u16)>,
+    scroll_regions: Vec<(Rect, usize)>,
     cursor_pos: Option<(u16, u16)>,
 }
 
@@ -390,7 +390,7 @@ fn apply_aged_paper_scroll_pane(
     frame: &mut Frame,
     area: Rect,
     paper: &mut PaperRenderContext,
-    scroll: u16,
+    scroll: usize,
 ) {
     if paper.textured && scroll > 0 {
         let border_inner = Rect {
@@ -1005,7 +1005,7 @@ fn render_btw_drawer_panel(
         }
         max_s_out = md_lines.len().saturating_sub(body_h as usize);
         clamped_scroll_out = (drawer.scroll as usize).min(max_s_out);
-        apply_aged_paper_scroll_pane(frame, area, paper, clamped_scroll_out as u16);
+        apply_aged_paper_scroll_pane(frame, area, paper, clamped_scroll_out);
 
         let end = (clamped_scroll_out + body_h as usize).min(md_lines.len());
         let text_rect = Rect {
@@ -1175,7 +1175,7 @@ fn render_fx_tab_body(
     let max_s = lines.len().saturating_sub(visible_h) as u16;
     app.fx_max_scroll = max_s;
     app.fx_scroll = app.fx_scroll.min(max_s);
-    apply_aged_paper_scroll_pane(frame, area, paper, app.fx_scroll);
+    apply_aged_paper_scroll_pane(frame, area, paper, app.fx_scroll as usize);
 
     let start = app.fx_scroll as usize;
     let end = (start + visible_h).min(lines.len());
@@ -1280,7 +1280,7 @@ fn render_outline_tab_body(
         app.chat_cache
             .outline
             .iter()
-            .rposition(|e| e.line_offset <= app.chat_scroll as usize)
+            .rposition(|e| e.line_offset <= app.chat_scroll)
             .unwrap_or(0)
     };
     let active_idx = app
@@ -1294,7 +1294,7 @@ fn render_outline_tab_body(
     } else {
         app.outline_scroll = app.outline_scroll.min(max_s);
     }
-    apply_aged_paper_scroll_pane(frame, area, paper, app.outline_scroll);
+    apply_aged_paper_scroll_pane(frame, area, paper, app.outline_scroll as usize);
 
     let start = app.outline_scroll as usize;
     let end = (start + visible_h).min(total_items);
@@ -1420,7 +1420,7 @@ fn render_files_tab_body(
 
     let max_s = app.right_files.len().saturating_sub(visible_h.max(1)) as u16;
     app.files_scroll = app.files_scroll.min(max_s);
-    apply_aged_paper_scroll_pane(frame, area, paper, app.files_scroll);
+    apply_aged_paper_scroll_pane(frame, area, paper, app.files_scroll as usize);
 
     let start = app.files_scroll as usize;
     let end = (start + visible_h).min(app.right_files.len());
@@ -2360,24 +2360,24 @@ fn render_chat(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut PaperRe
     if app.chat_cache.key.as_ref() != Some(&cache_key) {
         let (built, outline, copy_targets) = build_chat_lines(app, inner.width);
         app.chat_cache.wrapped_height = built.len();
-        app.chat_cache.lines = built;
+        app.chat_cache.lines = std::sync::Arc::from(built);
         app.chat_cache.outline = outline;
         app.chat_cache.copy_targets = copy_targets;
         app.chat_cache.key = Some(cache_key);
     }
 
-    let mut display_lines = app.chat_cache.lines.clone();
-    let pending_stop_info = if app.is_waiting_response() {
-        let anim_base = display_lines.len();
+    let base_len = app.chat_cache.lines.len();
+    let (pending_lines, pending_stop_info) = if app.is_waiting_response() {
         let (anim_lines, stop_info) = build_pending_animation_lines(app, inner.width);
-        display_lines.extend(anim_lines);
-        stop_info.map(|loc| (anim_base + loc.rel_row, (loc.col_start, loc.col_end)))
+        let mapped = stop_info.map(|loc| (base_len + loc.rel_row, (loc.col_start, loc.col_end)));
+        (anim_lines, mapped)
     } else {
-        None
+        (Vec::new(), None)
     };
 
-    let wrapped_lines = display_lines.len().min(u16::MAX as usize) as u16;
-    let max_scroll = wrapped_lines.saturating_sub(inner.height);
+    let total_lines = base_len.saturating_add(pending_lines.len());
+    let view_h = inner.height as usize;
+    let max_scroll = total_lines.saturating_sub(view_h);
     app.chat_max_scroll = max_scroll;
     if app.auto_follow_chat {
         app.chat_scroll = max_scroll;
@@ -2386,8 +2386,8 @@ fn render_chat(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut PaperRe
     }
 
     // Record screen-space clickable `[⧉ ]`, `[复制代码]`, and `[停止 ^X]` rects for visible lines
-    let scroll = app.chat_scroll as usize;
-    let view_end = scroll.saturating_add(inner.height as usize);
+    let scroll = app.chat_scroll;
+    let view_end = scroll.saturating_add(view_h).min(total_lines);
     for target in &app.chat_cache.copy_targets {
         if target.line_offset >= scroll && target.line_offset < view_end {
             let screen_y = inner.y + (target.line_offset - scroll) as u16;
@@ -2425,7 +2425,9 @@ fn render_chat(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut PaperRe
         }
     }
 
-    app.last_rendered_chat_lines = display_lines.clone();
+    // Zero-copy O(1) Arc handle update + tiny pending tail for drag selection & copy.
+    app.last_rendered_chat_base = std::sync::Arc::clone(&app.chat_cache.lines);
+    app.last_rendered_pending_lines = pending_lines;
 
     if paper.textured {
         let border_inner = Rect {
@@ -2445,19 +2447,30 @@ fn render_chat(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut PaperRe
         }
     }
 
+    // Viewport virtualization: only clone/highlight the <= `inner.height` visible rows!
+    let mut visible_slice: Vec<Line<'static>> = Vec::with_capacity(view_end.saturating_sub(scroll));
+    for doc_idx in scroll..view_end {
+        if doc_idx < base_len {
+            visible_slice.push(app.last_rendered_chat_base[doc_idx].clone());
+        } else if let Some(pending_line) = app.last_rendered_pending_lines.get(doc_idx - base_len) {
+            visible_slice.push(pending_line.clone());
+        }
+    }
+
     let visible_lines = if let Some(sel) = app.chat_selection.filter(|s| s.is_non_empty()) {
-        highlight_selected_lines(&display_lines, sel, inner.width, app.theme)
+        highlight_selected_lines(&visible_slice, scroll, sel, inner.width, app.theme)
     } else {
-        display_lines
+        visible_slice
     };
 
-    // All lines are already CJK-aware wrapped to `inner.width`!
-    let paragraph = Paragraph::new(visible_lines).scroll((app.chat_scroll, 0));
+    // All lines are already CJK-aware wrapped to `inner.width` and pre-sliced to viewport!
+    let paragraph = Paragraph::new(visible_lines);
     frame.render_widget(paragraph, inner);
 }
 
 fn highlight_selected_lines(
     lines: &[Line<'static>],
+    base_line_offset: usize,
     sel: ChatSelection,
     max_width: u16,
     theme: Theme,
@@ -2469,7 +2482,8 @@ fn highlight_selected_lines(
     lines
         .iter()
         .enumerate()
-        .map(|(idx, line)| {
+        .map(|(rel_idx, line)| {
+            let idx = base_line_offset + rel_idx;
             if idx < start.line || idx > end.line {
                 return line.clone();
             }
@@ -3739,9 +3753,11 @@ fn render_todo_tab_body(
                 frame.buffer_mut(),
                 border_inner,
                 paper.viewport,
-                todo_scroll_u16,
+                todo_scroll_u16 as usize,
             );
-            paper.scroll_regions.push((border_inner, todo_scroll_u16));
+            paper
+                .scroll_regions
+                .push((border_inner, todo_scroll_u16 as usize));
         }
     }
 
@@ -4373,9 +4389,11 @@ fn render_token_scope_body(
                 frame.buffer_mut(),
                 border_inner,
                 paper.viewport,
-                tok_scroll_u16,
+                tok_scroll_u16 as usize,
             );
-            paper.scroll_regions.push((border_inner, tok_scroll_u16));
+            paper
+                .scroll_regions
+                .push((border_inner, tok_scroll_u16 as usize));
         }
     }
 
@@ -8566,11 +8584,12 @@ fn begin_frosted_modal_box(
 /// Syncs active frosted modal bounds & panel/scrim colors to the Wayland GTK host (`macos_shell.py`)
 /// so Cairo masks the 90°-cornered VTE `bg_panel` plate into a smooth anti-aliased rounded card.
 fn sync_host_modal_overlay(app: &mut App) {
-    let Some(path) = std::env::var_os("RATATUI_ANTICLI_MODAL_STATE_FILE").filter(|v| !v.is_empty())
-    else {
+    let legacy_path =
+        std::env::var_os("RATATUI_ANTICLI_MODAL_STATE_FILE").filter(|v| !v.is_empty());
+    if app.host_ipc.is_none() && legacy_path.is_none() {
         return;
-    };
-    let payload = if let Some(area) = app.hits.active_frosted_modal_rect {
+    }
+    let val = if let Some(area) = app.hits.active_frosted_modal_rect {
         let base_rgb = color_to_rgb(app.theme.bg_base, app.theme.bg_base);
         let scrim_alpha = if app.theme.is_light { 70 } else { 82 };
         let scrim_canvas = color_to_rgb(
@@ -8590,17 +8609,25 @@ fn sync_host_modal_overlay(app: &mut App) {
             "border_hex": rgb_to_hex(border_rgb),
             "is_light": app.theme.is_light,
         })
-        .to_string()
     } else {
-        "{\"active\":false}".to_string()
+        serde_json::json!({"active": false})
     };
+    let payload = val.to_string();
 
     if app.last_synced_modal_overlay == payload {
         return;
     }
-    let target = std::path::PathBuf::from(path);
-    if crate::sessions::atomic_write_bytes(&target, payload.as_bytes()).is_ok() {
+    if let Some(ipc) = &app.host_ipc
+        && ipc.send_modal_overlay_json(&val)
+    {
         app.last_synced_modal_overlay = payload;
+        return;
+    }
+    if let Some(path) = legacy_path {
+        let target = std::path::PathBuf::from(path);
+        if crate::sessions::atomic_write_bytes(&target, payload.as_bytes()).is_ok() {
+            app.last_synced_modal_overlay = payload;
+        }
     }
 }
 

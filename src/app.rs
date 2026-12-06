@@ -3,24 +3,25 @@ use crate::sessions::{
     AgentQuestionAnswer, AgentQuestionItem, AgyTurnOutcome, AgyTurnRequest, AgyUpdateOutcome,
     ArchiveStore, AskBridgeResponse, BtwOutcome, BtwRequest, CategorizedSkillEntry, CpuTickSample,
     DiscoveredAgyModel, ExecutionMode, FxRatesSnapshot, GLOBAL_RULES_TEMPLATE,
-    HUMAN_PROFILE_TEMPLATE, IncomingAgentQuestion, InstalledSkillInfo, LiveTurnActivity,
-    MemUsageSnapshot, ModelFamilySpec, NativeFileDialogOutcome, OrchestratorConfig, QuotaInfo,
-    RightFileEntry, RightFileKind, SessionItem, SkillCategory, TodoItem, TokenUsageSummary,
-    TranscriptStamp, TurnChildSlot, UiSettings, WindowDimensions, alive_persistent_agy_worker_ids,
-    build_model_catalog, build_session_cli_args, check_session_transcript_stamp,
-    check_statusline_stamp, collect_right_panel_files, collect_token_usage_summary,
-    collect_workspace_files_for_picker, collect_workspace_git_diff_summary, compute_cpu_usage_pct,
-    create_session_in_storage, delete_session_in_storage, enqueue_host_window_move,
-    enqueue_host_window_resize, evict_persistent_agy_worker, extract_live_turn_activity,
-    fetch_cny_fx_rates, format_token_cn, format_token_count, format_uploaded_file_token,
-    generate_session_uuid, group_sessions_by_workspace_with_pins, has_real_conversation_db,
-    init_picker_selection, is_orchestrator_model, is_quota_refresh_in_flight,
-    is_session_locked_by_other_process, launch_session_cli_in_default_terminal, load_archive_store,
-    load_collapsed_workspaces, load_custom_outline_labels, load_default_model,
-    load_last_session_id, load_orchestrator_config, load_pinned_session_ids, load_quota_info,
-    load_session_models, load_session_transcript, load_sessions_from_default_db,
-    load_statusline_snapshot, load_today_todos, load_window_dimensions_or_default,
-    mask_title_asterisks, migrate_custom_session_title_in_storage, now_local_datetime_str,
+    HUMAN_PROFILE_TEMPLATE, HostIpcClient, IncomingAgentQuestion, InstalledSkillInfo,
+    LiveTurnActivity, MemUsageSnapshot, ModelFamilySpec, NativeFileDialogOutcome,
+    OrchestratorConfig, QuotaInfo, RightFileEntry, RightFileKind, SessionItem, SkillCategory,
+    TodoItem, TokenUsageSummary, TranscriptStamp, TurnChildSlot, UiSettings, WindowDimensions,
+    alive_persistent_agy_worker_ids, build_model_catalog, build_session_cli_args,
+    check_session_transcript_stamp, check_statusline_stamp, collect_right_panel_files,
+    collect_token_usage_summary, collect_workspace_files_for_picker,
+    collect_workspace_git_diff_summary, compute_cpu_usage_pct, create_session_in_storage,
+    delete_session_in_storage, enqueue_host_window_move, enqueue_host_window_resize,
+    evict_persistent_agy_worker, extract_live_turn_activity, fetch_cny_fx_rates, format_token_cn,
+    format_token_count, format_uploaded_file_token, generate_session_uuid,
+    group_sessions_by_workspace_with_pins, has_real_conversation_db, init_picker_selection,
+    is_orchestrator_model, is_quota_refresh_in_flight, is_session_locked_by_other_process,
+    launch_session_cli_in_default_terminal, load_archive_store, load_collapsed_workspaces,
+    load_custom_outline_labels, load_default_model, load_last_session_id, load_orchestrator_config,
+    load_pinned_session_ids, load_quota_info, load_session_models, load_session_transcript,
+    load_sessions_from_default_db, load_statusline_snapshot, load_today_todos,
+    load_window_dimensions_or_default, mask_title_asterisks,
+    migrate_custom_session_title_in_storage, now_local_datetime_str,
     orchestrator_variant_to_planner_family, pick_local_files_via_os_dialog,
     planner_family_to_orchestrator_variant, prune_expired_todos, read_proc_meminfo,
     read_proc_stat_cpu, reap_expired_persistent_agy_workers, remove_placeholder_session_in_storage,
@@ -42,7 +43,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthChar;
@@ -1741,10 +1742,27 @@ pub struct ChatCacheKey {
 #[derive(Default)]
 pub struct ChatRenderCache {
     pub key: Option<ChatCacheKey>,
-    pub lines: Vec<Line<'static>>,
+    pub lines: Arc<[Line<'static>]>,
     pub wrapped_height: usize,
     pub outline: Vec<OutlineEntry>,
     pub copy_targets: Vec<CopyTarget>,
+}
+
+/// Unified background worker event bus delivered to the UI thread without blocking.
+#[allow(dead_code)]
+pub enum BgEvent {
+    FxRatesLoaded(Result<FxRatesSnapshot, String>),
+    AgyVersionDetected(Option<String>),
+    AgyModelsSynced(Vec<DiscoveredAgyModel>),
+    AgyUpdateFinished(AgyUpdateOutcome),
+    RightFilesRefreshed {
+        session_id: String,
+        workspace: String,
+        files: Vec<RightFileEntry>,
+    },
+    HostWindowState {
+        maximized: bool,
+    },
 }
 
 struct ActiveAgyTurn {
@@ -1803,14 +1821,15 @@ pub struct App {
     pub messages: Vec<ChatMessage>,
     pub chat_revision: u64,
     pub chat_cache: ChatRenderCache,
-    /// Full currently displayed chat lines (including pending animation if active) for text selection/copy.
-    pub last_rendered_chat_lines: Vec<Line<'static>>,
+    /// Shared base rendered chat lines (O(1) `Arc` handle) + small pending animation tail for selection/copy.
+    pub last_rendered_chat_base: Arc<[Line<'static>]>,
+    pub last_rendered_pending_lines: Vec<Line<'static>>,
     pub chat_selection: Option<ChatSelection>,
     pub copy_toast: Option<(Instant, String)>,
     pub last_copied_text: Option<String>,
     pub show_thinking: bool,
-    pub chat_scroll: u16,
-    pub chat_max_scroll: u16,
+    pub chat_scroll: usize,
+    pub chat_max_scroll: usize,
     pub auto_follow_chat: bool,
     pub right_files: Vec<RightFileEntry>,
     pub outline_scroll: u16,
@@ -1852,9 +1871,13 @@ pub struct App {
     pub fx_scroll: u16,
     pub fx_max_scroll: u16,
     pub fx_refresh_in_flight: bool,
-    fx_refresh_rx: Option<Receiver<Result<FxRatesSnapshot, String>>>,
     fx_refresh_manual: bool,
     last_fx_refresh_check: Instant,
+    right_files_in_flight: bool,
+    bg_tx: Sender<BgEvent>,
+    bg_rx: Receiver<BgEvent>,
+    pub bg_wakeup: Arc<AtomicBool>,
+    pub host_ipc: Option<HostIpcClient>,
     pub context_tokens: u64,
     pub context_limit_tokens: u64,
     pub token_speed_tps: Option<f64>,
@@ -1867,9 +1890,6 @@ pub struct App {
     pub live_backend: bool,
     pub agy_version: Option<String>,
     pub agy_update_in_flight: bool,
-    agy_version_rx: Option<Receiver<Option<String>>>,
-    agy_models_sync_rx: Option<Receiver<Vec<DiscoveredAgyModel>>>,
-    agy_update_rx: Option<Receiver<AgyUpdateOutcome>>,
     active_agy_turns: HashMap<String, ActiveAgyTurn>,
     pub resident_pool_session_ids: HashSet<String>,
     last_pool_reap_at: Instant,
@@ -2007,23 +2027,36 @@ impl App {
             let _ = initial_ws;
             (Vec::new(), Vec::new())
         };
+        let (bg_tx, bg_rx) = mpsc::channel::<BgEvent>();
+        let bg_wakeup = Arc::new(AtomicBool::new(false));
+        let host_ipc = {
+            let tx_ipc = bg_tx.clone();
+            let wake_ipc = Arc::clone(&bg_wakeup);
+            HostIpcClient::connect_from_env(move |maximized| {
+                let _ = tx_ipc.send(BgEvent::HostWindowState { maximized });
+                wake_ipc.store(true, Ordering::Release);
+            })
+        };
         #[cfg(not(test))]
-        let (agy_version_rx, agy_models_sync_rx) = {
+        {
             crate::sessions::init_discovered_models_from_cache();
-            let (v_tx, v_rx) = mpsc::channel();
+            let v_tx = bg_tx.clone();
+            let v_wake = Arc::clone(&bg_wakeup);
             std::thread::spawn(move || {
-                let _ = v_tx.send(crate::sessions::detect_agy_version());
+                let _ = v_tx.send(BgEvent::AgyVersionDetected(
+                    crate::sessions::detect_agy_version(),
+                ));
+                v_wake.store(true, Ordering::Release);
             });
-            let (m_tx, m_rx) = mpsc::channel();
+            let m_tx = bg_tx.clone();
+            let m_wake = Arc::clone(&bg_wakeup);
             std::thread::spawn(move || {
                 if let Ok(models) = crate::sessions::fetch_and_cache_agy_models() {
-                    let _ = m_tx.send(models);
+                    let _ = m_tx.send(BgEvent::AgyModelsSynced(models));
+                    m_wake.store(true, Ordering::Release);
                 }
             });
-            (Some(v_rx), Some(m_rx))
-        };
-        #[cfg(test)]
-        let (agy_version_rx, agy_models_sync_rx) = (None, None);
+        }
         let mut app = Self {
             should_quit: false,
             ui_settings,
@@ -2073,7 +2106,8 @@ impl App {
             messages: Vec::new(),
             chat_revision: 0,
             chat_cache: ChatRenderCache::default(),
-            last_rendered_chat_lines: Vec::new(),
+            last_rendered_chat_base: Arc::from([]),
+            last_rendered_pending_lines: Vec::new(),
             chat_selection: None,
             copy_toast: None,
             last_copied_text: None,
@@ -2124,9 +2158,13 @@ impl App {
             fx_scroll: 0,
             fx_max_scroll: 0,
             fx_refresh_in_flight: false,
-            fx_refresh_rx: None,
             fx_refresh_manual: false,
             last_fx_refresh_check: now.checked_sub(Duration::from_secs(180)).unwrap_or(now),
+            right_files_in_flight: false,
+            bg_tx,
+            bg_rx,
+            bg_wakeup,
+            host_ipc,
             context_tokens: 0,
             context_limit_tokens: 1_048_576,
             token_speed_tps: None,
@@ -2142,9 +2180,6 @@ impl App {
                 None
             },
             agy_update_in_flight: false,
-            agy_version_rx,
-            agy_models_sync_rx,
-            agy_update_rx: None,
             active_agy_turns: HashMap::new(),
             resident_pool_session_ids: if cfg!(test) {
                 HashSet::new()
@@ -3403,10 +3438,124 @@ impl App {
         }
     }
 
-    /// Periodic tick for polling live `agy` background turns, `transcript.jsonl`, right-panel files, and toasts.
-    pub fn on_tick(&mut self) {
-        self.poll_host_window_state();
+    pub fn take_bg_wakeup(&self) -> bool {
+        self.bg_wakeup.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn sync_ui_settings_to_host(&self) {
+        if let Some(ipc) = &self.host_ipc {
+            let _ = ipc.send_ui_settings(&self.ui_settings);
+        }
+    }
+
+    pub fn has_blinking_cursor(&self) -> bool {
+        match &self.modal {
+            ModalState::None => true,
+            ModalState::RenameSession { .. }
+            | ModalState::AddWorkspace { .. }
+            | ModalState::FilePicker { .. }
+            | ModalState::CreateArchiveFolder { .. }
+            | ModalState::RenameArchiveFolder { .. }
+            | ModalState::RenameArtifact { .. }
+            | ModalState::EditOutlineItem { .. } => true,
+            ModalState::AgentQuestion { session_key } => self
+                .pending_agent_questions
+                .get(session_key)
+                .and_then(VecDeque::front)
+                .is_some_and(|pq| pq.editing_custom),
+            _ => false,
+        }
+    }
+
+    /// Periodic tick for polling live `agy` background turns, `BgEvent`s, `transcript.jsonl`,
+    /// right-panel files, and toasts. Returns `true` when any visible state changed.
+    pub fn on_tick(&mut self) -> bool {
+        let mut changed = false;
+
+        // 0. Drain unified `BgEvent` async bus
+        self.bg_wakeup.store(false, Ordering::Release);
+        while let Ok(ev) = self.bg_rx.try_recv() {
+            changed = true;
+            match ev {
+                BgEvent::FxRatesLoaded(Ok(snap)) => {
+                    self.fx_rates = snap;
+                    let manual = self.fx_refresh_manual;
+                    self.fx_refresh_in_flight = false;
+                    self.fx_refresh_manual = false;
+                    if manual {
+                        self.copy_toast = Some((
+                            Instant::now() + Duration::from_millis(2400),
+                            " ✓ 已同步最新 ¥100 实时汇率 ".into(),
+                        ));
+                    }
+                }
+                BgEvent::FxRatesLoaded(Err(_)) => {
+                    let manual = self.fx_refresh_manual;
+                    self.fx_refresh_in_flight = false;
+                    self.fx_refresh_manual = false;
+                    if manual {
+                        self.copy_toast = Some((
+                            Instant::now() + Duration::from_millis(2600),
+                            " ⚠ 汇率接口暂不可达，已保留缓存汇率 ".into(),
+                        ));
+                    }
+                }
+                BgEvent::AgyVersionDetected(ver_opt) => {
+                    if ver_opt.is_some() {
+                        self.agy_version = ver_opt;
+                    }
+                }
+                BgEvent::AgyModelsSynced(models) => {
+                    if !models.is_empty() {
+                        store_discovered_models_cache(&models);
+                        self.refresh_open_settings_catalog();
+                    }
+                }
+                BgEvent::AgyUpdateFinished(outcome) => {
+                    self.apply_agy_update_outcome(outcome);
+                }
+                BgEvent::RightFilesRefreshed {
+                    session_id,
+                    workspace,
+                    files,
+                } => {
+                    self.right_files_in_flight = false;
+                    if self
+                        .active_session()
+                        .is_some_and(|s| s.id == session_id && s.workspace == workspace)
+                    {
+                        self.right_files = files;
+                        let max_s = self.right_files.len().saturating_sub(1) as u16;
+                        self.files_scroll = self.files_scroll.min(max_s);
+                    }
+                }
+                BgEvent::HostWindowState { maximized } => {
+                    self.window_maximized = maximized;
+                }
+            }
+        }
+
+        if self.host_ipc.is_none() {
+            let prev_max = self.window_maximized;
+            self.poll_host_window_state();
+            if self.window_maximized != prev_max {
+                changed = true;
+            }
+        }
+        let prev_q_count: usize = self
+            .pending_agent_questions
+            .values()
+            .map(VecDeque::len)
+            .sum();
         self.poll_incoming_agent_questions();
+        let next_q_count: usize = self
+            .pending_agent_questions
+            .values()
+            .map(VecDeque::len)
+            .sum();
+        if next_q_count != prev_q_count {
+            changed = true;
+        }
 
         if self
             .copy_toast
@@ -3414,6 +3563,7 @@ impl App {
             .is_some_and(|(until, _)| Instant::now() >= *until)
         {
             self.copy_toast = None;
+            changed = true;
         }
 
         if let Some(rx) = &self.file_dialog_rx {
@@ -3421,14 +3571,17 @@ impl App {
                 Ok(NativeFileDialogOutcome::Selected(paths)) => {
                     self.file_dialog_rx = None;
                     let _ = self.attach_uploaded_files(&paths);
+                    changed = true;
                 }
                 Ok(NativeFileDialogOutcome::Cancelled) => {
                     self.file_dialog_rx = None;
                     self.copy_toast = None;
+                    changed = true;
                 }
                 Ok(NativeFileDialogOutcome::Unavailable) => {
                     self.file_dialog_rx = None;
                     self.open_file_picker();
+                    changed = true;
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.file_dialog_rx = None;
@@ -3450,6 +3603,7 @@ impl App {
         for (sid, outcome_opt) in finished_ids {
             if let Some(turn) = self.active_agy_turns.remove(&sid) {
                 self.finish_live_agy_turn(turn, outcome_opt);
+                changed = true;
             }
         }
 
@@ -3464,6 +3618,7 @@ impl App {
             None
         };
         if let Some(outcome_opt) = btw_outcome_opt {
+            changed = true;
             let prev_turn = self.active_btw_turn.take();
             let (q_fb, m_fb) = prev_turn
                 .as_ref()
@@ -3501,6 +3656,7 @@ impl App {
         if let Some((deadline, reply_text)) = &self.local_pending_reply
             && Instant::now() >= *deadline
         {
+            changed = true;
             let content = reply_text.clone();
             self.local_pending_reply = None;
             self.messages.push(ChatMessage {
@@ -3524,6 +3680,7 @@ impl App {
             {
                 let current_stamp = check_session_transcript_stamp(&session.id);
                 if current_stamp != self.last_transcript_stamp {
+                    changed = true;
                     let was_pending = self.transcript_pending;
                     let transcript = load_session_transcript(&session, &self.default_model);
                     self.messages = transcript.messages;
@@ -3551,7 +3708,7 @@ impl App {
             }
         }
 
-        // 3. Periodically refresh workspace Git changes & session artifacts every 5s.
+        // 3. Periodically refresh workspace Git changes & session artifacts every 5s (non-blocking in live mode).
         if self.last_files_poll.elapsed() >= Duration::from_secs(5) {
             self.last_files_poll = Instant::now();
             self.refresh_right_files();
@@ -3562,6 +3719,7 @@ impl App {
             self.last_quota_poll = Instant::now();
             let st_stamp = check_statusline_stamp();
             if st_stamp != self.last_statusline_stamp {
+                changed = true;
                 let snap = load_statusline_snapshot();
                 self.last_statusline_stamp = snap.stamp;
                 self.quota = snap.quota;
@@ -3591,24 +3749,37 @@ impl App {
         if self.last_sys_poll.elapsed() >= sys_interval {
             self.last_sys_poll = Instant::now();
             self.initial_cpu_delta_done = true;
+            let prev_cpu = self.sys_cpu_pct;
+            let prev_mem = self.sys_mem;
             self.refresh_system_metrics();
+            if self.sys_cpu_pct != prev_cpu || self.sys_mem != prev_mem {
+                changed = true;
+            }
         }
         if self.live_backend && self.last_account_poll.elapsed() >= Duration::from_secs(10) {
             self.last_account_poll = Instant::now();
-            if let Some(acct) = crate::sessions::detect_logged_in_account() {
+            if let Some(acct) = crate::sessions::detect_logged_in_account()
+                && self.logged_in_account.as_deref() != Some(acct.as_str())
+            {
                 self.logged_in_account = Some(acct);
+                changed = true;
             }
         }
         if self.live_backend && self.last_pool_reap_at.elapsed() >= Duration::from_secs(30) {
             self.last_pool_reap_at = Instant::now();
-            let _ = reap_expired_persistent_agy_workers();
+            let reaped = reap_expired_persistent_agy_workers();
+            let prev_res = self.resident_pool_session_ids.clone();
             self.sync_resident_pool_and_rebuild();
+            if !reaped.is_empty() || self.resident_pool_session_ids != prev_res {
+                changed = true;
+            }
         }
 
         // 6. Expire daily TODO items automatically when local calendar date rolls over.
         let today = today_local_ymd_str();
         if today != self.last_todo_date {
             self.last_todo_date = today.clone();
+            changed = true;
             if prune_expired_todos(&mut self.todos, &today) {
                 self.todo_scroll = 0;
                 if self.live_backend {
@@ -3634,39 +3805,9 @@ impl App {
             }
         }
 
-        // 8. Poll live CNY FX rates background refresh and trigger hourly refresh when stale.
-        if let Some(rx) = &self.fx_refresh_rx {
-            match rx.try_recv() {
-                Ok(Ok(snap)) => {
-                    self.fx_rates = snap;
-                    let manual = self.fx_refresh_manual;
-                    self.fx_refresh_rx = None;
-                    self.fx_refresh_in_flight = false;
-                    self.fx_refresh_manual = false;
-                    if manual {
-                        self.copy_toast = Some((
-                            Instant::now() + Duration::from_millis(2400),
-                            " ✓ 已同步最新 ¥100 实时汇率 ".into(),
-                        ));
-                    }
-                }
-                Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
-                    let manual = self.fx_refresh_manual;
-                    self.fx_refresh_rx = None;
-                    self.fx_refresh_in_flight = false;
-                    self.fx_refresh_manual = false;
-                    if manual {
-                        self.copy_toast = Some((
-                            Instant::now() + Duration::from_millis(2600),
-                            " ⚠ 汇率接口暂不可达，已保留缓存汇率 ".into(),
-                        ));
-                    }
-                }
-                Err(TryRecvError::Empty) => {}
-            }
-        }
+        // 8. Trigger hourly FX refresh when stale.
         if self.live_backend
-            && self.fx_refresh_rx.is_none()
+            && !self.fx_refresh_in_flight
             && self.fx_rates.is_stale(3600)
             && self.last_fx_refresh_check.elapsed() >= Duration::from_secs(120)
         {
@@ -3674,7 +3815,7 @@ impl App {
             self.request_live_fx_refresh(false);
         }
 
-        // 9. Passively read local `transcript.jsonl` + child subagent steps while waiting for a reply (zero LLM calls).
+        // 9. Passively tail local `transcript.jsonl` + child subagent steps while waiting for a reply.
         if self.is_waiting_response()
             && self.live_activity_last_poll_at.elapsed() >= Duration::from_millis(450)
         {
@@ -3702,51 +3843,11 @@ impl App {
                     self.exec_mode,
                     self.waiting_elapsed_secs(),
                 );
+                changed = true;
             }
         }
 
-        // 10. Poll async `agy` version check, dynamic model sync, and `agy update` completion.
-        if let Some(rx) = &self.agy_version_rx {
-            match rx.try_recv() {
-                Ok(ver_opt) => {
-                    if ver_opt.is_some() {
-                        self.agy_version = ver_opt;
-                    }
-                    self.agy_version_rx = None;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    self.agy_version_rx = None;
-                }
-                Err(TryRecvError::Empty) => {}
-            }
-        }
-        if let Some(rx) = &self.agy_models_sync_rx {
-            match rx.try_recv() {
-                Ok(models) => {
-                    if !models.is_empty() {
-                        store_discovered_models_cache(&models);
-                        self.refresh_open_settings_catalog();
-                    }
-                    self.agy_models_sync_rx = None;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    self.agy_models_sync_rx = None;
-                }
-                Err(TryRecvError::Empty) => {}
-            }
-        }
-        if let Some(rx) = &self.agy_update_rx {
-            match rx.try_recv() {
-                Ok(outcome) => {
-                    self.apply_agy_update_outcome(outcome);
-                }
-                Err(TryRecvError::Disconnected) => {
-                    self.agy_update_in_flight = false;
-                    self.agy_update_rx = None;
-                }
-                Err(TryRecvError::Empty) => {}
-            }
-        }
+        changed
     }
 
     fn terminate_turn_handle(turn: &ActiveAgyTurn) {
@@ -4155,7 +4256,8 @@ impl App {
         let Some(session) = self.sessions.get(self.selected_session).cloned() else {
             self.messages.clear();
             self.invalidate_chat_cache();
-            self.last_rendered_chat_lines.clear();
+            self.last_rendered_chat_base = Arc::from([]);
+            self.last_rendered_pending_lines.clear();
             self.right_files.clear();
             self.context_tokens = 0;
             self.token_speed_tps = None;
@@ -4354,10 +4456,28 @@ impl App {
             self.files_scroll = 0;
             return;
         };
-        self.right_files =
-            collect_right_panel_files(&session.workspace, &session.id, &session.title);
-        let max_s = self.right_files.len().saturating_sub(1) as u16;
-        self.files_scroll = self.files_scroll.min(max_s);
+        if !self.live_backend || cfg!(test) {
+            self.right_files =
+                collect_right_panel_files(&session.workspace, &session.id, &session.title);
+            let max_s = self.right_files.len().saturating_sub(1) as u16;
+            self.files_scroll = self.files_scroll.min(max_s);
+            return;
+        }
+        if self.right_files_in_flight {
+            return;
+        }
+        self.right_files_in_flight = true;
+        let tx = self.bg_tx.clone();
+        let wake = Arc::clone(&self.bg_wakeup);
+        std::thread::spawn(move || {
+            let files = collect_right_panel_files(&session.workspace, &session.id, &session.title);
+            let _ = tx.send(BgEvent::RightFilesRefreshed {
+                session_id: session.id,
+                workspace: session.workspace,
+                files,
+            });
+            wake.store(true, Ordering::Release);
+        });
     }
 
     pub fn scroll_outline_up(&mut self, lines: u16) {
@@ -4406,8 +4526,7 @@ impl App {
         self.selected_outline_idx = Some(idx);
         self.auto_follow_chat = false;
         self.chat_selection = None;
-        let target = (entry.line_offset.min(u16::MAX as usize)) as u16;
-        self.chat_scroll = target.min(self.chat_max_scroll);
+        self.chat_scroll = entry.line_offset.min(self.chat_max_scroll);
         true
     }
 
@@ -4470,8 +4589,7 @@ impl App {
                     self.selected_outline_idx = Some(turn_idx);
                     self.auto_follow_chat = false;
                     self.chat_selection = None;
-                    let target = (entry.line_offset.min(u16::MAX as usize)) as u16;
-                    self.chat_scroll = target.min(self.chat_max_scroll);
+                    self.chat_scroll = entry.line_offset.min(self.chat_max_scroll);
                 }
             }
             OutlineMenuAction::Edit => {
@@ -4782,7 +4900,6 @@ impl App {
     /// Applies an `agy update` background result to `App` state, chat log, and Settings modal.
     pub fn apply_agy_update_outcome(&mut self, outcome: AgyUpdateOutcome) {
         self.agy_update_in_flight = false;
-        self.agy_update_rx = None;
         if let Some(ver) = &outcome.new_version {
             self.agy_version = Some(ver.clone());
         }
@@ -4857,16 +4974,17 @@ impl App {
             Instant::now() + Duration::from_millis(2800),
             " ↻ 正在后台执行 agy update 检查更新… ".into(),
         ));
-        let (tx, rx) = mpsc::channel();
-        self.agy_update_rx = Some(rx);
+        let tx = self.bg_tx.clone();
+        let wake = Arc::clone(&self.bg_wakeup);
         std::thread::spawn(move || {
-            let _ = tx.send(run_agy_update());
+            let _ = tx.send(BgEvent::AgyUpdateFinished(run_agy_update()));
+            wake.store(true, Ordering::Release);
         });
         true
     }
 
     pub fn request_live_fx_refresh(&mut self, manual: bool) {
-        if self.fx_refresh_rx.is_some() {
+        if self.fx_refresh_in_flight {
             if manual {
                 self.fx_refresh_manual = true;
             }
@@ -4881,12 +4999,13 @@ impl App {
             }
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        self.fx_refresh_rx = Some(rx);
+        let tx = self.bg_tx.clone();
+        let wake = Arc::clone(&self.bg_wakeup);
         self.fx_refresh_in_flight = true;
         self.fx_refresh_manual = manual;
         std::thread::spawn(move || {
-            let _ = tx.send(fetch_cny_fx_rates());
+            let _ = tx.send(BgEvent::FxRatesLoaded(fetch_cny_fx_rates()));
+            wake.store(true, Ordering::Release);
         });
     }
 
@@ -6702,6 +6821,7 @@ impl App {
         }
         if persist {
             let _ = save_ui_settings(&self.ui_settings);
+            self.sync_ui_settings_to_host();
         }
         self.copy_toast = Some((
             Instant::now() + Duration::from_millis(2200),
@@ -6729,6 +6849,7 @@ impl App {
         }
         if persist {
             let _ = save_ui_settings(&self.ui_settings);
+            self.sync_ui_settings_to_host();
         }
         self.copy_toast = Some((
             Instant::now() + Duration::from_millis(2200),
@@ -6752,6 +6873,7 @@ impl App {
         self.ui_settings.font_size = clamped;
         if persist {
             let _ = save_ui_settings(&self.ui_settings);
+            self.sync_ui_settings_to_host();
         }
         self.copy_toast = Some((
             Instant::now() + Duration::from_millis(2200),
@@ -7443,6 +7565,11 @@ impl App {
         self.last_window_action = Some("minimize");
         self.window_action_seq = self.window_action_seq.saturating_add(1);
         if persist && !cfg!(test) {
+            if let Some(ipc) = &self.host_ipc
+                && ipc.send_window_action(self.window_action_seq, "minimize")
+            {
+                return;
+            }
             emit_host_window_action("minimize", self.window_action_seq, self.window_maximized);
         }
     }
@@ -7452,6 +7579,11 @@ impl App {
         self.last_window_action = Some("toggle_maximize");
         self.window_action_seq = self.window_action_seq.saturating_add(1);
         if persist && !cfg!(test) {
+            if let Some(ipc) = &self.host_ipc
+                && ipc.send_window_action(self.window_action_seq, "toggle_maximize")
+            {
+                return;
+            }
             emit_host_window_action(
                 "toggle_maximize",
                 self.window_action_seq,
@@ -7500,13 +7632,13 @@ impl App {
         self.show_thinking = !self.show_thinking;
     }
 
-    pub fn scroll_chat_up(&mut self, lines: u16) {
+    pub fn scroll_chat_up(&mut self, lines: usize) {
         self.auto_follow_chat = false;
         self.selected_outline_idx = None;
         self.chat_scroll = self.chat_scroll.saturating_sub(lines);
     }
 
-    pub fn scroll_chat_down(&mut self, lines: u16) {
+    pub fn scroll_chat_down(&mut self, lines: usize) {
         self.selected_outline_idx = None;
         let next = self
             .chat_scroll
@@ -7516,6 +7648,26 @@ impl App {
         if self.chat_scroll >= self.chat_max_scroll {
             self.auto_follow_chat = true;
         }
+    }
+
+    pub fn rendered_chat_line_count(&self) -> usize {
+        self.last_rendered_chat_base.len() + self.last_rendered_pending_lines.len()
+    }
+
+    pub fn rendered_chat_line(&self, idx: usize) -> Option<&Line<'static>> {
+        let base_len = self.last_rendered_chat_base.len();
+        if idx < base_len {
+            self.last_rendered_chat_base.get(idx)
+        } else {
+            self.last_rendered_pending_lines.get(idx - base_len)
+        }
+    }
+
+    #[cfg(test)]
+    pub fn iter_rendered_chat_lines(&self) -> impl Iterator<Item = &Line<'static>> {
+        self.last_rendered_chat_base
+            .iter()
+            .chain(self.last_rendered_pending_lines.iter())
     }
 
     /// Starts mouse drag selection inside `chat_inner` at screen `(x, y)`.
@@ -7631,8 +7783,8 @@ impl App {
     fn screen_to_chat_pos(&self, chat_rect: Rect, x: u16, y: u16) -> TextPos {
         let clamped_y = y.clamp(chat_rect.y, chat_rect.bottom().saturating_sub(1));
         let rel_y = (clamped_y - chat_rect.y) as usize;
-        let max_line = self.last_rendered_chat_lines.len().saturating_sub(1);
-        let doc_line = (self.chat_scroll as usize + rel_y).min(max_line);
+        let max_line = self.rendered_chat_line_count().saturating_sub(1);
+        let doc_line = (self.chat_scroll + rel_y).min(max_line);
         let col = x.saturating_sub(chat_rect.x).min(chat_rect.width);
         TextPos {
             line: doc_line,
@@ -7642,17 +7794,20 @@ impl App {
 
     pub fn extract_selected_chat_text(&self) -> Option<String> {
         let sel = self.chat_selection?;
-        if !sel.is_non_empty() || self.last_rendered_chat_lines.is_empty() {
+        let total_lines = self.rendered_chat_line_count();
+        if !sel.is_non_empty() || total_lines == 0 {
             return None;
         }
         let (start, end) = sel.ordered();
-        let last_idx = self.last_rendered_chat_lines.len() - 1;
+        let last_idx = total_lines - 1;
         let s_line = start.line.min(last_idx);
         let e_line = end.line.min(last_idx);
 
         let mut lines_out = Vec::with_capacity(e_line - s_line + 1);
         for idx in s_line..=e_line {
-            let line = &self.last_rendered_chat_lines[idx];
+            let Some(line) = self.rendered_chat_line(idx) else {
+                continue;
+            };
             let c_start = if idx == s_line { start.col } else { 0 };
             let c_end = if idx == e_line { end.col } else { u16::MAX };
             let slice = extract_line_columns(line, c_start, c_end);
@@ -8842,7 +8997,8 @@ impl App {
                 self.demo_anim = false;
                 self.chat_selection = None;
                 self.invalidate_chat_cache();
-                self.last_rendered_chat_lines.clear();
+                self.last_rendered_chat_base = Arc::from([]);
+                self.last_rendered_pending_lines.clear();
                 self.chat_scroll = 0;
             }
             "quit" | "exit" | "q" => {

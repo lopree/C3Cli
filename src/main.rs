@@ -336,18 +336,44 @@ fn run_tui(app: &mut App) -> io::Result<()> {
     install_termination_signal_handlers();
 
     let loop_result: io::Result<()> = (|| {
+        let mut dirty = true;
+        let mut last_blink = app.cursor_blink_visible();
+        let mut last_anim_draw = std::time::Instant::now();
         while !app.should_quit {
             if TERMINATE_REQUESTED.load(Ordering::Relaxed) {
                 app.should_quit = true;
                 break;
             }
-            app.on_tick();
-            terminal.draw(|frame| ui::render(frame, app))?;
+            if app.on_tick() {
+                dirty = true;
+            }
+            let anim_running = app.has_any_running_animation();
+            if anim_running && last_anim_draw.elapsed() >= Duration::from_millis(80) {
+                dirty = true;
+            }
+            let cur_blink = app.cursor_blink_visible();
+            if app.has_blinking_cursor() && cur_blink != last_blink {
+                last_blink = cur_blink;
+                dirty = true;
+            }
+            if dirty {
+                terminal.draw(|frame| ui::render(frame, app))?;
+                dirty = false;
+                last_anim_draw = std::time::Instant::now();
+                last_blink = app.cursor_blink_visible();
+            }
 
-            let timeout = if app.has_any_running_animation() {
+            if app.take_bg_wakeup() {
+                dirty = true;
+                continue;
+            }
+
+            let timeout = if anim_running {
                 Duration::from_millis(80)
+            } else if app.has_blinking_cursor() {
+                Duration::from_millis(120)
             } else {
-                Duration::from_millis(100)
+                Duration::from_millis(250)
             };
 
             let has_event = match event::poll(timeout) {
@@ -369,17 +395,24 @@ fn run_tui(app: &mut App) -> io::Result<()> {
                     match ev {
                         Event::Key(key) if key.kind == KeyEventKind::Press => {
                             handle_key(app, key);
+                            dirty = true;
                         }
                         Event::Mouse(mouse) => {
                             if !matches!(mouse.kind, MouseEventKind::Moved) {
                                 handle_mouse(app, mouse);
+                                dirty = true;
                             }
                         }
                         Event::Paste(pasted) => {
                             handle_paste(app, &pasted);
+                            dirty = true;
                         }
                         Event::Resize(cols, rows) => {
                             app.on_terminal_resized(cols, rows, true);
+                            dirty = true;
+                        }
+                        Event::FocusGained | Event::FocusLost => {
+                            dirty = true;
                         }
                         _ => {}
                     }
@@ -2758,8 +2791,7 @@ mod tests {
             .expect("chat draw");
         let chat_rect = app.hits.chat_inner.expect("chat inner rect");
         let target_row = app
-            .last_rendered_chat_lines
-            .iter()
+            .iter_rendered_chat_lines()
             .position(|l| l.to_string().contains("可复制的中间会话内容测试"))
             .expect("preview line") as u16;
         handle_mouse_with_persistence(
@@ -5525,8 +5557,7 @@ mod tests {
 
         // 3. Ctrl+C / Ctrl+Shift+C with active chat selection -> copies selected chat text without quitting
         let target_line = app
-            .last_rendered_chat_lines
-            .iter()
+            .iter_rendered_chat_lines()
             .position(|l| {
                 let txt: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
                 txt.contains("测试复制内容")
@@ -9939,6 +9970,66 @@ mod tests {
             violations.is_empty(),
             "production code must use atomic_write_bytes / save_json_atomic instead of raw fs::write:\n{}",
             violations.join("\n")
+        );
+    }
+
+    #[test]
+    fn chat_viewport_virtualization_scrolls_past_u16_max_70k_lines_cleanly() {
+        let mut app = App::new();
+        app.live_backend = false;
+        app.sessions = vec![sessions::SessionItem {
+            id: "sess-70k".into(),
+            title: "Long Chat 70k".into(),
+            workspace: "/tmp/ws-70k".into(),
+            updated_at: "2026-12-06 12:00".into(),
+            preview: String::new(),
+        }];
+        app.selected_session = 0;
+        app.messages = vec![app::ChatMessage {
+            role: app::MessageRole::Assistant,
+            timestamp: "2026-12-06 12:00".into(),
+            thinking: None,
+            content: "placeholder".into(),
+        }];
+        app.auto_follow_chat = true;
+
+        let backend = TestBackend::new(160, 42);
+        let mut terminal = Terminal::new(backend).unwrap();
+        // First draw captures exact inner width & ChatCacheKey
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let key = app.chat_cache.key.clone().expect("cache key populated");
+
+        // Inject 70,000 pre-wrapped lines directly into the cache to test > u16::MAX virtualization
+        let mut lines: Vec<ratatui::text::Line<'static>> = Vec::with_capacity(70_000);
+        for i in 0..70_000usize {
+            if i == 69_995 {
+                lines.push(ratatui::text::Line::from("DEEP_LINE_70000_SENTINEL"));
+            } else {
+                lines.push(ratatui::text::Line::from("row"));
+            }
+        }
+        app.chat_cache.lines = std::sync::Arc::from(lines);
+        app.chat_cache.wrapped_height = 70_000;
+        app.chat_cache.key = Some(key);
+
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        assert!(
+            app.chat_max_scroll > u16::MAX as usize,
+            "expected chat_max_scroll > u16::MAX, got {}",
+            app.chat_max_scroll
+        );
+        assert_eq!(app.chat_scroll, app.chat_max_scroll);
+
+        let screen = {
+            let b = terminal.backend().buffer();
+            (0..b.area.height)
+                .map(|y| row_line(b, y, b.area.width))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(
+            screen.contains("DEEP_LINE_70000_SENTINEL"),
+            "virtualized viewport must render lines beyond 65,535"
         );
     }
 }

@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+import socket
 import sys
 import tempfile
 
@@ -821,6 +822,120 @@ def build_window(
     return win, vte
 
 
+class HostIpcServer:
+    """Event-driven bidirectional JSONL Unix domain socket IPC server for the GTK host."""
+
+    def __init__(self, sock_path: Path, on_message) -> None:
+        self.sock_path = sock_path
+        self._on_message = on_message
+        self._server: socket.socket | None = None
+        self._client: socket.socket | None = None
+        self._buf = bytearray()
+        self._server_watch: int | None = None
+        self._client_watch: int | None = None
+        self._last_maximized: bool | None = None
+
+        try:
+            sock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        srv.listen(4)
+        srv.setblocking(False)
+        self._server = srv
+        self._server_watch = GLib.io_add_watch(
+            srv.fileno(), GLib.IO_IN, self._on_accept
+        )
+
+    def _close_client(self) -> None:
+        if self._client_watch is not None:
+            GLib.source_remove(self._client_watch)
+            self._client_watch = None
+        if self._client is not None:
+            try:
+                self._client.close()
+            except OSError:
+                pass
+            self._client = None
+        self._buf.clear()
+
+    def _on_accept(self, _fd: int, _cond: int) -> bool:
+        if self._server is None:
+            return False
+        try:
+            conn, _ = self._server.accept()
+            conn.setblocking(False)
+        except OSError:
+            return True
+        self._close_client()
+        self._client = conn
+        self._client_watch = GLib.io_add_watch(
+            conn.fileno(),
+            GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR,
+            self._on_client_readable,
+        )
+        if self._last_maximized is not None:
+            self.send_window_state(self._last_maximized)
+        return True
+
+    def _on_client_readable(self, _fd: int, _cond: int) -> bool:
+        if self._client is None:
+            return False
+        try:
+            chunk = self._client.recv(8192)
+        except BlockingIOError:
+            return True
+        except OSError:
+            self._close_client()
+            return False
+        if not chunk:
+            self._close_client()
+            return False
+        self._buf.extend(chunk)
+        while True:
+            nl = self._buf.find(b"\n")
+            if nl < 0:
+                break
+            raw_line = bytes(self._buf[:nl]).decode("utf-8", errors="ignore").strip()
+            del self._buf[: nl + 1]
+            if not raw_line:
+                continue
+            try:
+                msg = json.loads(raw_line)
+            except Exception:
+                continue
+            if isinstance(msg, dict):
+                self._on_message(msg)
+        return True
+
+    def send_window_state(self, is_maximized: bool) -> None:
+        self._last_maximized = bool(is_maximized)
+        if self._client is None:
+            return
+        payload = (json.dumps({"type": "window_state", "maximized": bool(is_maximized)}) + "\n").encode("utf-8")
+        try:
+            self._client.sendall(payload)
+        except OSError:
+            self._close_client()
+
+    def close(self) -> None:
+        self._close_client()
+        if self._server_watch is not None:
+            GLib.source_remove(self._server_watch)
+            self._server_watch = None
+        if self._server is not None:
+            try:
+                self._server.close()
+            except OSError:
+                pass
+            self._server = None
+        try:
+            self.sock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def run_self_test() -> int:
     w, h = 320, 200
     surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
@@ -1026,6 +1141,44 @@ def run_self_test() -> int:
     win._apply_window_action("minimize")  # type: ignore[attr-defined]
     win._apply_window_action("toggle_maximize")  # type: ignore[attr-defined]
 
+    # 12. Verify bidirectional AF_UNIX JSONL HostIpcServer round-trip (modal + action + settings + window_state)
+    received_msgs: list[dict] = []
+    test_sock = Path(tempfile.gettempdir()) / f"ratatui_host_ipc_selftest_{os.getpid()}.sock"
+    ipc_srv = HostIpcServer(test_sock, lambda msg: received_msgs.append(msg))
+    try:
+        cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        cli.settimeout(2.0)
+        cli.connect(str(test_sock))
+        cli.sendall(
+            (
+                json.dumps({"type": "modal", "active": True, "col": 4, "row": 2, "cols": 20, "rows": 8})
+                + "\n"
+                + json.dumps({"type": "window_action", "seq": 1, "action": "minimize"})
+                + "\n"
+                + json.dumps({"type": "window_action", "seq": 2, "action": "toggle_maximize"})
+                + "\n"
+            ).encode("utf-8")
+        )
+        ctx = GLib.MainContext.default()
+        for _ in range(40):
+            while ctx.pending():
+                ctx.iteration(False)
+            if len(received_msgs) >= 3:
+                break
+            import time
+
+            time.sleep(0.01)
+        assert len(received_msgs) == 3, f"expected 3 IPC messages, got {received_msgs}"
+        assert received_msgs[0]["type"] == "modal" and received_msgs[0]["active"] is True
+        assert received_msgs[1]["seq"] == 1 and received_msgs[2]["seq"] == 2
+        ipc_srv.send_window_state(True)
+        reply_raw = cli.recv(4096).decode("utf-8").strip()
+        reply_obj = json.loads(reply_raw)
+        assert reply_obj == {"type": "window_state", "maximized": True}, f"unexpected reply {reply_obj}"
+        cli.close()
+    finally:
+        ipc_srv.close()
+
     win.destroy()
 
     print("SELF_TEST_OK")
@@ -1053,97 +1206,38 @@ def main() -> int:
     initial_ui = load_ui_settings_dict()
     win, vte = build_window(cols, rows, initial_ui=initial_ui)
 
-    settings_file = ui_settings_path()
-    last_mtime = [-1]
-    try:
-        if settings_file.exists():
-            last_mtime[0] = settings_file.stat().st_mtime_ns
-    except OSError:
-        pass
-
     runtime_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
-    modal_file = runtime_dir / f"ratatui_anticli_modal_{os.getpid()}.json"
-    win_action_file = runtime_dir / f"ratatui_anticli_win_action_{os.getpid()}.json"
-    win_state_file = runtime_dir / f"ratatui_anticli_win_state_{os.getpid()}.json"
-    last_modal_mtime = [-1]
-    last_action_mtime = [-1]
+    host_sock = runtime_dir / f"ratatui_anticli_host_{os.getpid()}.sock"
     last_action_seq = [0]
 
-    def write_window_state_file(is_max: bool) -> None:
-        tmp = win_state_file.with_suffix(".json.tmp")
-        try:
-            tmp.write_text(json.dumps({"maximized": bool(is_max)}), encoding="utf-8")
-            os.replace(tmp, win_state_file)
-        except OSError:
-            pass
-
-    win._on_window_state_changed = write_window_state_file  # type: ignore[attr-defined]
-
-    def sync_live_files(from_contents: bool = False) -> None:
-        try:
-            cur_mtime = settings_file.stat().st_mtime_ns
-        except OSError:
-            cur_mtime = last_mtime[0]
-        if cur_mtime != last_mtime[0]:
-            last_mtime[0] = cur_mtime
-            win._apply_ui_settings(load_ui_settings_dict())  # type: ignore[attr-defined]
-
-        try:
-            m_mtime = modal_file.stat().st_mtime_ns
-        except OSError:
-            m_mtime = -1
-        if m_mtime != last_modal_mtime[0]:
-            last_modal_mtime[0] = m_mtime
-            try:
-                raw_modal = json.loads(modal_file.read_text(encoding="utf-8"))
-                if isinstance(raw_modal, dict):
-                    win._apply_modal_state(raw_modal)  # type: ignore[attr-defined]
-            except Exception:
-                pass
-
-        try:
-            a_mtime = win_action_file.stat().st_mtime_ns
-        except OSError:
-            a_mtime = -1
-        if a_mtime != last_action_mtime[0]:
-            last_action_mtime[0] = a_mtime
-            try:
-                raw_act = json.loads(win_action_file.read_text(encoding="utf-8"))
-                if isinstance(raw_act, dict):
-                    seq = int(raw_act.get("seq") or 0)
-                    if seq > last_action_seq[0]:
-                        last_action_seq[0] = seq
-                        win._apply_window_action(str(raw_act.get("action") or ""))  # type: ignore[attr-defined]
-            except Exception:
-                pass
-
-        if from_contents:
+    def handle_ipc_message(msg: dict) -> None:
+        mtype = str(msg.get("type") or "")
+        if mtype == "modal":
+            win._apply_modal_state(msg)  # type: ignore[attr-defined]
             win.queue_draw()
+        elif mtype == "window_action":
+            seq = int(msg.get("seq") or 0)
+            if seq > last_action_seq[0]:
+                last_action_seq[0] = seq
+                win._apply_window_action(str(msg.get("action") or ""))  # type: ignore[attr-defined]
+        elif mtype == "ui_settings":
+            settings = msg.get("settings")
+            if isinstance(settings, dict):
+                win._apply_ui_settings(settings)  # type: ignore[attr-defined]
 
-    win._sync_live_files = sync_live_files  # type: ignore[attr-defined]
-
-    def poll_ui_settings() -> bool:
-        sync_live_files(from_contents=False)
-        return True
-
-    GLib.timeout_add(120, poll_ui_settings)
-    vte.connect("contents-changed", lambda *_args: sync_live_files(from_contents=True))
+    ipc_server = HostIpcServer(host_sock, handle_ipc_message)
+    win._on_window_state_changed = ipc_server.send_window_state  # type: ignore[attr-defined]
+    vte.connect("contents-changed", lambda *_args: win.queue_draw())
 
     env_map = os.environ.copy()
     env_map["RATATUI_ANTICLI_ROUNDED_HOST"] = "1"
-    env_map["RATATUI_ANTICLI_MODAL_STATE_FILE"] = str(modal_file)
-    env_map["RATATUI_ANTICLI_WINDOW_ACTION_FILE"] = str(win_action_file)
-    env_map["RATATUI_ANTICLI_WINDOW_STATE_FILE"] = str(win_state_file)
+    env_map["RATATUI_ANTICLI_HOST_SOCK"] = str(host_sock)
     env_map.setdefault("COLORTERM", "truecolor")
     env_map.setdefault("TERM", "xterm-256color")
     envv = [f"{k}={v}" for k, v in env_map.items()]
 
     def cleanup_runtime_files() -> None:
-        for p in (modal_file, win_action_file, win_state_file):
-            try:
-                p.unlink(missing_ok=True)
-            except OSError:
-                pass
+        ipc_server.close()
 
     def on_child_exited(_term: Vte.Terminal, status: int) -> None:
         cleanup_runtime_files()

@@ -4,7 +4,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -5952,10 +5952,10 @@ pub fn read_ui_settings_from_path(path: &Path) -> UiSettings {
     cfg.normalized()
 }
 
-pub fn write_ui_settings_to_path(path: &Path, settings: &UiSettings) -> io::Result<()> {
+pub fn ui_settings_payload_json(settings: &UiSettings) -> serde_json::Value {
     let norm = settings.clone().normalized();
     let theme = norm.theme_preset.theme();
-    let payload = serde_json::json!({
+    serde_json::json!({
         "theme_id": norm.theme_preset.id(),
         "bg_hex": theme.bg_hex(),
         "fg_hex": theme.fg_hex(),
@@ -5963,8 +5963,112 @@ pub fn write_ui_settings_to_path(path: &Path, settings: &UiSettings) -> io::Resu
         "font_family": norm.font_family,
         "font_size": norm.font_size,
         "show_help_tips": norm.show_help_tips,
-    });
+    })
+}
+
+pub fn write_ui_settings_to_path(path: &Path, settings: &UiSettings) -> io::Result<()> {
+    let payload = ui_settings_payload_json(settings);
     save_json_atomic(path, &payload)
+}
+
+/// Bidirectional newline-delimited JSON Unix socket client for the rounded GTK3/VTE host shell
+/// (`src/macos_shell.py`), eliminating periodic file polling on both sides.
+#[derive(Clone, Default)]
+pub struct HostIpcClient {
+    #[cfg(unix)]
+    writer: Arc<Mutex<Option<std::os::unix::net::UnixStream>>>,
+}
+
+impl HostIpcClient {
+    #[cfg(unix)]
+    pub fn connect_to_path(
+        sock_path: &Path,
+        on_window_state: impl Fn(bool) + Send + 'static,
+    ) -> io::Result<Self> {
+        let stream = std::os::unix::net::UnixStream::connect(sock_path)?;
+        let reader_stream = stream.try_clone()?;
+        thread::Builder::new()
+            .name("anticli-host-ipc-rx".into())
+            .spawn(move || {
+                let reader = BufReader::new(reader_stream);
+                for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+                        && val.get("type").and_then(|v| v.as_str()) == Some("window_state")
+                        && let Some(maximized) = val.get("maximized").and_then(|v| v.as_bool())
+                    {
+                        on_window_state(maximized);
+                    }
+                }
+            })?;
+        Ok(Self {
+            writer: Arc::new(Mutex::new(Some(stream))),
+        })
+    }
+
+    pub fn connect_from_env(on_window_state: impl Fn(bool) + Send + 'static) -> Option<Self> {
+        if cfg!(test) {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            let path = std::env::var_os("RATATUI_ANTICLI_HOST_SOCK").filter(|v| !v.is_empty())?;
+            Self::connect_to_path(Path::new(&path), on_window_state).ok()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = on_window_state;
+            None
+        }
+    }
+
+    pub fn send_json_value(&self, val: &serde_json::Value) -> bool {
+        #[cfg(unix)]
+        {
+            let Ok(mut line) = serde_json::to_string(val) else {
+                return false;
+            };
+            line.push('\n');
+            let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(stream) = guard.as_mut() else {
+                return false;
+            };
+            if stream.write_all(line.as_bytes()).is_ok() && stream.flush().is_ok() {
+                return true;
+            }
+            *guard = None;
+            false
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = val;
+            false
+        }
+    }
+
+    pub fn send_window_action(&self, seq: u64, action: &str) -> bool {
+        self.send_json_value(&serde_json::json!({
+            "type": "window_action",
+            "seq": seq,
+            "action": action,
+        }))
+    }
+
+    pub fn send_ui_settings(&self, settings: &UiSettings) -> bool {
+        self.send_json_value(&serde_json::json!({
+            "type": "ui_settings",
+            "settings": ui_settings_payload_json(settings),
+        }))
+    }
+
+    pub fn send_modal_overlay_json(&self, modal_payload: &serde_json::Value) -> bool {
+        let mut obj = modal_payload.as_object().cloned().unwrap_or_default();
+        obj.insert("type".into(), serde_json::Value::String("modal".into()));
+        self.send_json_value(&serde_json::Value::Object(obj))
+    }
 }
 
 pub fn load_ui_settings() -> UiSettings {
@@ -7850,6 +7954,29 @@ fn load_cached_transcript_tokens(path: &Path) -> Option<CachedTranscriptTokens> 
     Some(cached)
 }
 
+#[derive(Clone, Default)]
+struct CachedTokenLedgerState {
+    brain_dir_stamp: Option<TranscriptStamp>,
+    db_stamp: Option<TranscriptStamp>,
+    brain_ids: BTreeSet<String>,
+    parent_map: HashMap<String, String>,
+    hidden_companion_ids: HashSet<String>,
+    last_key: Option<(Vec<String>, Option<String>, String, String)>,
+    transcript_stamps: HashMap<String, Option<TranscriptStamp>>,
+    summary: TokenUsageSummary,
+}
+
+fn token_ledger_cache() -> &'static Mutex<HashMap<PathBuf, CachedTokenLedgerState>> {
+    static LEDGER: OnceLock<Mutex<HashMap<PathBuf, CachedTokenLedgerState>>> = OnceLock::new();
+    LEDGER.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn path_stamp(path: &Path) -> Option<TranscriptStamp> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    Some((meta.len(), modified))
+}
+
 /// Aggregates total, today, 7-day, current-session, and ranked per-session token usage from `transcript.jsonl` files,
 /// rolling subagent sessions (via SQLite `parent_conversation_id`) up into their parent root session.
 pub fn collect_token_usage_summary_in_dir(
@@ -7859,58 +7986,118 @@ pub fn collect_token_usage_summary_in_dir(
     today_ymd: &str,
     cutoff_7d_ymd: &str,
 ) -> TokenUsageSummary {
-    let mut summary = TokenUsageSummary::default();
-    let mut seen_ids: BTreeSet<String> = sessions.iter().map(|s| s.id.clone()).collect();
-    if let Ok(rd) = fs::read_dir(cli_dir.join("brain")) {
-        for entry in rd.flatten() {
-            if entry.path().is_dir()
-                && let Some(sid) = entry.file_name().to_str()
-                && !sid.starts_with('.')
-            {
-                seen_ids.insert(sid.to_string());
+    let brain_dir = cli_dir.join("brain");
+    let db_path = cli_dir.join("conversation_summaries.db");
+    let brain_dir_stamp = path_stamp(&brain_dir);
+    let db_stamp = path_stamp(&db_path);
+    let mut session_ids: Vec<String> = sessions.iter().map(|s| s.id.clone()).collect();
+    session_ids.sort();
+    session_ids.dedup();
+    let req_key = (
+        session_ids.clone(),
+        active_session_id.map(str::to_string),
+        today_ymd.to_string(),
+        cutoff_7d_ymd.to_string(),
+    );
+
+    let mut prev_state = token_ledger_cache()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(cli_dir).cloned())
+        .unwrap_or_default();
+
+    let brain_unchanged =
+        prev_state.brain_dir_stamp == brain_dir_stamp && brain_dir_stamp.is_some();
+    if !brain_unchanged {
+        let mut scanned = BTreeSet::new();
+        if let Ok(rd) = fs::read_dir(&brain_dir) {
+            for entry in rd.flatten() {
+                if entry.path().is_dir()
+                    && let Some(sid) = entry.file_name().to_str()
+                    && !sid.starts_with('.')
+                {
+                    scanned.insert(sid.to_string());
+                }
             }
         }
+        prev_state.brain_ids = scanned;
+        prev_state.brain_dir_stamp = brain_dir_stamp;
     }
 
-    let mut parent_map: HashMap<String, String> = HashMap::new();
-    let mut hidden_companion_ids: HashSet<String> = HashSet::new();
-    let db_path = cli_dir.join("conversation_summaries.db");
-    if db_path.is_file()
-        && let Ok(conn) = Connection::open_with_flags(
-            &db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-    {
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT conversation_id, COALESCE(parent_conversation_id, '')
-             FROM conversation_summaries
-             WHERE parent_conversation_id IS NOT NULL AND parent_conversation_id != ''",
-        ) && let Ok(rows) = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        }) {
-            for (cid, parent) in rows.flatten() {
-                if !cid.is_empty() && !parent.is_empty() {
-                    parent_map.insert(cid, parent);
-                }
-            }
-        }
-        let (dynamic_agent, _) = resolve_companion_agent_identity();
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT conversation_id
-             FROM conversation_summaries
-             WHERE agent_name = ?1
-                OR agent_name = ?2
-                OR workspace_uris LIKE '%ratatui-anticli-companion%'",
-        ) && let Ok(rows) = stmt.query_map(params![COMPANION_AGENT_NAME, dynamic_agent], |row| {
-            row.get::<_, String>(0)
-        }) {
-            for cid in rows.flatten() {
-                if !cid.is_empty() {
-                    hidden_companion_ids.insert(cid);
-                }
-            }
-        }
+    let mut seen_ids: BTreeSet<String> = prev_state.brain_ids.clone();
+    for sid in &session_ids {
+        seen_ids.insert(sid.clone());
     }
+
+    let db_unchanged = prev_state.db_stamp == db_stamp;
+    if !db_unchanged {
+        prev_state.parent_map.clear();
+        prev_state.hidden_companion_ids.clear();
+        if db_path.is_file()
+            && let Ok(conn) = Connection::open_with_flags(
+                &db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+        {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT conversation_id, COALESCE(parent_conversation_id, '')
+                 FROM conversation_summaries
+                 WHERE parent_conversation_id IS NOT NULL AND parent_conversation_id != ''",
+            ) && let Ok(rows) = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }) {
+                for (cid, parent) in rows.flatten() {
+                    if !cid.is_empty() && !parent.is_empty() {
+                        prev_state.parent_map.insert(cid, parent);
+                    }
+                }
+            }
+            let (dynamic_agent, _) = resolve_companion_agent_identity();
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT conversation_id
+                 FROM conversation_summaries
+                 WHERE agent_name = ?1
+                    OR agent_name = ?2
+                    OR workspace_uris LIKE '%ratatui-anticli-companion%'",
+            ) && let Ok(rows) = stmt
+                .query_map(params![COMPANION_AGENT_NAME, dynamic_agent], |row| {
+                    row.get::<_, String>(0)
+                })
+            {
+                for cid in rows.flatten() {
+                    if !cid.is_empty() {
+                        prev_state.hidden_companion_ids.insert(cid);
+                    }
+                }
+            }
+        }
+        prev_state.db_stamp = db_stamp;
+    }
+
+    let mut stamps_changed = !brain_unchanged
+        || !db_unchanged
+        || prev_state.last_key.as_ref() != Some(&req_key)
+        || prev_state.transcript_stamps.len() != seen_ids.len();
+    let mut fresh_stamps: HashMap<String, Option<TranscriptStamp>> =
+        HashMap::with_capacity(seen_ids.len());
+    for sid in &seen_ids {
+        if prev_state.hidden_companion_ids.contains(sid) {
+            fresh_stamps.insert(sid.clone(), None);
+            continue;
+        }
+        let st = path_stamp(&transcript_path_in_dir(cli_dir, sid));
+        if !stamps_changed && prev_state.transcript_stamps.get(sid) != Some(&st) {
+            stamps_changed = true;
+        }
+        fresh_stamps.insert(sid.clone(), st);
+    }
+    if !stamps_changed {
+        return prev_state.summary;
+    }
+
+    let mut summary = TokenUsageSummary::default();
+    let parent_map = &prev_state.parent_map;
+    let hidden_companion_ids = &prev_state.hidden_companion_ids;
 
     let resolve_owner = |sid: &str| -> String {
         let mut cur = sid.to_string();
@@ -7932,11 +8119,11 @@ pub fn collect_token_usage_summary_in_dir(
     let mut today_model_map: HashMap<String, TokenBucketTotals> = HashMap::new();
     let mut current_model_map: HashMap<String, TokenBucketTotals> = HashMap::new();
 
-    for sid in seen_ids {
-        if hidden_companion_ids.contains(&sid) {
+    for sid in &seen_ids {
+        if hidden_companion_ids.contains(sid) {
             continue;
         }
-        let path = transcript_path_in_dir(cli_dir, &sid);
+        let path = transcript_path_in_dir(cli_dir, sid);
         let Some(cached) = load_cached_transcript_tokens(&path) else {
             continue;
         };
@@ -7950,7 +8137,7 @@ pub fn collect_token_usage_summary_in_dir(
                 .or_default()
                 .add_assign(bucket);
         }
-        let owner_sid = resolve_owner(&sid);
+        let owner_sid = resolve_owner(sid);
         for (ymd, bucket) in &cached.by_ymd {
             *summary.daily_totals.entry(ymd.clone()).or_insert(0) += bucket.total();
             if ymd == today_ymd {
@@ -8043,6 +8230,13 @@ pub fn collect_token_usage_summary_in_dir(
             .then_with(|| a.session_id.cmp(&b.session_id))
     });
     summary.session_count = summary.per_session.len();
+
+    prev_state.last_key = Some(req_key);
+    prev_state.transcript_stamps = fresh_stamps;
+    prev_state.summary = summary.clone();
+    if let Ok(mut guard) = token_ledger_cache().lock() {
+        guard.insert(cli_dir.to_path_buf(), prev_state);
+    }
     summary
 }
 
@@ -8625,44 +8819,37 @@ fn summarize_tool_result_step(status: &str, content: &str) -> (LiveStepState, Op
     (LiveStepState::Done, None)
 }
 
-/// Reads the live transcript and child subagent steps under `cli_dir` passively
-/// to render CLI-native checklists, tool steps, subagents, and thinking excerpts.
-pub(crate) fn extract_live_turn_activity_in_dir(
-    cli_dir: &Path,
-    session_id: &str,
-    _user_prompt: &str,
-    _exec_mode: ExecutionMode,
-    elapsed_secs: u64,
-) -> LiveTurnActivity {
-    let mut line_count = 0usize;
-    let mut latest_turn_steps: Vec<TranscriptStep> = Vec::new();
-    let tpath = transcript_path_in_dir(cli_dir, session_id);
-    if let Ok(file) = File::open(&tpath) {
-        for line in BufReader::new(file).lines().map_while(Result::ok) {
-            if line.trim().is_empty() {
-                continue;
-            }
-            line_count += 1;
-            let Ok(step) = serde_json::from_str::<TranscriptStep>(&line) else {
-                continue;
-            };
-            if step.source == "USER_EXPLICIT" && step.step_type == "USER_INPUT" {
-                latest_turn_steps.clear();
-            } else {
-                latest_turn_steps.push(step);
-            }
-        }
+#[derive(Clone, Default)]
+struct TranscriptTailCursor {
+    file_id: (u64, u64),
+    byte_offset: u64,
+    line_count: usize,
+    checklist: Vec<LiveChecklistItem>,
+    tool_steps: Vec<LiveToolStep>,
+    pending_tool_indices: VecDeque<Option<usize>>,
+    latest_thinking: String,
+    latest_commentary: String,
+}
+
+impl TranscriptTailCursor {
+    fn reset(&mut self, file_id: (u64, u64)) {
+        *self = Self {
+            file_id,
+            ..Self::default()
+        };
     }
 
-    let mut checklist: Vec<LiveChecklistItem> = Vec::new();
-    let mut tool_steps: Vec<LiveToolStep> = Vec::new();
-    let mut pending_tool_indices: VecDeque<Option<usize>> = VecDeque::new();
-    let mut latest_thinking = String::new();
-    let mut latest_commentary = String::new();
-
-    for step in &latest_turn_steps {
+    fn ingest_step(&mut self, step: &TranscriptStep) {
+        if step.source == "USER_EXPLICIT" && step.step_type == "USER_INPUT" {
+            self.checklist.clear();
+            self.tool_steps.clear();
+            self.pending_tool_indices.clear();
+            self.latest_thinking.clear();
+            self.latest_commentary.clear();
+            return;
+        }
         if step.source == "SYSTEM" && step.step_type == "CHECKPOINT" {
-            tool_steps.push(LiveToolStep {
+            self.tool_steps.push(LiveToolStep {
                 tool_label: "Checkpoint".to_string(),
                 detail: "上下文压缩检查点".to_string(),
                 state: LiveStepState::Done,
@@ -8671,7 +8858,8 @@ pub(crate) fn extract_live_turn_activity_in_dir(
         } else if step.source == "MODEL" && step.step_type == "PLANNER_RESPONSE" {
             let tk = step.thinking.trim();
             if !tk.is_empty() {
-                latest_thinking = clean_step_text_field(&truncate_chars_with_ellipsis(tk, 160));
+                self.latest_thinking =
+                    clean_step_text_field(&truncate_chars_with_ellipsis(tk, 160));
             }
             let body = step.content.trim();
             if !body.is_empty() && !step.tool_calls.is_empty() {
@@ -8681,7 +8869,7 @@ pub(crate) fn extract_live_turn_activity_in_dir(
                     .find(|l| !l.is_empty())
                     .unwrap_or("");
                 if !first_line.is_empty() {
-                    latest_commentary =
+                    self.latest_commentary =
                         clean_step_text_field(&truncate_chars_with_ellipsis(first_line, 140));
                 }
             }
@@ -8689,68 +8877,187 @@ pub(crate) fn extract_live_turn_activity_in_dir(
                 let name = tc.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
                 if name == "update_steps" {
                     if let Some(items) = parse_update_steps_arg(tc.get("args")) {
-                        checklist = items;
+                        self.checklist = items;
                     }
-                    pending_tool_indices.push_back(None);
+                    self.pending_tool_indices.push_back(None);
                 } else if let Some((tool_label, detail)) = describe_tool_call_cli(tc) {
-                    let idx = tool_steps.len();
-                    tool_steps.push(LiveToolStep {
+                    let idx = self.tool_steps.len();
+                    self.tool_steps.push(LiveToolStep {
                         tool_label,
                         detail,
                         state: LiveStepState::Running,
                         result_note: None,
                     });
-                    pending_tool_indices.push_back(Some(idx));
+                    self.pending_tool_indices.push_back(Some(idx));
                 }
             }
         } else if step.source == "MODEL" && step.step_type == "GENERIC" {
             let (st, note) = summarize_tool_result_step(&step.status, &step.content);
-            if let Some(Some(idx)) = pending_tool_indices.pop_front()
-                && let Some(target) = tool_steps.get_mut(idx)
+            if let Some(Some(idx)) = self.pending_tool_indices.pop_front()
+                && let Some(target) = self.tool_steps.get_mut(idx)
             {
                 target.state = st;
                 target.result_note = note;
             }
         }
     }
+}
 
-    let total_tool_count = tool_steps.len();
+fn transcript_tail_cache() -> &'static Mutex<HashMap<PathBuf, TranscriptTailCursor>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, TranscriptTailCursor>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn file_dev_ino(meta: &fs::Metadata) -> (u64, u64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        (0, 0)
+    }
+}
+
+struct CachedReadOnlyDb {
+    path: PathBuf,
+    file_id: (u64, u64),
+    conn: Connection,
+}
+
+fn with_cached_readonly_sqlite<R>(db_path: &Path, f: impl FnOnce(&Connection) -> R) -> Option<R> {
+    static DB_CACHE: OnceLock<Mutex<Option<CachedReadOnlyDb>>> = OnceLock::new();
+    let meta = fs::metadata(db_path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let fid = file_dev_ino(&meta);
+    let cache = DB_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let needs_open = !matches!(
+        guard.as_ref(),
+        Some(c) if c.path == db_path && c.file_id == fid
+    );
+    if needs_open {
+        let conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?;
+        *guard = Some(CachedReadOnlyDb {
+            path: db_path.to_path_buf(),
+            file_id: fid,
+            conn,
+        });
+    }
+    guard.as_ref().map(|c| f(&c.conn))
+}
+
+/// Reads the live transcript and child subagent steps under `cli_dir` passively
+/// using an incremental `(dev, ino, byte_offset)` tailer and persistent read-only SQLite connection.
+pub(crate) fn extract_live_turn_activity_in_dir(
+    cli_dir: &Path,
+    session_id: &str,
+    _user_prompt: &str,
+    _exec_mode: ExecutionMode,
+    elapsed_secs: u64,
+) -> LiveTurnActivity {
+    let tpath = transcript_path_in_dir(cli_dir, session_id);
+    let cursor = if let Ok(meta) = fs::metadata(&tpath) {
+        let file_len = meta.len();
+        let fid = file_dev_ino(&meta);
+        let mut cache_guard = transcript_tail_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = cache_guard.entry(tpath.clone()).or_default();
+        if entry.file_id != fid || file_len < entry.byte_offset {
+            entry.reset(fid);
+        }
+        if file_len > entry.byte_offset
+            && let Ok(mut file) = File::open(&tpath)
+            && file.seek(SeekFrom::Start(entry.byte_offset)).is_ok()
+        {
+            let mut reader = BufReader::new(file);
+            let mut line_buf = String::new();
+            loop {
+                line_buf.clear();
+                let bytes_read = match reader.read_line(&mut line_buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                let ends_newline = line_buf.ends_with('\n');
+                let trimmed = line_buf.trim();
+                if trimmed.is_empty() {
+                    if ends_newline {
+                        entry.byte_offset += bytes_read as u64;
+                    }
+                    continue;
+                }
+                match serde_json::from_str::<TranscriptStep>(trimmed) {
+                    Ok(step) => {
+                        entry.byte_offset += bytes_read as u64;
+                        entry.line_count += 1;
+                        entry.ingest_step(&step);
+                    }
+                    Err(_) if ends_newline => {
+                        entry.byte_offset += bytes_read as u64;
+                        entry.line_count += 1;
+                    }
+                    Err(_) => {
+                        // Incomplete mid-write trailing line without newline: retry next poll.
+                        break;
+                    }
+                }
+            }
+        }
+        entry.clone()
+    } else {
+        if let Ok(mut cache_guard) = transcript_tail_cache().lock() {
+            cache_guard.remove(&tpath);
+        }
+        TranscriptTailCursor::default()
+    };
+
+    let line_count = cursor.line_count;
+    let checklist = cursor.checklist;
+    let total_tool_count = cursor.tool_steps.len();
+    let mut tool_steps = cursor.tool_steps;
     if tool_steps.len() > 8 {
         let keep_from = tool_steps.len() - 8;
         tool_steps.drain(..keep_from);
     }
+    let latest_thinking = cursor.latest_thinking;
+    let latest_commentary = cursor.latest_commentary;
 
     let mut subagent_steps: u64 = 0;
     let mut subagent_notes: Vec<String> = Vec::new();
     let db_path = cli_dir.join("conversation_summaries.db");
-    if !session_id.is_empty()
-        && db_path.is_file()
-        && let Ok(conn) = Connection::open_with_flags(
-            &db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        && let Ok(mut stmt) = conn.prepare(
-            "SELECT COALESCE(agent_name, ''), COALESCE(step_count, 0)
-             FROM conversation_summaries
-             WHERE parent_conversation_id = ?1
-             ORDER BY last_modified_time DESC",
-        )
-        && let Ok(rows) = stmt.query_map(params![session_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })
-    {
-        for (agent_name, steps) in rows.flatten() {
-            let sc = steps.max(0) as u64;
-            subagent_steps = subagent_steps.saturating_add(sc);
-            if subagent_notes.len() < 3 && sc > 0 {
-                let lbl = if agent_name.trim().is_empty() {
-                    "子智能体"
-                } else {
-                    agent_name.trim()
-                };
-                subagent_notes.push(format!("{lbl}({sc}步)"));
+    if !session_id.is_empty() {
+        let _ = with_cached_readonly_sqlite(&db_path, |conn| {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT COALESCE(agent_name, ''), COALESCE(step_count, 0)
+                 FROM conversation_summaries
+                 WHERE parent_conversation_id = ?1
+                 ORDER BY last_modified_time DESC",
+            ) && let Ok(rows) = stmt.query_map(params![session_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            }) {
+                for (agent_name, steps) in rows.flatten() {
+                    let sc = steps.max(0) as u64;
+                    subagent_steps = subagent_steps.saturating_add(sc);
+                    if subagent_notes.len() < 3 && sc > 0 {
+                        let lbl = if agent_name.trim().is_empty() {
+                            "子智能体"
+                        } else {
+                            agent_name.trim()
+                        };
+                        subagent_notes.push(format!("{lbl}({sc}步)"));
+                    }
+                }
             }
-        }
+        });
     }
 
     let local_progress = if let Some(last_step) = tool_steps.last() {
@@ -13420,5 +13727,122 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
             "timeout took too long: {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn transcript_incremental_tailer_handles_appends_partial_lines_reset_and_truncation() {
+        let base = std::env::temp_dir().join(format!(
+            "ratatui_tailer_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let sid = "sess-tailer";
+        let tpath = transcript_path_in_dir(&base, sid);
+        fs::create_dir_all(tpath.parent().unwrap()).unwrap();
+
+        let line1 = r#"{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"first"}"#;
+        let line2 = r#"{"source":"MODEL","type":"PLANNER_RESPONSE","thinking":"思考中","content":"读取","tool_calls":[{"name":"read_file","args":{"Path":"/tmp/a.rs"}}]}"#;
+        fs::write(&tpath, format!("{line1}\n{line2}\n")).unwrap();
+
+        let act1 = extract_live_turn_activity_in_dir(&base, sid, "first", ExecutionMode::Auto, 1);
+        assert_eq!(act1.tool_steps.len(), 1);
+        assert_eq!(act1.tool_steps[0].state, LiveStepState::Running);
+
+        // Append partial JSON line without newline -> must keep previous state intact
+        let line3_full = r#"{"source":"MODEL","type":"GENERIC","status":"DONE","content":"ok"}"#;
+        let split_at = 20;
+        {
+            let mut f = OpenOptions::new().append(true).open(&tpath).unwrap();
+            f.write_all(&line3_full.as_bytes()[..split_at]).unwrap();
+        }
+        let act2 = extract_live_turn_activity_in_dir(&base, sid, "first", ExecutionMode::Auto, 2);
+        assert_eq!(act2.tool_steps.len(), 1);
+        assert_eq!(act2.tool_steps[0].state, LiveStepState::Running);
+
+        // Complete the trailing line -> transitions to Done cleanly
+        {
+            let mut f = OpenOptions::new().append(true).open(&tpath).unwrap();
+            f.write_all(&line3_full.as_bytes()[split_at..]).unwrap();
+            f.write_all(b"\n").unwrap();
+        }
+        let act3 = extract_live_turn_activity_in_dir(&base, sid, "first", ExecutionMode::Auto, 3);
+        assert_eq!(act3.tool_steps.len(), 1);
+        assert_eq!(act3.tool_steps[0].state, LiveStepState::Done);
+
+        // Append a new USER_INPUT turn -> resets previous turn tool steps
+        let line4 = r#"{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"second"}"#;
+        let line5 = r#"{"source":"MODEL","type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"run_command","args":{"CommandLine":"cargo test"}}]}"#;
+        {
+            let mut f = OpenOptions::new().append(true).open(&tpath).unwrap();
+            f.write_all(format!("{line4}\n{line5}\n").as_bytes())
+                .unwrap();
+        }
+        let act4 = extract_live_turn_activity_in_dir(&base, sid, "second", ExecutionMode::Auto, 4);
+        assert_eq!(act4.tool_steps.len(), 1);
+        assert!(act4.tool_steps[0].detail.contains("cargo test"));
+
+        // Truncate/rewrite file shorter -> cursor resets cleanly from offset 0
+        fs::write(&tpath, format!("{line1}\n")).unwrap();
+        let act5 = extract_live_turn_activity_in_dir(&base, sid, "first", ExecutionMode::Auto, 5);
+        assert!(act5.tool_steps.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_ipc_client_unix_socket_roundtrip_delivers_actions_settings_and_window_state() {
+        let sock_path = std::env::temp_dir().join(format!(
+            "ratatui_host_ipc_test_{}_{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_file(&sock_path);
+        let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        let (state_tx, state_rx) = mpsc::channel::<bool>();
+
+        let srv_handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let reader_stream = stream.try_clone().unwrap();
+            let mut lines = BufReader::new(reader_stream).lines();
+            let l1: serde_json::Value =
+                serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            let l2: serde_json::Value =
+                serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            let l3: serde_json::Value =
+                serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            assert_eq!(l1["type"], "window_action");
+            assert_eq!(l1["action"], "minimize");
+            assert_eq!(l2["type"], "ui_settings");
+            assert_eq!(l3["type"], "modal");
+            assert_eq!(l3["active"], true);
+            stream
+                .write_all(b"{\"type\":\"window_state\",\"maximized\":true}\n")
+                .unwrap();
+            stream.flush().unwrap();
+        });
+
+        let client = HostIpcClient::connect_to_path(&sock_path, move |is_max| {
+            let _ = state_tx.send(is_max);
+        })
+        .unwrap();
+        assert!(client.send_window_action(1, "minimize"));
+        assert!(client.send_ui_settings(&UiSettings::default()));
+        assert!(client.send_modal_overlay_json(&serde_json::json!({"active": true, "col": 5})));
+
+        srv_handle.join().unwrap();
+        let got_max = state_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(got_max);
+
+        let _ = fs::remove_file(&sock_path);
     }
 }

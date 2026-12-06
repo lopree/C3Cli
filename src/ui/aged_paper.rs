@@ -2,6 +2,7 @@ use crate::theme::Theme;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
+use std::sync::{Mutex, OnceLock};
 use unicode_width::UnicodeWidthStr;
 
 /// Primary aged Xuan/bamboo paper base RGB (`#E0CFAE`).
@@ -121,17 +122,62 @@ pub fn fbm_noise_2d(x: f32, y: f32, seed: u64) -> f32 {
     (o1 * 0.65 + o2 * 0.35).clamp(0.0, 1.0)
 }
 
-/// Samples the procedural three-layer aged parchment background RGB for cell `(x, y)`.
-///
-/// Combines:
-/// 1. Aspect-compensated edge oxidation vignette (`1:2` cell aspect ratio),
-/// 2. Low-frequency scrolled damp mottling and tea stains (`scroll_offset` linked),
-/// 3. High-frequency bamboo paper grain and subtle laid chain lines.
-pub fn sample_aged_paper_rgb(x: u16, y: u16, viewport: Rect, scroll_offset: u16) -> (u8, u8, u8) {
+const PAPER_TILE_W: usize = 256;
+const PAPER_TILE_H: usize = 512;
+
+#[derive(Clone, Copy)]
+struct PaperTileCell {
+    stain_weight: f32,
+    dry_patch: f32,
+    grain: f32,
+    tea_warm: f32,
+}
+
+type VignetteCacheEntry = (Rect, Vec<f32>);
+
+static PAPER_TILE_LUT: OnceLock<Box<[PaperTileCell]>> = OnceLock::new();
+static VIGNETTE_CACHE: OnceLock<Mutex<Option<VignetteCacheEntry>>> = OnceLock::new();
+
+fn paper_tile_lut() -> &'static [PaperTileCell] {
+    PAPER_TILE_LUT
+        .get_or_init(|| {
+            let mut cells = Vec::with_capacity(PAPER_TILE_W * PAPER_TILE_H);
+            for y in 0..PAPER_TILE_H {
+                let wy = (y as f32) * 2.0;
+                for x in 0..PAPER_TILE_W {
+                    let wx = x as f32;
+                    let macro_mottle =
+                        fbm_noise_2d(wx * 0.042 + 3.1, wy * 0.042 + 7.4, AGED_PAPER_SEED);
+                    let stain_field = fbm_noise_2d(
+                        wx * 0.021 + 19.7,
+                        wy * 0.021 + 11.3,
+                        AGED_PAPER_SEED ^ 0xA24B_AED4_963E_E407,
+                    );
+                    let tea_spot = ((stain_field - 0.58).max(0.0) / 0.42).clamp(0.0, 1.0);
+                    let tea_ring = (1.0 - ((stain_field - 0.58).abs() / 0.06).min(1.0)) * 0.16;
+                    let stain_weight = ((macro_mottle - 0.45) * 0.28 + tea_spot * 0.48 + tea_ring)
+                        .clamp(0.0, 0.72);
+                    let dry_patch = ((0.38 - macro_mottle).max(0.0) / 0.38) * 5.0;
+                    let micro_h =
+                        hash2d(x as i64, y as i64, AGED_PAPER_SEED ^ 0xD6E8_FEB8_6659_FD93);
+                    let grain = (((micro_h & 0xFF) as f32 / 255.0) - 0.5) * 7.0;
+                    let tea_warm = tea_spot * 6.0;
+                    cells.push(PaperTileCell {
+                        stain_weight,
+                        dry_patch,
+                        grain,
+                        tea_warm,
+                    });
+                }
+            }
+            cells.into_boxed_slice()
+        })
+        .as_ref()
+}
+
+fn compute_vignette_cell(x: u16, y: u16, viewport: Rect) -> f32 {
     let vw = viewport.width.max(1) as f32;
     let vh = viewport.height.max(1) as f32;
-
-    // 1. Edge oxidation vignette (compensate terminal 1:2 cell width:height aspect ratio).
     let cx = viewport.x as f32 + (vw - 1.0) * 0.5;
     let cy = viewport.y as f32 + (vh - 1.0) * 0.5;
     let half_w = (vw * 0.5).max(1.0);
@@ -147,38 +193,64 @@ pub fn sample_aged_paper_rgb(x: u16, y: u16, viewport: Rect, scroll_offset: u16)
         .max(dy_phys.abs() / half_h_phys)
         .clamp(0.0, 1.0);
     let vig_raw = ((radial_phys * 0.65 + edge_box * 0.35 - 0.24).max(0.0) / 0.76).clamp(0.0, 1.0);
-    let vignette = vig_raw.powf(1.45) * 0.72;
+    vig_raw.powf(1.45) * 0.72
+}
 
-    // 2. Scrolled macro tea stain & damp mottling (also aspect-compensated in Y).
-    let scrolled_y = f32::from(y) + f32::from(scroll_offset);
-    let wx = f32::from(x);
-    let wy = scrolled_y * 2.0;
+fn with_vignette_lut<R>(viewport: Rect, f: impl FnOnce(&[f32]) -> R) -> R {
+    let lock = VIGNETTE_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let needs_rebuild = !matches!(guard.as_ref(), Some((cached_vp, _)) if *cached_vp == viewport);
+    if needs_rebuild {
+        let w = usize::from(viewport.width);
+        let h = usize::from(viewport.height);
+        let mut table = Vec::with_capacity(w * h);
+        for dy in 0..viewport.height {
+            let y = viewport.y.saturating_add(dy);
+            for dx in 0..viewport.width {
+                let x = viewport.x.saturating_add(dx);
+                table.push(compute_vignette_cell(x, y, viewport));
+            }
+        }
+        *guard = Some((viewport, table));
+    }
+    let (_, table) = guard.as_ref().expect("vignette lut initialized");
+    f(table)
+}
 
-    let macro_mottle = fbm_noise_2d(wx * 0.042 + 3.1, wy * 0.042 + 7.4, AGED_PAPER_SEED);
-    let stain_field = fbm_noise_2d(
-        wx * 0.021 + 19.7,
-        wy * 0.021 + 11.3,
-        AGED_PAPER_SEED ^ 0xA24B_AED4_963E_E407,
-    );
-    let tea_spot = ((stain_field - 0.58).max(0.0) / 0.42).clamp(0.0, 1.0);
-    let tea_ring = (1.0 - ((stain_field - 0.58).abs() / 0.06).min(1.0)) * 0.16;
-    let stain_weight = ((macro_mottle - 0.45) * 0.28 + tea_spot * 0.48 + tea_ring).clamp(0.0, 0.72);
+#[inline]
+fn sample_aged_paper_rgb_fast(
+    x: u16,
+    y: u16,
+    viewport: Rect,
+    scroll_offset: usize,
+    vignette_lut: &[f32],
+    tile_lut: &[PaperTileCell],
+) -> (u8, u8, u8) {
+    let vignette =
+        if x >= viewport.x && x < viewport.right() && y >= viewport.y && y < viewport.bottom() {
+            let dx = usize::from(x - viewport.x);
+            let dy = usize::from(y - viewport.y);
+            vignette_lut
+                .get(dy * usize::from(viewport.width) + dx)
+                .copied()
+                .unwrap_or_else(|| compute_vignette_cell(x, y, viewport))
+        } else {
+            compute_vignette_cell(x, y, viewport)
+        };
 
-    // Subtle localized lighter yellowing highlight where paper dried slightly brighter.
-    let dry_patch = ((0.38 - macro_mottle).max(0.0) / 0.38) * 5.0;
+    let sy_u = usize::from(y).wrapping_add(scroll_offset);
+    let tx = usize::from(x) & (PAPER_TILE_W - 1);
+    let ty = sy_u & (PAPER_TILE_H - 1);
+    let cell = tile_lut[ty * PAPER_TILE_W + tx];
 
-    // 3. Micro paper pulp grain & faint bamboo laid lines.
-    let sy_i = i64::from(y) + i64::from(scroll_offset);
-    let micro_h = hash2d(i64::from(x), sy_i, AGED_PAPER_SEED ^ 0xD6E8_FEB8_6659_FD93);
-    let grain = (((micro_h & 0xFF) as f32 / 255.0) - 0.5) * 7.0;
-    let laid_rib = if sy_i.rem_euclid(5) == 0 { -1.6 } else { 0.8 };
-    let chain_rib = if i64::from(x).rem_euclid(11) == 0 {
+    let laid_rib = if sy_u.is_multiple_of(5) { -1.6 } else { 0.8 };
+    let chain_rib = if usize::from(x).is_multiple_of(11) {
         -1.2
     } else {
         0.0
     };
 
-    let mix_oxidized = (vignette + stain_weight * 0.78).clamp(0.0, 0.94);
+    let mix_oxidized = (vignette + cell.stain_weight * 0.78).clamp(0.0, 0.94);
     let mut r = lerp_f32(
         f32::from(PAPER_BASE_RGB.0),
         f32::from(PAPER_OXIDIZED_RGB.0),
@@ -195,11 +267,9 @@ pub fn sample_aged_paper_rgb(x: u16, y: u16, viewport: Rect, scroll_offset: u16)
         mix_oxidized,
     );
 
-    // Tea stains lean slightly warmer/ochre on blue channel than flat gray shadow.
-    let tea_warm = tea_spot * 6.0;
-    r += dry_patch + grain + laid_rib + chain_rib + tea_warm * 0.35;
-    g += dry_patch * 0.85 + grain * 0.92 + laid_rib + chain_rib;
-    b += dry_patch * 0.55 + grain * 0.82 + laid_rib * 0.9 - tea_warm;
+    r += cell.dry_patch + cell.grain + laid_rib + chain_rib + cell.tea_warm * 0.35;
+    g += cell.dry_patch * 0.85 + cell.grain * 0.92 + laid_rib + chain_rib;
+    b += cell.dry_patch * 0.55 + cell.grain * 0.82 + laid_rib * 0.9 - cell.tea_warm;
 
     (
         r.round().clamp(140.0, 238.0) as u8,
@@ -208,16 +278,26 @@ pub fn sample_aged_paper_rgb(x: u16, y: u16, viewport: Rect, scroll_offset: u16)
     )
 }
 
+/// Samples the procedural three-layer aged parchment background RGB for cell `(x, y)`
+/// using the precomputed viewport vignette LUT and periodic 256×512 parchment grain tile.
+#[allow(dead_code)]
+pub fn sample_aged_paper_rgb(x: u16, y: u16, viewport: Rect, scroll_offset: usize) -> (u8, u8, u8) {
+    let tile_lut = paper_tile_lut();
+    with_vignette_lut(viewport, |vig_lut| {
+        sample_aged_paper_rgb_fast(x, y, viewport, scroll_offset, vig_lut, tile_lut)
+    })
+}
+
 /// Samples an optional tactile fiber speck (`'·'`, `'⠂'`, `'⠄'`, `'⠐'`, `'⠠'`) for a blank cell.
 ///
 /// The foreground color is strictly `12..=18` RGB steps darker than `bg_rgb`.
 pub fn sample_fiber_speck(
     x: u16,
     y: u16,
-    scroll_offset: u16,
+    scroll_offset: usize,
     bg_rgb: (u8, u8, u8),
 ) -> Option<(&'static str, Color)> {
-    let sy = i64::from(y) + i64::from(scroll_offset);
+    let sy = (y as u64).wrapping_add(scroll_offset as u64) as i64;
     let h = hash2d(i64::from(x), sy, AGED_PAPER_SEED ^ 0x9E37_79B9_7F4A_7C15);
     // ~4.3% density (11/256), suppressed cleanly at deterministic spacing.
     if (h & 0xFF) >= 11 {
@@ -239,7 +319,7 @@ fn is_trailing_half_of_wide_char(buf: &Buffer, x: u16, y: u16) -> bool {
 }
 
 /// Renders procedural aged parchment texture directly into `buf` across `area`.
-pub fn render_aged_paper_bg(buf: &mut Buffer, area: Rect, scroll_offset: u16) {
+pub fn render_aged_paper_bg(buf: &mut Buffer, area: Rect, scroll_offset: usize) {
     render_aged_paper_pane_scroll(buf, area, area, scroll_offset);
 }
 
@@ -249,7 +329,7 @@ pub fn render_aged_paper_pane_scroll(
     buf: &mut Buffer,
     pane_inner: Rect,
     viewport: Rect,
-    scroll_offset: u16,
+    scroll_offset: usize,
 ) {
     let x_start = pane_inner.x.max(buf.area.x);
     let y_start = pane_inner.y.max(buf.area.y);
@@ -260,26 +340,30 @@ pub fn render_aged_paper_pane_scroll(
     }
 
     let ink_fg = Color::Rgb(INK_PRIMARY_RGB.0, INK_PRIMARY_RGB.1, INK_PRIMARY_RGB.2);
-    for y in y_start..y_end {
-        for x in x_start..x_end {
-            let bg_rgb = sample_aged_paper_rgb(x, y, viewport, scroll_offset);
-            let is_wide_tail = is_trailing_half_of_wide_char(buf, x, y);
-            let cell = &mut buf[(x, y)];
-            cell.set_bg(Color::Rgb(bg_rgb.0, bg_rgb.1, bg_rgb.2));
-            if cell.symbol() == " " && !is_wide_tail {
-                if let Some((glyph, fg)) = sample_fiber_speck(x, y, scroll_offset, bg_rgb) {
-                    cell.set_symbol(glyph);
-                    cell.set_fg(fg);
-                } else {
-                    cell.set_fg(ink_fg);
+    let tile_lut = paper_tile_lut();
+    with_vignette_lut(viewport, |vig_lut| {
+        for y in y_start..y_end {
+            for x in x_start..x_end {
+                let bg_rgb =
+                    sample_aged_paper_rgb_fast(x, y, viewport, scroll_offset, vig_lut, tile_lut);
+                let is_wide_tail = is_trailing_half_of_wide_char(buf, x, y);
+                let cell = &mut buf[(x, y)];
+                cell.set_bg(Color::Rgb(bg_rgb.0, bg_rgb.1, bg_rgb.2));
+                if cell.symbol() == " " && !is_wide_tail {
+                    if let Some((glyph, fg)) = sample_fiber_speck(x, y, scroll_offset, bg_rgb) {
+                        cell.set_symbol(glyph);
+                        cell.set_fg(fg);
+                    } else {
+                        cell.set_fg(ink_fg);
+                    }
                 }
             }
         }
-    }
+    });
 }
 
 #[inline]
-fn scroll_for_point(x: u16, y: u16, scroll_regions: &[(Rect, u16)]) -> u16 {
+fn scroll_for_point(x: u16, y: u16, scroll_regions: &[(Rect, usize)]) -> usize {
     for &(rect, scroll) in scroll_regions {
         if x >= rect.x && x < rect.right() && y >= rect.y && y < rect.bottom() {
             return scroll;
@@ -294,7 +378,7 @@ pub fn restore_blank_paper_fibers(
     buf: &mut Buffer,
     area: Rect,
     viewport: Rect,
-    scroll_regions: &[(Rect, u16)],
+    scroll_regions: &[(Rect, usize)],
     cursor_pos: Option<(u16, u16)>,
 ) {
     let x_start = area.x.max(buf.area.x);
@@ -305,37 +389,40 @@ pub fn restore_blank_paper_fibers(
         return;
     }
 
-    for y in y_start..y_end {
-        for x in x_start..x_end {
-            if cursor_pos == Some((x, y)) {
-                continue;
-            }
-            let scroll = scroll_for_point(x, y, scroll_regions);
-            let bg_rgb = sample_aged_paper_rgb(x, y, viewport, scroll);
-            let expected_bg = Color::Rgb(bg_rgb.0, bg_rgb.1, bg_rgb.2);
-            if is_trailing_half_of_wide_char(buf, x, y) {
-                if buf[(x, y)].bg == Color::Reset {
-                    buf[(x, y)].set_bg(expected_bg);
+    let tile_lut = paper_tile_lut();
+    with_vignette_lut(viewport, |vig_lut| {
+        for y in y_start..y_end {
+            for x in x_start..x_end {
+                if cursor_pos == Some((x, y)) {
+                    continue;
                 }
-                continue;
-            }
-            let left_is_space = x > x_start && buf[(x - 1, y)].symbol() == " ";
-            let right_is_space = x + 1 < x_end && buf[(x + 1, y)].symbol() == " ";
-            let cell = &buf[(x, y)];
-            if cell.symbol() != " " || cell.bg != expected_bg || !cell.modifier.is_empty() {
-                continue;
-            }
-            // Only populate isolated interior blank margins so dots never crowd glyphs or borders.
-            if !left_is_space || !right_is_space {
-                continue;
-            }
-            if let Some((glyph, fg)) = sample_fiber_speck(x, y, scroll, bg_rgb) {
-                let mut_cell = &mut buf[(x, y)];
-                mut_cell.set_symbol(glyph);
-                mut_cell.set_fg(fg);
+                let scroll = scroll_for_point(x, y, scroll_regions);
+                let bg_rgb = sample_aged_paper_rgb_fast(x, y, viewport, scroll, vig_lut, tile_lut);
+                let expected_bg = Color::Rgb(bg_rgb.0, bg_rgb.1, bg_rgb.2);
+                if is_trailing_half_of_wide_char(buf, x, y) {
+                    if buf[(x, y)].bg == Color::Reset {
+                        buf[(x, y)].set_bg(expected_bg);
+                    }
+                    continue;
+                }
+                let left_is_space = x > x_start && buf[(x - 1, y)].symbol() == " ";
+                let right_is_space = x + 1 < x_end && buf[(x + 1, y)].symbol() == " ";
+                let cell = &buf[(x, y)];
+                if cell.symbol() != " " || cell.bg != expected_bg || !cell.modifier.is_empty() {
+                    continue;
+                }
+                // Only populate isolated interior blank margins so dots never crowd glyphs or borders.
+                if !left_is_space || !right_is_space {
+                    continue;
+                }
+                if let Some((glyph, fg)) = sample_fiber_speck(x, y, scroll, bg_rgb) {
+                    let mut_cell = &mut buf[(x, y)];
+                    mut_cell.set_symbol(glyph);
+                    mut_cell.set_fg(fg);
+                }
             }
         }
-    }
+    });
 }
 
 /// Checks whether a frame contains the exact base theme metadata expected for `AgedParchment`.
