@@ -3,7 +3,7 @@
 - **所属蓝图**：[2026-12-06_master_refactoring_blueprint.md](./2026-12-06_master_refactoring_blueprint.md)（路线 A 补课阶段 · 承接 Phase 1~4，位于 Phase 5 双盲消融之前）
 - **文档日期**：2026-12-06
 - **目标读者**：全新启动、无本会话历史上下文的独立开发会话
-- **目标仓库**：`/mnt/mydata/RustProjects/RatatuiAntiCli`
+- **目标仓库**：`C3Cli` (`ratatui-anticli`)
 - **当前基线（实测）**：
   - 全仓 Rust 代码 **47,690 行**（生产代码 **34,532 行** + 单测 **13,158 行**，共 **118 项**测试通过），相比重构前（生产 33,102 / 单测 11,450）反而净增了 `+3,138` 行。
   - 核心问题：Phase 3/4 完成了目录物理拆分，但大量保留了「新旧两套并存」与重复样板代码，尚未兑现蓝图的「去重瘦身」与「编译期 Hermetic 隔离」目标。
@@ -34,8 +34,8 @@
 ### 手术 1：彻底清理 `HitZones` 双轨并存，重构 `controller.rs` 鼠标分发（预计净减 ~1,500~2,000 行）
 
 - **现状诊断**：
-  - [src/state/hit_registry.rs](file:///mnt/mydata/RustProjects/RatatuiAntiCli/src/state/hit_registry.rs#L58-L322) 中，`HitZones` 一边保留了旧的 40+ 个 `Option<Rect>` 字段，一边又在 `rebuild_registry()`（152 行）里把 32 个按钮字段复制到 `self.registry: Vec<HitEntry>`。
-  - [src/state/controller.rs](file:///mnt/mydata/RustProjects/RatatuiAntiCli/src/state/controller.rs#L55-L810) 的 `handle_mouse_with_persistence` 长达 **756 行**，仍包含大量逐字段 `if rect_contains(...)` 瀑布流。
+  - [src/state/hit_registry.rs](../../src/state/hit_registry.rs) 中，`HitZones` 一边保留了旧的 40+ 个 `Option<Rect>` 字段，一边又在 `rebuild_registry()`（152 行）里把 32 个按钮字段复制到 `self.registry: Vec<HitEntry>`。
+  - [src/state/controller.rs](../../src/state/controller.rs) 的 `handle_mouse_with_persistence` 长达 **756 行**，仍包含大量逐字段 `if rect_contains(...)` 瀑布流。
 - **改造规格**：
   1. **渲染期直接注册**：所有 `src/ui/*.rs` 渲染可点击按钮/标签页/图标时，直接调用 `app.hits.register(HitLayer::..., rect, UiHitAction::...)`（将弹窗确认/取消/主次按钮、技能 Tab、设置 Tab、大纲行内编辑、`[×]` 清除、归档文件夹等可枚举点击动作一并纳入 `UiHitAction`）。
   2. **删除冗余字段与 `rebuild_registry()`**：
@@ -85,7 +85,7 @@
 ### 手术 4：表驱动压缩 `src/runtime/json_store.rs` 与 `src/runtime/` + `src/state/` 重复逻辑（预计净减 ~3,000~4,000 行）
 
 - **现状诊断**：
-  - [src/runtime/json_store.rs](file:///mnt/mydata/RustProjects/RatatuiAntiCli/src/runtime/json_store.rs) 包含 **85 个函数、822 行**，几乎每个 JSON 文件都手写了 `*_path` / `load_*_in_dir` / `load_*` / `save_*_in_dir` / `save_*` 五连薄包装；
+  - [src/runtime/json_store.rs](../../src/runtime/json_store.rs) 包含 **85 个函数、822 行**，几乎每个 JSON 文件都手写了 `*_path` / `load_*_in_dir` / `load_*` / `save_*_in_dir` / `save_*` 五连薄包装；
   - `src/state/sidebar.rs`（2,453 行）、`src/state/turns.rs`（2,165 行）、`src/runtime/agy_pool.rs`（2,337 行）、`src/runtime/transcript_tail.rs`（1,861 行）、`src/runtime/workspace_scan.rs`（1,474 行）中存在大量重复的排序、过滤、路径拼接、JSON 解析字段提取、状态复位与旧兼容桥接代码；
   - `src/state/types.rs`（1,272 行）中斜杠命令元数据与冗余包装方法冗长（仅 `types.rs:759` 附近区域高达 514 行）。
 - **改造规格**：
