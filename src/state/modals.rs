@@ -33,7 +33,12 @@ impl App {
                     let pre = self.sessions.iter().find(|s| s.id == sid).map(|s| if self.is_session_private(s) { String::new() } else { s.title.clone() }).unwrap_or(title);
                     self.open_prompt(&pre, PromptKind::RenameSession { session_id: sid });
                 }
-                Some(SessionMenuAction::TogglePin(_)) => { self.toggle_pin_session(&sid); }
+                Some(SessionMenuAction::TogglePinSession(_)) => { self.toggle_pin_session(&sid); }
+                Some(SessionMenuAction::TogglePinWorkspace(_)) => {
+                    if let Some(ws) = self.sessions.iter().find(|s| s.id == sid).map(|s| s.workspace.clone()) {
+                        self.toggle_pin_workspace(&ws);
+                    }
+                }
                 Some(SessionMenuAction::ReleaseWorker) => { self.evict_worker_and_sync(&sid); self.rebuild_sidebar_tree(); self.set_toast(2200, " ✓ 已释放内存进程 "); }
                 Some(SessionMenuAction::MoveToArchiveFolder) => self.open_move_archive_session_menu(sid, ax, ay),
                 Some(SessionMenuAction::ToggleArchive(_)) => { self.toggle_archive_session(&sid); }

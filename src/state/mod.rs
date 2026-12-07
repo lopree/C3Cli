@@ -117,7 +117,9 @@ pub struct App {
     pub modal: ModalState, pub hits: HitZones, pub default_model: String, pub model_name: String,
     pub session_models: HashMap<String, String>, pub orchestrator_config: OrchestratorConfig,
     pub exec_mode: ExecutionMode, pub workspace_path: String, pub quota: QuotaInfo,
-    pub sessions: Vec<SessionItem>, pub pinned_ids: HashSet<String>, pub archived_ids: HashSet<String>,
+    pub sessions: Vec<SessionItem>, pub pinned_ids: HashSet<String>, pub pinned_workspaces: HashSet<String>,
+    pub expanded_pinned_workspaces: HashSet<String>, pub pinned_section_collapsed: bool,
+    pub pinned_tree_rows: Vec<PinnedTreeRow>, pub pinned_scroll_offset: usize, pub archived_ids: HashSet<String>,
     pub archive_folders: Vec<String>, pub archived_session_folders: HashMap<String, String>,
     pub collapsed_archive_folders: HashSet<String>, pub private_session_ids: HashSet<String>,
     pub private_workspaces: HashSet<String>, pub selected_session: usize,
@@ -232,7 +234,9 @@ impl App {
             orchestrator_config: OrchestratorConfig::default(), exec_mode: ExecutionMode::Auto,
             workspace_path: "/mnt/mydata/Antigravity".into(), quota: QuotaInfo::default(),
             sessions: group_sessions_by_workspace_with_pins(fallback_sessions(), &HashSet::new()),
-            pinned_ids: HashSet::new(), archived_ids: HashSet::new(), archive_folders: Vec::new(),
+            pinned_ids: HashSet::new(), pinned_workspaces: HashSet::new(), expanded_pinned_workspaces: HashSet::new(),
+            pinned_section_collapsed: false, pinned_tree_rows: Vec::new(), pinned_scroll_offset: 0,
+            archived_ids: HashSet::new(), archive_folders: Vec::new(),
             archived_session_folders: HashMap::new(), collapsed_archive_folders: HashSet::new(),
             private_session_ids: HashSet::new(), private_workspaces: HashSet::new(),
             selected_session: 0, collapsed_workspaces: HashSet::new(), archive_collapsed: true,
@@ -297,7 +301,9 @@ impl App {
 
         let default_model = load_default_model();
         let snap = load_statusline_snapshot();
-        let pinned_ids = PINNED_SESSIONS_STORE.load();
+        let pin_store = PINNED_SESSIONS_STORE.load();
+        let pinned_ids: HashSet<String> = pin_store.sessions.into_iter().collect();
+        let pinned_workspaces: HashSet<String> = pin_store.workspaces.into_iter().collect();
         let arch = ARCHIVE_STORE_FILE.load();
         let archived_ids: HashSet<String> = arch.archived_ids.into_iter().collect();
         let (priv_s, priv_w) = PRIVATE_MODE_STORE.load();
@@ -349,6 +355,7 @@ impl App {
         app.sessions = sessions;
         app.selected_session = sel;
         app.pinned_ids = pinned_ids;
+        app.pinned_workspaces = pinned_workspaces;
         app.archived_ids = archived_ids;
         app.archive_folders = arch.folders;
         app.archived_session_folders = arch.session_folders.into_iter().collect();

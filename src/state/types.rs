@@ -71,6 +71,28 @@ pub enum SidebarTreeRow {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinnedTreeRow {
+    /// Individually pinned session rendered as a compact flat row with right-aligned workspace badge.
+    PinnedSession {
+        session_idx: usize,
+        workspace_badge: String,
+    },
+    /// Pinned workspace folder header (collapsed by default).
+    WorkspaceHeader {
+        workspace: String,
+        label: String,
+        count: usize,
+        collapsed: bool,
+        contains_active: bool,
+    },
+    /// Unarchived, non-individually-pinned session inside an expanded pinned workspace.
+    WorkspaceSessionLeaf {
+        session_idx: usize,
+        is_last_in_group: bool,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageRole {
     User,
@@ -89,6 +111,7 @@ pub struct ChatMessage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceMenuAction {
     NewSession,
+    TogglePin(bool),
     OpenDirectory,
     OpenTerminal,
     TogglePrivate(bool),
@@ -98,6 +121,8 @@ impl WorkspaceMenuAction {
     pub fn label(self) -> &'static str {
         match self {
             Self::NewSession => "新增会话",
+            Self::TogglePin(true) => "取消置顶文件夹",
+            Self::TogglePin(false) => "置顶文件夹",
             Self::OpenDirectory => "打开对应目录",
             Self::OpenTerminal => "在此打开终端",
             Self::TogglePrivate(true) => "关闭私密模式",
@@ -153,7 +178,8 @@ pub enum ArchiveMoveTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionMenuAction {
     Rename,
-    TogglePin(bool),
+    TogglePinSession(bool),
+    TogglePinWorkspace(bool),
     ReleaseWorker,
     MoveToArchiveFolder,
     ToggleArchive(bool),
@@ -164,8 +190,10 @@ impl SessionMenuAction {
     pub fn label(self) -> &'static str {
         match self {
             Self::Rename => "重命名会话",
-            Self::TogglePin(true) => "取消置顶",
-            Self::TogglePin(false) => "置顶会话",
+            Self::TogglePinSession(true) => "取消置顶会话",
+            Self::TogglePinSession(false) => "置顶会话",
+            Self::TogglePinWorkspace(true) => "取消置顶所在文件夹",
+            Self::TogglePinWorkspace(false) => "置顶所在文件夹",
             Self::ReleaseWorker => "释放内存进程",
             Self::MoveToArchiveFolder => "移动到...",
             Self::ToggleArchive(true) => "取消归档",

@@ -2,7 +2,7 @@ use crate::runtime::RuntimePort;
 #[cfg(not(test))]
 use crate::sessions::{ARCHIVE_STORE_FILE, PRIVATE_MODE_STORE, SESSION_MODELS_STORE};
 use crate::sessions::{
-    ArchiveStore, PINNED_SESSIONS_STORE, RightFileKind, SessionItem, TodoItem,
+    ArchiveStore, PINNED_SESSIONS_STORE, PinnedStore, RightFileKind, SessionItem, TodoItem,
     build_session_cli_args, collect_right_panel_files, collect_token_usage_summary,
     fetch_cny_fx_rates, group_sessions_by_workspace_with_pins, has_real_conversation_db,
     load_default_model, load_quota_info, load_sessions_from_default_db, mask_title_asterisks,
@@ -10,10 +10,10 @@ use crate::sessions::{
 };
 use crate::state::{
     App, ArchiveFolderMenuAction, ArchiveHeaderMenuAction, ArchiveMoveTarget, ArchiveTreeRow,
-    BgEvent, ConfirmKind, InputBuffer, LeftBottomTab, ModalState, OutlineMenuAction, PopupMenuKind,
-    PopupMenuState, PromptKind, PromptModalState, RightFileMenuAction, RightSidebarTab,
-    SessionMenuAction, SidebarSessionFilter, SidebarTreeRow, TodoMenuAction, TokenStatsTab,
-    WorkspaceMenuAction, launch_file_manager_detached, launch_terminal_detached,
+    BgEvent, ConfirmKind, InputBuffer, LeftBottomTab, ModalState, OutlineMenuAction, PinnedTreeRow,
+    PopupMenuKind, PopupMenuState, PromptKind, PromptModalState, RightFileMenuAction,
+    RightSidebarTab, SessionMenuAction, SidebarSessionFilter, SidebarTreeRow, TodoMenuAction,
+    TokenStatsTab, WorkspaceMenuAction, launch_file_manager_detached, launch_terminal_detached,
     scrollbar_ratio_offset, step_u, workspace_basename, workspace_parent_and_base,
 };
 use ratatui::layout::Rect;
@@ -53,6 +53,45 @@ impl App {
 
     pub fn is_session_pinned(&self, sid: &str) -> bool {
         self.pinned_ids.contains(sid)
+    }
+    pub fn is_workspace_pinned(&self, ws: &str) -> bool {
+        self.pinned_workspaces.contains(ws)
+    }
+    pub fn pinned_item_count(&self) -> usize {
+        self.pinned_tree_rows
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r,
+                    PinnedTreeRow::PinnedSession { .. } | PinnedTreeRow::WorkspaceHeader { .. }
+                )
+            })
+            .count()
+    }
+    pub(crate) fn persist_pinned_store(&self) {
+        if !self.runtime.is_live() {
+            return;
+        }
+        self.runtime.save_pinned(&PinnedStore {
+            sessions: self.pinned_ids.iter().cloned().collect(),
+            workspaces: self.pinned_workspaces.iter().cloned().collect(),
+        });
+    }
+    pub fn toggle_pinned_section_collapse(&mut self) {
+        self.pinned_section_collapsed = !self.pinned_section_collapsed;
+        if self.pinned_section_collapsed {
+            self.pinned_scroll_offset = 0;
+        }
+    }
+    pub fn toggle_pinned_workspace_expand(&mut self, workspace: &str) {
+        if !self.expanded_pinned_workspaces.remove(workspace) {
+            self.expanded_pinned_workspaces.insert(workspace.into());
+        }
+        self.rebuild_sidebar_tree();
+    }
+    pub fn scroll_pinned(&mut self, delta: isize, visible_h: usize) {
+        let max_s = self.pinned_tree_rows.len().saturating_sub(visible_h.max(1));
+        self.pinned_scroll_offset = step_u(self.pinned_scroll_offset, delta, max_s);
     }
     pub fn is_session_archived(&self, sid: &str) -> bool {
         self.archived_ids.contains(sid)
@@ -214,16 +253,103 @@ impl App {
     }
 
     pub fn rebuild_sidebar_tree(&mut self) {
+        self.pinned_tree_rows.clear();
         self.sidebar_tree_rows.clear();
         self.archived_tree_indices.clear();
         self.archive_tree_rows.clear();
         if self.sessions.is_empty() {
             self.session_list_state.select(None);
+            self.pinned_scroll_offset = 0;
             self.archive_scroll_offset = 0;
             return;
         }
 
         let searching = !self.sidebar_search_query.text.trim().is_empty();
+        let all_unarchived_ws: HashSet<&str> = self
+            .sessions
+            .iter()
+            .filter(|s| !self.archived_ids.contains(&s.id))
+            .map(|s| s.workspace.as_str())
+            .collect();
+        let all_unarchived_counts = count_ws_basenames(all_unarchived_ws.into_iter());
+
+        let mut pinned_sess_indices: Vec<usize> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !self.archived_ids.contains(&s.id) && self.pinned_ids.contains(&s.id))
+            .map(|(i, _)| i)
+            .collect();
+        pinned_sess_indices.sort_by(|&a, &b| {
+            self.sessions[b]
+                .updated_at
+                .cmp(&self.sessions[a].updated_at)
+                .then_with(|| a.cmp(&b))
+        });
+        for session_idx in pinned_sess_indices {
+            let ws = &self.sessions[session_idx].workspace;
+            let badge = self.ws_disambiguated_label(ws, &all_unarchived_counts);
+            self.pinned_tree_rows.push(PinnedTreeRow::PinnedSession {
+                session_idx,
+                workspace_badge: badge,
+            });
+        }
+
+        let mut pinned_ws_buckets: HashMap<String, (String, Vec<usize>)> = HashMap::new();
+        for (idx, s) in self.sessions.iter().enumerate() {
+            if self.archived_ids.contains(&s.id) || !self.pinned_workspaces.contains(&s.workspace) {
+                continue;
+            }
+            let entry = pinned_ws_buckets
+                .entry(s.workspace.clone())
+                .or_insert_with(|| (s.updated_at.clone(), Vec::new()));
+            if s.updated_at > entry.0 {
+                entry.0 = s.updated_at.clone();
+            }
+            if !self.pinned_ids.contains(&s.id) {
+                entry.1.push(idx);
+            }
+        }
+        let mut pinned_ws_list: Vec<(String, String, Vec<usize>)> = pinned_ws_buckets
+            .into_iter()
+            .map(|(ws, (latest, mut idxs))| {
+                idxs.sort_by(|&a, &b| {
+                    self.sessions[b]
+                        .updated_at
+                        .cmp(&self.sessions[a].updated_at)
+                        .then_with(|| a.cmp(&b))
+                });
+                (ws, latest, idxs)
+            })
+            .collect();
+        pinned_ws_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (ws, _, children) in pinned_ws_list {
+            let label = self.ws_disambiguated_label(&ws, &all_unarchived_counts);
+            let collapsed = !self.expanded_pinned_workspaces.contains(&ws);
+            let contains_active = children.contains(&self.selected_session);
+            self.pinned_tree_rows.push(PinnedTreeRow::WorkspaceHeader {
+                workspace: ws,
+                label,
+                count: children.len(),
+                collapsed,
+                contains_active,
+            });
+            if !collapsed {
+                let len = children.len();
+                for (pos, session_idx) in children.into_iter().enumerate() {
+                    self.pinned_tree_rows
+                        .push(PinnedTreeRow::WorkspaceSessionLeaf {
+                            session_idx,
+                            is_last_in_group: pos + 1 == len,
+                        });
+                }
+            }
+        }
+        self.pinned_scroll_offset = self
+            .pinned_scroll_offset
+            .min(self.pinned_tree_rows.len().saturating_sub(1));
+
+        let exclude_pinned = self.sidebar_filter == SidebarSessionFilter::All && !searching;
         let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
         for (idx, s) in self.sessions.iter().enumerate() {
             if !self.sidebar_matches_session(s) {
@@ -231,6 +357,11 @@ impl App {
             }
             if self.archived_ids.contains(&s.id) {
                 self.archived_tree_indices.push(idx);
+            } else if exclude_pinned
+                && (self.pinned_ids.contains(&s.id)
+                    || self.pinned_workspaces.contains(&s.workspace))
+            {
+                continue;
             } else if let Some((last_ws, idxs)) = groups.last_mut()
                 && last_ws == &s.workspace
             {
@@ -487,6 +618,11 @@ impl App {
             if let Some(f) = self.archived_session_folders.get(&sid).cloned() {
                 self.collapsed_archive_folders.remove(&f);
             }
+        } else if self.pinned_ids.contains(&sid) {
+            self.pinned_section_collapsed = false;
+        } else if self.pinned_workspaces.contains(&ws) {
+            self.pinned_section_collapsed = false;
+            self.expanded_pinned_workspaces.insert(ws);
         } else if self.collapsed_workspaces.remove(&ws) && persist_ws {
             self.runtime
                 .save_collapsed_workspaces(&self.collapsed_workspaces);
@@ -508,20 +644,35 @@ impl App {
 
     pub(crate) fn visible_session_indices(&self) -> Vec<usize> {
         let searching = !self.sidebar_search_query.text.trim().is_empty();
-        let mut vis: Vec<usize> = self
-            .sidebar_tree_rows
-            .iter()
-            .filter_map(|r| match r {
-                SidebarTreeRow::SessionLeaf { session_idx, .. }
-                | SidebarTreeRow::FlatSession { session_idx, .. } => Some(*session_idx),
-                SidebarTreeRow::WorkspaceHeader { .. } => None,
-            })
-            .collect();
+        let mut seen = HashSet::new();
+        let mut vis = Vec::new();
+        let mut push_unique = |idx: usize| {
+            if seen.insert(idx) {
+                vis.push(idx);
+            }
+        };
+        if !self.pinned_section_collapsed {
+            for r in &self.pinned_tree_rows {
+                if let PinnedTreeRow::PinnedSession { session_idx, .. }
+                | PinnedTreeRow::WorkspaceSessionLeaf { session_idx, .. } = r
+                {
+                    push_unique(*session_idx);
+                }
+            }
+        }
+        for r in &self.sidebar_tree_rows {
+            if let SidebarTreeRow::SessionLeaf { session_idx, .. }
+            | SidebarTreeRow::FlatSession { session_idx, .. } = r
+            {
+                push_unique(*session_idx);
+            }
+        }
         if !self.archive_collapsed || searching {
-            vis.extend(self.archive_tree_rows.iter().filter_map(|r| match r {
-                ArchiveTreeRow::SessionLeaf { session_idx, .. } => Some(*session_idx),
-                _ => None,
-            }));
+            for r in &self.archive_tree_rows {
+                if let ArchiveTreeRow::SessionLeaf { session_idx, .. } = r {
+                    push_unique(*session_idx);
+                }
+            }
         }
         vis
     }
@@ -897,7 +1048,9 @@ impl App {
         self.quota = load_quota_info();
         self.request_live_quota_refresh();
         self.default_model = load_default_model();
-        self.pinned_ids = PINNED_SESSIONS_STORE.load();
+        let pin_store = PINNED_SESSIONS_STORE.load();
+        self.pinned_ids = pin_store.sessions.into_iter().collect();
+        self.pinned_workspaces = pin_store.workspaces.into_iter().collect();
         #[cfg(not(test))]
         {
             (self.private_session_ids, self.private_workspaces) = PRIVATE_MODE_STORE.load();
@@ -971,14 +1124,16 @@ impl App {
             return;
         };
         let (sid, title) = (s.id.clone(), self.display_session_title(s));
-        let (pinned, archived, priv_on) = (
+        let (pinned, ws_pinned, archived, priv_on) = (
             self.is_session_pinned(&sid),
+            self.is_workspace_pinned(&s.workspace),
             self.is_session_archived(&sid),
             self.is_session_private(s),
         );
         let mut items = vec![
             SessionMenuAction::Rename,
-            SessionMenuAction::TogglePin(pinned),
+            SessionMenuAction::TogglePinSession(pinned),
+            SessionMenuAction::TogglePinWorkspace(ws_pinned),
         ];
         if !self.is_session_running_turn(&sid) && self.is_session_in_memory_pool(&sid) {
             items.push(SessionMenuAction::ReleaseWorker);
@@ -1009,6 +1164,9 @@ impl App {
             false
         } else {
             self.archived_ids.insert(session_id.into());
+            if self.pinned_ids.remove(session_id) {
+                self.persist_pinned_store();
+            }
             self.evict_worker_and_sync(session_id);
             true
         };
@@ -1191,9 +1349,14 @@ impl App {
     pub fn toggle_pin_session(&mut self, session_id: &str) -> bool {
         let pinned = !self.pinned_ids.remove(session_id);
         if pinned {
+            if self.archived_ids.remove(session_id) {
+                self.archived_session_folders.remove(session_id);
+                self.persist_archive_store();
+            }
             self.pinned_ids.insert(session_id.into());
+            self.pinned_section_collapsed = false;
         }
-        self.runtime.save_pinned(&self.pinned_ids);
+        self.persist_pinned_store();
         let aid = self.active_session().map(|s| s.id.clone());
         self.sessions = group_sessions_by_workspace_with_pins(
             std::mem::take(&mut self.sessions),
@@ -1206,9 +1369,29 @@ impl App {
         self.set_toast(
             2200,
             if pinned {
-                " ✓ 已置顶该会话 "
+                " ✓ 已置顶到顶部区域 "
             } else {
                 " ✓ 已取消置顶 "
+            },
+        );
+        pinned
+    }
+
+    pub fn toggle_pin_workspace(&mut self, workspace: &str) -> bool {
+        let pinned = !self.pinned_workspaces.remove(workspace);
+        self.expanded_pinned_workspaces.remove(workspace);
+        if pinned {
+            self.pinned_workspaces.insert(workspace.into());
+            self.pinned_section_collapsed = false;
+        }
+        self.persist_pinned_store();
+        self.rebuild_sidebar_tree();
+        self.set_toast(
+            2200,
+            if pinned {
+                " ✓ 已置顶文件夹到顶部区域 "
+            } else {
+                " ✓ 已取消置顶文件夹 "
             },
         );
         pinned
@@ -1326,12 +1509,15 @@ impl App {
         if let Some(turn) = self.active_agy_turns.remove(session_id) {
             Self::terminate_turn_handle(self.runtime, &turn);
         }
+        let deleted_ws = self
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .map(|s| s.workspace.clone());
         self.evict_worker_and_sync(session_id);
         self.pending_session_notices.remove(session_id);
         self.runtime.delete_session(session_id);
-        if self.pinned_ids.remove(session_id) {
-            self.runtime.save_pinned(&self.pinned_ids);
-        }
+        let mut pin_dirty = self.pinned_ids.remove(session_id);
         if self.archived_ids.remove(session_id)
             | self.archived_session_folders.remove(session_id).is_some()
         {
@@ -1347,6 +1533,15 @@ impl App {
         if let Some(pos) = self.sessions.iter().position(|s| s.id == session_id) {
             let deleting_active = pos == self.selected_session;
             self.sessions.remove(pos);
+            if let Some(ref ws) = deleted_ws
+                && !self.sessions.iter().any(|s| &s.workspace == ws)
+                && (self.pinned_workspaces.remove(ws) | self.expanded_pinned_workspaces.remove(ws))
+            {
+                pin_dirty = true;
+            }
+            if pin_dirty {
+                self.persist_pinned_store();
+            }
             if self.sessions.is_empty() {
                 self.selected_session = 0;
             } else if deleting_active {
@@ -1359,6 +1554,8 @@ impl App {
                 self.sync_active_session();
                 self.persist_active_session();
             }
+        } else if pin_dirty {
+            self.persist_pinned_store();
         }
     }
 
@@ -1377,6 +1574,7 @@ impl App {
         };
         let items = vec![
             WorkspaceMenuAction::NewSession,
+            WorkspaceMenuAction::TogglePin(self.is_workspace_pinned(&workspace)),
             WorkspaceMenuAction::OpenDirectory,
             WorkspaceMenuAction::OpenTerminal,
             WorkspaceMenuAction::TogglePrivate(priv_on),
@@ -1398,6 +1596,7 @@ impl App {
     pub fn execute_workspace_menu_action(&mut self, workspace: &str, action: WorkspaceMenuAction) {
         match action {
             WorkspaceMenuAction::NewSession => { let _ = self.create_session_in_workspace(workspace); }
+            WorkspaceMenuAction::TogglePin(_) => { self.toggle_pin_workspace(workspace); }
             WorkspaceMenuAction::OpenDirectory => { let _ = self.open_workspace_directory(workspace); }
             WorkspaceMenuAction::OpenTerminal => { let _ = self.open_workspace_terminal(workspace); }
             WorkspaceMenuAction::TogglePrivate(_) => { self.toggle_workspace_private(workspace); }
@@ -1533,6 +1732,20 @@ impl App {
             .map(|i| format!("新会话 {i}"))
             .find(|c| !exists(c))
             .unwrap()
+    }
+
+    #[rustfmt::skip]
+    pub(crate) fn click_pinned_row(&mut self, vis_row: usize, right: bool, x: u16, y: u16) {
+        match self.pinned_tree_rows.get(self.pinned_scroll_offset + vis_row).cloned() {
+            Some(PinnedTreeRow::WorkspaceHeader { workspace, label, .. }) if right => self.open_workspace_context_menu(workspace, label, x, y),
+            Some(PinnedTreeRow::WorkspaceHeader { workspace, .. }) => self.toggle_pinned_workspace_expand(&workspace),
+            Some(PinnedTreeRow::PinnedSession { session_idx, .. } | PinnedTreeRow::WorkspaceSessionLeaf { session_idx, .. }) if right => self.open_session_context_menu(session_idx, x, y),
+            Some(PinnedTreeRow::PinnedSession { session_idx, .. } | PinnedTreeRow::WorkspaceSessionLeaf { session_idx, .. }) => {
+                self.select_session_index(session_idx);
+                self.persist_active_session();
+            }
+            None => {}
+        }
     }
 
     #[rustfmt::skip]

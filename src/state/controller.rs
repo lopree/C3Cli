@@ -107,6 +107,8 @@ fn handle_mouse_scroll(app: &mut App, x: u16, y: u16, dir: isize) {
             app.scroll_todo(dir * 2);
         } else if let Some(r) = panel_hit(app, PanelZone::SidebarArchiveList, x, y) {
             app.scroll_archive(dir * 2, r.height as usize);
+        } else if let Some(r) = panel_hit(app, PanelZone::PinnedInner, x, y) {
+            app.scroll_pinned(dir * 2, r.height as usize);
         } else if let Some(r) = panel_hit(app, PanelZone::SidebarInner, x, y) {
             app.scroll_sidebar(dir * 2, r.height as usize);
         } else {
@@ -169,6 +171,8 @@ fn handle_right_click(app: &mut App, x: u16, y: u16) {
             .copied()
     {
         let _ = app.open_todo_context_menu(hit.todo_id, x, y);
+    } else if let Some(pr) = panel_hit(app, PanelZone::PinnedInner, x, y) {
+        app.click_pinned_row((y - pr.y) as usize, true, x, y);
     } else if let Some(sb) = panel_hit(app, PanelZone::SidebarInner, x, y) {
         app.click_sidebar_row((y - sb.y) as usize, true, x, y);
     } else if panel_hit(app, PanelZone::SidebarArchiveHeader, x, y).is_some() {
@@ -364,6 +368,8 @@ fn handle_main_left_click(app: &mut App, x: u16, y: u16) {
         } else {
             app.copy_todo_by_id(hit.todo_id)
         };
+    } else if let Some(pr) = panel_hit(app, PanelZone::PinnedInner, x, y) {
+        app.click_pinned_row((y - pr.y) as usize, false, x, y);
     } else if let Some(sb) = panel_hit(app, PanelZone::SidebarInner, x, y) {
         app.click_sidebar_row((y - sb.y) as usize, false, x, y);
     } else if panel_hit(app, PanelZone::SidebarArchiveHeader, x, y).is_some() {

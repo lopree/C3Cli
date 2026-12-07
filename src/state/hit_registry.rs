@@ -16,6 +16,7 @@ pub enum HitLayer {
 /// Non-button geometric panel, scrollbar, drag, and overlay regions recorded during render.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PanelZone {
+    PinnedInner,
     SidebarInner,
     SidebarArchiveHeader,
     SidebarArchiveList,
@@ -60,6 +61,7 @@ pub enum UiHitAction {
     OpenSidebarFilterMenu,
     ClearSidebarFilter,
     ToggleAllWorkspaces,
+    TogglePinnedSection,
     TopConfig(TopConfigItem),
     LeftBottomTab(LeftBottomTab),
     RightSidebarTab(RightSidebarTab),
@@ -246,6 +248,7 @@ impl App {
                 self.sidebar_search_active = false;
                 self.toggle_all_workspaces_collapse();
             }
+            UiHitAction::TogglePinnedSection => self.toggle_pinned_section_collapse(),
             UiHitAction::TopConfig(item) => {
                 let _ = self.open_top_config_item(item);
             }

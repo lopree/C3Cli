@@ -1,5 +1,6 @@
 use crate::domain::{
-    ArchiveStore, OrchestratorConfig, SessionItem, TodoItem, UiSettings, WindowDimensions,
+    ArchiveStore, OrchestratorConfig, PinnedStore, SessionItem, TodoItem, UiSettings,
+    WindowDimensions,
 };
 use crate::runtime::sqlite_repo::generate_session_uuid;
 #[cfg(not(test))]
@@ -47,7 +48,7 @@ macro_rules! define_runtime_port {
 
 define_runtime_port! {
     fn is_live(&self) -> bool { false }
-    fn save_pinned(&self, _pinned: &HashSet<String>) {}
+    fn save_pinned(&self, _store: &PinnedStore) {}
     fn save_collapsed_workspaces(&self, _collapsed: &HashSet<String>) {}
     fn save_archive(&self, _store: &ArchiveStore) {}
     fn save_private_mode(&self, _session_ids: &HashSet<String>, _workspaces: &HashSet<String>) {}
@@ -84,7 +85,7 @@ pub struct LiveRuntime;
 #[rustfmt::skip]
 impl RuntimePort for LiveRuntime {
     fn is_live(&self) -> bool { true }
-    fn save_pinned(&self, p: &HashSet<String>) { let _ = PINNED_SESSIONS_STORE.save(p); }
+    fn save_pinned(&self, s: &PinnedStore) { let _ = PINNED_SESSIONS_STORE.save(s); }
     fn save_collapsed_workspaces(&self, c: &HashSet<String>) { let _ = COLLAPSED_WORKSPACES_STORE.save(c); }
     fn save_archive(&self, s: &ArchiveStore) { let _ = ARCHIVE_STORE_FILE.save(s); }
     fn save_private_mode(&self, s: &HashSet<String>, w: &HashSet<String>) { let _ = PRIVATE_MODE_STORE.save(&(s.clone(), w.clone())); }

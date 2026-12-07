@@ -1063,7 +1063,7 @@ mod tests {
                 ..
             })
         ));
-        rig.click_popup_row(1);
+        rig.click_workspace_menu(app::WorkspaceMenuAction::OpenDirectory);
         assert!(matches!(rig.modal, ModalState::None));
         assert!(
             rig.active_copy_toast()
@@ -1327,7 +1327,8 @@ mod tests {
 
         rig.press_key(KeyCode::Esc);
         assert!(!rig.sidebar_search_active);
-        assert_eq!(rig.sidebar_tree_rows.len(), 3);
+        assert_eq!(rig.pinned_tree_rows.len(), 1);
+        assert_eq!(rig.sidebar_tree_rows.len(), 2);
 
         // Sidebar header exposes compact icons ([🔍] [+] [󰈲] [󰈶]) with static 3-bar fold glyph
         let toggle_btn = rig.rect_for(UiHitAction::ToggleAllWorkspaces);
@@ -1351,7 +1352,7 @@ mod tests {
         );
         rig.click_at(toggle_btn.x + 1, toggle_btn.y);
         assert!(!rig.all_workspaces_collapsed());
-        assert_eq!(rig.sidebar_tree_rows.len(), 3);
+        assert_eq!(rig.sidebar_tree_rows.len(), 2);
 
         // L3 Right-click context menu no longer exposes ExportMarkdown
         rig.open_session_context_menu(1, 10, 10);
@@ -1360,7 +1361,7 @@ mod tests {
                 kind: PopupMenuKind::Session { items, .. },
                 ..
             }) => {
-                assert_eq!(items.len(), 5);
+                assert_eq!(items.len(), 6);
                 assert!(
                     !items
                         .iter()
@@ -5330,16 +5331,18 @@ mod tests {
         );
 
         let pins_path = tmp_dir.join(crate::runtime::PINNED_SESSIONS_STORE.filename);
-        let mut pins = std::collections::HashSet::new();
-        pins.insert("sess-z".to_string());
-        pins.insert("sess-a".to_string());
+        let pins = crate::domain::PinnedStore {
+            sessions: std::collections::BTreeSet::from(["sess-z".into(), "sess-a".into()]),
+            workspaces: std::collections::BTreeSet::from(["/tmp/ws-z".into(), "/tmp/ws-a".into()]),
+        };
         crate::runtime::PINNED_SESSIONS_STORE
             .write_to_path(&pins_path, &pins)
             .unwrap();
         let raw_pins = std::fs::read_to_string(&pins_path).unwrap();
         assert!(
-            raw_pins.find("sess-a").unwrap() < raw_pins.find("sess-z").unwrap(),
-            "JsonStringSetStore must sort entries deterministically"
+            raw_pins.find("sess-a").unwrap() < raw_pins.find("sess-z").unwrap()
+                && raw_pins.find("/tmp/ws-a").unwrap() < raw_pins.find("/tmp/ws-z").unwrap(),
+            "PinnedStore must sort entries deterministically"
         );
         assert_eq!(
             crate::runtime::PINNED_SESSIONS_STORE.read_from_path(&pins_path),
@@ -5400,5 +5403,349 @@ mod tests {
 {}",
             violations.join("\n")
         );
+    }
+
+    #[test]
+    fn pinned_store_reads_legacy_array_and_roundtrips_v2_atomically() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rt_pinned_store_compat_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let path = tmp_dir.join(crate::runtime::PINNED_SESSIONS_STORE.filename);
+
+        crate::runtime::atomic_write_bytes(&path, br#"["s2", " s1 ", "  ", "s2"]"#).unwrap();
+        let legacy = crate::runtime::PINNED_SESSIONS_STORE.read_from_path(&path);
+        assert_eq!(
+            legacy,
+            crate::domain::PinnedStore {
+                sessions: std::collections::BTreeSet::from(["s1".into(), "s2".into()]),
+                workspaces: std::collections::BTreeSet::new(),
+            }
+        );
+
+        let v2 = crate::domain::PinnedStore {
+            sessions: std::collections::BTreeSet::from([" s1 ".into(), "".into()]),
+            workspaces: std::collections::BTreeSet::from([" /tmp/ws-a ".into()]),
+        };
+        crate::runtime::PINNED_SESSIONS_STORE
+            .write_to_path(&path, &v2)
+            .unwrap();
+        let loaded = crate::runtime::PINNED_SESSIONS_STORE.read_from_path(&path);
+        assert_eq!(
+            loaded,
+            crate::domain::PinnedStore {
+                sessions: std::collections::BTreeSet::from(["s1".into()]),
+                workspaces: std::collections::BTreeSet::from(["/tmp/ws-a".into()]),
+            }
+        );
+        let leftovers = std::fs::read_dir(&tmp_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .count();
+        assert_eq!(leftovers, 0);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn pinned_sidebar_section_hidden_when_empty_and_exclusive_dual_mode_pinning_works() {
+        let mut rig = UiTestRig::new().with_raw_sessions(vec![
+            sess_item(
+                "s-a1",
+                "Alpha 第一条",
+                "a1",
+                "/tmp/ws-alpha",
+                "2026-12-07 10:00:00",
+            ),
+            sess_item(
+                "s-a2",
+                "Alpha 第二条",
+                "a2",
+                "/tmp/ws-alpha",
+                "2026-12-07 09:00:00",
+            ),
+            sess_item(
+                "s-b1",
+                "Beta 唯一",
+                "b1",
+                "/tmp/ws-beta",
+                "2026-12-07 08:00:00",
+            ),
+        ]);
+
+        // 1. Empty pinned state: hidden completely (`置顶(` absent and no PinnedInner panel)
+        rig.draw();
+        let left_txt = (0..42)
+            .map(|y| rig.row_slice(0, 38, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !left_txt.contains("置顶("),
+            "empty pinned section must hide:\n{left_txt}"
+        );
+        assert!(rig.hits.panel(PanelZone::PinnedInner).is_none());
+
+        // 2. Context menus expose dual-mode pin options
+        rig.open_session_context_menu(0, 6, 6);
+        match &rig.modal {
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::Session { items, .. },
+                ..
+            }) => {
+                assert!(items.contains(&app::SessionMenuAction::TogglePinSession(false)));
+                assert!(items.contains(&app::SessionMenuAction::TogglePinWorkspace(false)));
+            }
+            other => panic!("expected SessionContextMenu, got {other:?}"),
+        }
+        rig.click_session_menu(app::SessionMenuAction::TogglePinSession(false));
+
+        // Workspace header context menu includes TogglePin
+        rig.open_workspace_context_menu("/tmp/ws-beta".into(), "ws-beta".into(), 6, 6);
+        match &rig.modal {
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::Workspace { items, .. },
+                ..
+            }) => {
+                assert!(items.contains(&app::WorkspaceMenuAction::TogglePin(false)));
+            }
+            other => panic!("expected WorkspaceContextMenu, got {other:?}"),
+        }
+        rig.close_modal();
+
+        // 3. `置顶(1)` renders between 全局配置 & 会话( with exclusive move-out (zero duplication)
+        rig.draw();
+        let cfg_y = (0..42)
+            .find(|&y| rig.row_slice(0, 38, y).contains("全局配置"))
+            .unwrap();
+        let pin_y = (0..42)
+            .find(|&y| rig.row_slice(0, 38, y).contains("置顶(1)"))
+            .unwrap();
+        let sess_y = (0..42)
+            .find(|&y| rig.row_slice(0, 38, y).contains("会话(3)"))
+            .unwrap();
+        assert!(cfg_y < pin_y && pin_y < sess_y);
+
+        let pin_inner = rig.panel(PanelZone::PinnedInner);
+        let pin_txt = rig.panel_text(PanelZone::PinnedInner);
+        assert!(
+            pin_txt.contains("Alpha 第一条")
+                && pin_txt.contains("📌")
+                && pin_txt.contains("ws-alpha"),
+            "pin_txt={pin_txt:?}, rows={:?}",
+            rig.pinned_tree_rows
+        );
+        assert!(
+            !rig.panel_text(PanelZone::SidebarInner)
+                .contains("Alpha 第一条")
+        );
+        assert_eq!(pin_inner.y, pin_y + 1);
+
+        // Unpin `s-a1` -> `置顶(` hides again
+        assert!(!rig.toggle_pin_session("s-a1"));
+        rig.draw();
+        assert!(rig.hits.panel(PanelZone::PinnedInner).is_none());
+
+        // 4. Pin folder via session context menu `"置顶所在文件夹"` -> default collapsed `▸ ws-alpha (2)`
+        rig.open_session_context_menu(0, 6, 6);
+        rig.click_session_menu(app::SessionMenuAction::TogglePinWorkspace(false));
+        rig.draw();
+        assert!(rig.row_slice(0, 38, pin_y).contains("置顶(1)"));
+        let pin_txt = rig.panel_text(PanelZone::PinnedInner);
+        assert!(pin_txt.contains("▸ ws-alpha (2)"), "pin_txt={pin_txt}");
+        assert!(!pin_txt.contains("Alpha 第一条"));
+        assert!(!rig.panel_text(PanelZone::SidebarInner).contains("ws-alpha"));
+
+        // Click pinned folder header -> expands showing 2 leaves; click leaf 1 -> switches active session; click header -> collapses
+        let pr = rig.panel(PanelZone::PinnedInner);
+        rig.click_at(pr.x + 2, pr.y);
+        rig.draw();
+        let exp_txt = rig.panel_text(PanelZone::PinnedInner);
+        assert!(exp_txt.contains("▾ ws-alpha (2)"), "exp_txt={exp_txt}");
+        assert!(exp_txt.contains("Alpha 第一条") && exp_txt.contains("Alpha 第二条"));
+
+        let s_a2_row = rig
+            .pinned_tree_rows
+            .iter()
+            .position(|r| matches!(r, app::PinnedTreeRow::WorkspaceSessionLeaf { session_idx, .. } if rig.sessions[*session_idx].id == "s-a2"))
+            .unwrap();
+        let pr = rig.panel(PanelZone::PinnedInner);
+        rig.click_at(pr.x + 4, pr.y + s_a2_row as u16);
+        assert_eq!(rig.active_session().unwrap().id, "s-a2");
+
+        rig.click_at(pr.x + 2, pr.y);
+        assert!(!rig.expanded_pinned_workspaces.contains("/tmp/ws-alpha"));
+
+        // 5. Individually pin `s-a1` inside pinned folder `/tmp/ws-alpha`: no duplicate inside expanded folder (`count == 1`)
+        assert!(rig.toggle_pin_session("s-a1"));
+        rig.toggle_pinned_workspace_expand("/tmp/ws-alpha");
+        rig.draw();
+        let no_dup_txt = rig.panel_text(PanelZone::PinnedInner);
+        assert_eq!(
+            no_dup_txt.matches("Alpha 第一条").count(),
+            1,
+            "no_dup_txt={no_dup_txt}"
+        );
+        assert!(
+            no_dup_txt.contains("▾ ws-alpha (1)"),
+            "no_dup_txt={no_dup_txt}"
+        );
+
+        // 6. Pin remaining `/tmp/ws-beta` -> lower `会话(3)` shows `"所有会话均已置顶"`
+        assert!(rig.toggle_pin_workspace("/tmp/ws-beta"));
+        rig.draw();
+        let sb_empty = rig.panel_text(PanelZone::SidebarInner);
+        assert!(sb_empty.contains("所有会话均已置顶"), "sb_empty={sb_empty}");
+    }
+
+    #[test]
+    fn pinned_section_filter_search_collapse_archive_and_unpin_synergy_work() {
+        let mut sessions = vec![
+            sess_item(
+                "s-pin1",
+                "置顶主题 Alpha",
+                "alpha",
+                "/tmp/ws-a",
+                "2026-12-07 10:00:00",
+            ),
+            sess_item(
+                "s-pin2",
+                "文件夹任务 Beta",
+                "beta",
+                "/tmp/ws-b",
+                "2026-12-07 09:30:00",
+            ),
+            sess_item(
+                "s-norm",
+                "普通会话 Gamma",
+                "gamma",
+                "/tmp/ws-c",
+                "2026-12-07 09:00:00",
+            ),
+            sess_item(
+                "s-arch",
+                "已归档会话 Delta",
+                "delta",
+                "/tmp/ws-c",
+                "2026-12-07 08:30:00",
+            ),
+        ];
+        for i in 0..8 {
+            sessions.push(sess_item(
+                &format!("s-extra-{i}"),
+                &format!("额外置顶 {i}"),
+                "extra",
+                "/tmp/ws-d",
+                &format!("2026-12-06 10:0{i}:00"),
+            ));
+        }
+        let mut rig = UiTestRig::new().with_raw_sessions(sessions);
+        rig.archived_ids.insert("s-arch".into());
+        rig.pinned_ids.insert("s-pin1".into());
+        rig.pinned_workspaces.insert("/tmp/ws-b".into());
+        rig.rebuild_sidebar_tree();
+
+        // 1. `RecentlyActive` & keyword search never omit pinned items
+        rig.set_sidebar_filter(app::SidebarSessionFilter::RecentlyActive);
+        assert!(
+            rig.sidebar_tree_rows
+                .iter()
+                .any(|r| matches!(r, SidebarTreeRow::FlatSession { session_idx, .. } if rig.sessions[*session_idx].id == "s-pin1"))
+                && rig.sidebar_tree_rows.iter().any(|r| matches!(r, SidebarTreeRow::FlatSession { session_idx, .. } if rig.sessions[*session_idx].id == "s-pin2"))
+        );
+        rig.set_sidebar_filter(app::SidebarSessionFilter::All);
+        rig.sidebar_search_query = InputBuffer::from_text("Beta");
+        rig.rebuild_sidebar_tree();
+        assert!(
+            rig.sidebar_tree_rows
+                .iter()
+                .any(|r| matches!(r, SidebarTreeRow::SessionLeaf { session_idx, .. } if rig.sessions[*session_idx].id == "s-pin2"))
+        );
+        rig.clear_sidebar_search();
+
+        // 2. Collapse & expand entire `置顶(N)` panel via half-width `[▾]`/`[▸]` button
+        rig.draw();
+        let fold_r = rig.rect_for(UiHitAction::TogglePinnedSection);
+        assert_eq!(
+            rig.row_slice(fold_r.x, fold_r.right(), fold_r.y),
+            "[\u{25BE}]"
+        );
+        rig.click_at(fold_r.x + 1, fold_r.y);
+        assert!(rig.pinned_section_collapsed);
+        rig.draw();
+        let fold_r = rig.rect_for(UiHitAction::TogglePinnedSection);
+        assert_eq!(
+            rig.row_slice(fold_r.x, fold_r.right(), fold_r.y),
+            "[\u{25B8}]"
+        );
+        rig.click_at(fold_r.x + 1, fold_r.y);
+        assert!(!rig.pinned_section_collapsed);
+
+        // 3. Mouse wheel over `PinnedInner` scrolls pinned section independently without changing `sidebar_scroll_offset`
+        for i in 0..8 {
+            rig.pinned_ids.insert(format!("s-extra-{i}"));
+        }
+        rig.rebuild_sidebar_tree();
+        rig.draw();
+        let pr = rig.panel(PanelZone::PinnedInner);
+        assert!(rig.pinned_tree_rows.len() > pr.height as usize);
+        let prev_sb_off = rig.sidebar_scroll_offset;
+        rig.scroll_at(false, pr.x + 2, pr.y + 1);
+        assert!(rig.pinned_scroll_offset > 0);
+        assert_eq!(rig.sidebar_scroll_offset, prev_sb_off);
+
+        // Remove extra pins to keep visual order clean for next checks
+        for i in 0..8 {
+            rig.pinned_ids.remove(&format!("s-extra-{i}"));
+        }
+        rig.pinned_scroll_offset = 0;
+        rig.rebuild_sidebar_tree();
+
+        // 4. `Alt+Down` (`step_session`) steps seamlessly from `置顶` into `会话`
+        rig.select_session_index(0); // s-pin1
+        rig.toggle_pinned_workspace_expand("/tmp/ws-b"); // s-pin2 visible
+        rig.step_session(1);
+        assert_eq!(rig.active_session().unwrap().id, "s-pin2");
+        rig.step_session(1);
+        assert_eq!(rig.active_session().unwrap().id, "s-norm");
+
+        // 5. Archiving a pinned session unpins it; pinning an archived session unarchives & pins it
+        assert!(rig.toggle_archive_session("s-pin1"));
+        assert!(!rig.is_session_pinned("s-pin1") && rig.is_session_archived("s-pin1"));
+        let arch_idx = rig.sessions.iter().position(|s| s.id == "s-arch").unwrap();
+        rig.open_session_context_menu(arch_idx, 6, 6);
+        rig.click_session_menu(app::SessionMenuAction::TogglePinSession(false));
+        assert!(rig.is_session_pinned("s-arch") && !rig.is_session_archived("s-arch"));
+
+        // 6. Right-click inside `置顶(N)` to unpin returns items to `会话` and auto-hides `置顶`
+        rig.draw();
+        let pr = rig.panel(PanelZone::PinnedInner);
+        // Row 0 is `s-arch` (PinnedSession); right-click -> 取消置顶会话
+        rig.right_click_at(pr.x + 4, pr.y);
+        rig.click_session_menu(app::SessionMenuAction::TogglePinSession(true));
+        assert!(!rig.is_session_pinned("s-arch"));
+
+        // Collapse pinned folder if needed and right-click inside `置顶` to unpin workspace
+        rig.draw();
+        let pr = rig.panel(PanelZone::PinnedInner);
+        rig.right_click_at(pr.x + 4, pr.y);
+        match &rig.modal {
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::Workspace { .. },
+                ..
+            }) => rig.click_workspace_menu(app::WorkspaceMenuAction::TogglePin(true)),
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::Session { .. },
+                ..
+            }) => rig.click_session_menu(app::SessionMenuAction::TogglePinWorkspace(true)),
+            other => panic!("expected context menu in PinnedInner, got {other:?}"),
+        }
+        assert_eq!(rig.pinned_item_count(), 0);
+        rig.draw();
+        assert!(rig.hits.panel(PanelZone::PinnedInner).is_none());
+        assert!(rig.panel_text(PanelZone::SidebarInner).contains("ws-b"));
     }
 }

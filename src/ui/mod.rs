@@ -12,10 +12,10 @@ use std::borrow::Cow;
 
 use crate::app::{
     App, ArchiveTreeRow, ChatCacheKey, ChatSelection, ConfirmKind, CopyTarget, HitLayer,
-    LeftBottomTab, MessageRole, ModalState, OutlineEntry, PanelZone, PopupMenuKind, PopupMenuState,
-    PromptModalState, RightSidebarTab, SettingsTab, SidebarSessionFilter, SidebarTreeRow,
-    SkillsFilterTab, SlashCommandSource, SlashPopupState, TodoVisualRowHit, TokenStatsTab,
-    TopConfigItem, UiHitAction, compute_skill_repo_groups,
+    LeftBottomTab, MessageRole, ModalState, OutlineEntry, PanelZone, PinnedTreeRow, PopupMenuKind,
+    PopupMenuState, PromptModalState, RightSidebarTab, SettingsTab, SidebarSessionFilter,
+    SidebarTreeRow, SkillsFilterTab, SlashCommandSource, SlashPopupState, TodoVisualRowHit,
+    TokenStatsTab, TopConfigItem, UiHitAction, compute_skill_repo_groups,
 };
 use crate::sessions::{
     CategorizedSkillEntry, LiveStepState, ModelTokenSummary, RightFileKind, SessionTokenSummary,

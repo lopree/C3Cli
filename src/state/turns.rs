@@ -304,7 +304,7 @@ impl App {
         };
         if self.pinned_ids.remove(old_id) {
             self.pinned_ids.insert(new_id.into());
-            self.runtime.save_pinned(&self.pinned_ids);
+            self.persist_pinned_store();
         }
         if self.archived_ids.remove(old_id) {
             self.archived_ids.insert(new_id.into());

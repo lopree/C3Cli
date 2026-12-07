@@ -1,8 +1,8 @@
 #![cfg_attr(test, allow(dead_code))]
 
 use crate::domain::{
-    ArchiveStore, DiscoveredAgyModel, FxRatesSnapshot, OrchestratorConfig, PrivateModeConfig,
-    TodoItem, UiSettings, WindowDimensions, is_orchestrator_model,
+    ArchiveStore, DiscoveredAgyModel, FxRatesSnapshot, OrchestratorConfig, PinnedStore,
+    PrivateModeConfig, TodoItem, UiSettings, WindowDimensions, is_orchestrator_model,
     orchestrator_variant_to_planner_family, prune_expired_todos, split_model_and_tier,
 };
 use crate::runtime::antigravity_cli_dir;
@@ -156,6 +156,26 @@ fn read_archive(p: &Path) -> ArchiveStore {
         })
         .unwrap_or_default()
 }
+fn read_pinned(p: &Path) -> PinnedStore {
+    let Ok(raw) = fs::read_to_string(p) else {
+        return PinnedStore::default();
+    };
+    let clean = raw.trim_start_matches('\u{FEFF}');
+    if let Ok(mut s) = serde_json::from_str::<PinnedStore>(clean) {
+        s.normalize();
+        return s;
+    }
+    serde_json::from_str::<Vec<String>>(clean)
+        .map(|ids| {
+            let mut s = PinnedStore {
+                sessions: ids.into_iter().collect(),
+                workspaces: BTreeSet::new(),
+            };
+            s.normalize();
+            s
+        })
+        .unwrap_or_default()
+}
 fn read_ui_cfg(p: &Path) -> UiSettings {
     let mut cfg = UiSettings::default();
     let Some(v) = load_json_opt::<Value>(p) else {
@@ -224,7 +244,7 @@ macro_rules! json_stores {
 
 #[rustfmt::skip]
 json_stores! {
-    PINNED_SESSIONS_STORE: (HashSet<String>) = ("ratatui_pinned_sessions.json", read_str_set, write_str_set);
+    PINNED_SESSIONS_STORE: (PinnedStore) = ("ratatui_pinned_sessions.json", read_pinned, |p, s| { let mut n = s.clone(); n.normalize(); save_json_atomic(p, &n) });
     COLLAPSED_WORKSPACES_STORE: (HashSet<String>) = ("ratatui_collapsed_workspaces.json", read_str_set, write_str_set);
     ARCHIVE_STORE_FILE: (ArchiveStore) = ("ratatui_archived_sessions.json", read_archive, |p, s| { let mut n = s.clone(); n.normalize(); save_json_atomic(p, &n) });
     SESSION_MODELS_STORE: (HashMap<String, String>) = ("ratatui_session_models.json", load_json_or_default, |p, m| save_json_atomic(p, &m.iter().collect::<BTreeMap<_, _>>()));

@@ -16,6 +16,34 @@ pub(super) fn render_left_column(
         return render_left_bottom_panel(frame, app, rows[1], paper);
     }
     let top_h = 6u16.min(area.height.saturating_sub(bottom_h.saturating_add(6)));
+    let pinned_cnt = app.pinned_item_count();
+    if pinned_cnt > 0 {
+        let mid_total = area.height.saturating_sub(top_h.saturating_add(bottom_h));
+        let avail_for_pinned = mid_total.saturating_sub(6);
+        let pinned_h = if app.pinned_section_collapsed {
+            2u16.min(avail_for_pinned)
+        } else {
+            let max_h = ((mid_total * 45) / 100).clamp(4, 10).min(avail_for_pinned);
+            (app.pinned_tree_rows.len() as u16)
+                .saturating_add(2)
+                .min(max_h)
+                .max(3)
+                .min(avail_for_pinned)
+        };
+        if pinned_h >= 2 {
+            let rows = Layout::vertical([
+                Constraint::Length(top_h),
+                Constraint::Length(pinned_h),
+                Constraint::Min(6),
+                Constraint::Length(bottom_h),
+            ])
+            .split(area);
+            render_top_config_panel(frame, app, rows[0]);
+            render_pinned_panel(frame, app, rows[1], paper.textured);
+            render_sidebar(frame, app, rows[2], paper);
+            return render_left_bottom_panel(frame, app, rows[3], paper);
+        }
+    }
     let rows = Layout::vertical([
         Constraint::Length(top_h),
         Constraint::Min(6),
@@ -25,6 +53,103 @@ pub(super) fn render_left_column(
     render_top_config_panel(frame, app, rows[0]);
     render_sidebar(frame, app, rows[1], paper);
     render_left_bottom_panel(frame, app, rows[2], paper);
+}
+
+fn render_pinned_panel(frame: &mut Frame, app: &mut App, area: Rect, textured: bool) {
+    let t = app.theme;
+    let outer = rounded_panel(
+        app,
+        format!("置顶({})", app.pinned_item_count()),
+        t.bg_panel,
+    );
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    if area.width >= 16 {
+        let lbl = if app.pinned_section_collapsed {
+            "[\u{25B8}]"
+        } else {
+            "[\u{25BE}]"
+        };
+        let r = Rect::new(area.right().saturating_sub(5), area.y, 3, 1);
+        let st = opt_bg(sty_bold(t.accent_amber), t.bg_panel, textured);
+        frame.render_widget(Paragraph::new(Span::styled(lbl, st)), r);
+        app.hits
+            .register(HitLayer::Base, r, UiHitAction::TogglePinnedSection);
+    }
+
+    if app.pinned_section_collapsed || inner.height == 0 {
+        return;
+    }
+
+    app.hits.set_panel(
+        PanelZone::PinnedInner,
+        Rect::new(
+            area.x + 1,
+            inner.y,
+            area.width.saturating_sub(2),
+            inner.height,
+        ),
+    );
+    let total = app.pinned_tree_rows.len();
+    app.pinned_scroll_offset = app
+        .pinned_scroll_offset
+        .min(total.saturating_sub(inner.height as usize));
+    let start = app.pinned_scroll_offset;
+    let end = (start + inner.height as usize).min(total);
+    let row_w = inner.width as usize;
+
+    for (off, row_item) in app.pinned_tree_rows[start..end].iter().enumerate() {
+        let rr = Rect::new(inner.x, inner.y + off as u16, inner.width, 1);
+        let (line, hl_on) = match row_item {
+            PinnedTreeRow::PinnedSession {
+                session_idx,
+                workspace_badge,
+            } => (
+                build_sidebar_session_line(app, *session_idx, None, Some((workspace_badge, row_w))),
+                *session_idx == app.selected_session,
+            ),
+            PinnedTreeRow::WorkspaceHeader {
+                label,
+                count,
+                collapsed,
+                contains_active,
+                ..
+            } => (
+                collapsible_header_line(
+                    "",
+                    label,
+                    t.accent_amber,
+                    *count,
+                    *collapsed,
+                    *contains_active,
+                    t,
+                ),
+                *collapsed && *contains_active,
+            ),
+            PinnedTreeRow::WorkspaceSessionLeaf {
+                session_idx,
+                is_last_in_group,
+            } => (
+                build_sidebar_session_line(
+                    app,
+                    *session_idx,
+                    Some(if *is_last_in_group {
+                        "  └─ "
+                    } else {
+                        "  ├─ "
+                    }),
+                    None,
+                ),
+                *session_idx == app.selected_session,
+            ),
+        };
+        let mut p = Paragraph::new(line);
+        if hl_on {
+            p = p.style(Style::new().bg(t.bg_highlight));
+        }
+        frame.render_widget(p, rr);
+    }
 }
 
 fn render_top_config_panel(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -420,6 +545,8 @@ fn render_sidebar(frame: &mut Frame, app: &mut App, area: Rect, paper: &mut Pape
         app.sidebar_scroll_offset = 0;
         let msg = if searching {
             "  无匹配会话"
+        } else if app.pinned_item_count() > 0 && app.unarchived_sessions_count() > 0 {
+            "  所有会话均已置顶"
         } else {
             "  所有会话已归档"
         };

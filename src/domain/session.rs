@@ -193,6 +193,34 @@ impl ArchiveStore {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedStore {
+    #[serde(default)]
+    pub sessions: BTreeSet<String>,
+    #[serde(default)]
+    pub workspaces: BTreeSet<String>,
+}
+
+impl PinnedStore {
+    pub fn normalize(&mut self) {
+        self.sessions = std::mem::take(&mut self.sessions)
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self.workspaces = std::mem::take(&mut self.workspaces)
+            .into_iter()
+            .map(|w| w.trim().to_string())
+            .filter(|w| !w.is_empty())
+            .collect();
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.sessions.is_empty() && self.workspaces.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivateModeConfig {
     #[serde(default)]
     pub session_ids: BTreeSet<String>,

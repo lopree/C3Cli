@@ -2391,7 +2391,7 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
                 .is_empty()
         );
         let archived_set = HashSet::from(["sess-arch-1".to_string(), "sess-arch-2".to_string()]);
-        PINNED_SESSIONS_STORE
+        COLLAPSED_WORKSPACES_STORE
             .write_to_path(&archived_p, &archived_set)
             .unwrap();
         let mut store = ARCHIVE_STORE_FILE.read_from_path(&archived_p);

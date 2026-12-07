@@ -49,12 +49,14 @@ Please install and set up https://github.com/lopree/C3Cli for me:
 │ ┌─ Global Config ──────┐ ┌─ Session Title · ● Waiting / ⠋ Working / · Idle ─────────┐ │
 │ │ Rules · Skills · MCP │ │                                                          │ │
 │ │ About Me             │ │  👤 You   2026-12-06 12:00                               │ │
-│ ├─ Sessions [🔍][+][󰈲] ┤ │  Help me organize docs and check all unit tests...       │ │
-│ │ ▼ my-project         │ │                                                          │ │
-│ │   ⠋ Active session   │ │  🤖 AntiGravity                                          │ │
-│ │   󰍛 Warm-pool ready  │ │  ┌─ Live Steps ────────────────────────────────────────┐ │ │
-│ │   [?] Needs answer   │ │  │ ✓ Check repo status  │  ▶ Write bilingual README... │ │ │
-│ │ ▸ Archive (3)   [+]  │ │  └─────────────────────────────────────────────────────┘ │ │
+│ ├─ Pinned (2)      [▾] ┤ │  Help me organize docs and check all unit tests...       │ │
+│ │ 📌 Key chat / folder │ │                                                          │ │
+│ ├─ Sessions [🔍][+][󰈲] ┤ │  🤖 AntiGravity                                          │ │
+│ │ ▼ my-project         │ │  ┌─ Live Steps ────────────────────────────────────────┐ │ │
+│ │   ⠋ Active session   │ │  │ ✓ Check repo status  │  ▶ Write bilingual README... │ │ │
+│ │   󰍛 Warm-pool ready  │ │  └─────────────────────────────────────────────────────┘ │ │
+│ │   [?] Needs answer   │ │                                                          │ │
+│ │ ▸ Archive (3)   [+]  │ │                                                          │ │
 │ ├─ TODO │ FX │ Cron ───┤ ├─ Composer (Drag-select, right-click, @file, /commands) ──┤ │
 │ │ □ Daily tasks        │ │  Type your message here and press Enter...               │ │
 │ └──────────────────────┘ └──────────────────────────────────────────────────────────┘ │
@@ -74,7 +76,7 @@ Please install and set up https://github.com/lopree/C3Cli for me:
 2. **Interactive Choice Popups (`ask_question`)**: When the AI needs your input on multiple-choice questions, a clean modal pops right up—click or press Enter to pick an option (or type a custom answer). Background sessions show a `[?]` badge when waiting for you.
 3. **Non-Blocking Side Questions (`/btw`)**: While your main conversation is busy working, type `/btw your question` to pop open a small side card on the bottom-right without interrupting the main task.
 4. **Clickable Conversation Outline & Deliverables**: Jump straight to any earlier turn in long chats (and rename outline items as bookmarks), or click any generated/edited file on the right panel to open it immediately.
-5. **Archive & Virtual Folders**: Right-click finished sessions to archive them, and organize archived chats into custom virtual folders via `Move to...`.
+5. **Dedicated Pinned Section & Archive Virtual Folders**: Pin either individual chats or entire project folders into a dedicated collapsible Pinned panel at the top (auto-hidden when empty). Right-click finished chats to archive them into custom virtual folders via `Move to...`.
 6. **8 Eye-Friendly Dark & Light Themes**: Click the bottom-right gear `` (`F1`) to switch between curated dark and warm-paper light themes and adjust font size on the fly.
 
 ---
