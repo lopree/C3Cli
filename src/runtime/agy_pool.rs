@@ -289,7 +289,9 @@ pub fn detect_logged_in_account() -> Option<String> {
     antigravity_cli_dir().and_then(|d| detect_logged_in_account_in_dir(&d))
 }
 
-fn spawn_pipe_bytes(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<Vec<u8>> {
+pub(crate) fn spawn_pipe_bytes(
+    pipe: Option<impl Read + Send + 'static>,
+) -> thread::JoinHandle<Vec<u8>> {
     thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut p) = pipe {

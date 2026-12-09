@@ -31,9 +31,10 @@ use crate::sessions::{
     OrchestratorConfig, QuotaInfo, RightFileEntry, SessionItem, TodoItem, TokenUsageSummary,
     TranscriptStamp, TurnChildSlot, UiSettings, WindowDimensions, check_session_transcript_stamp,
     check_statusline_stamp, compute_cpu_usage_pct, extract_live_turn_activity, fallback_sessions,
-    group_sessions_by_workspace_with_pins, is_session_locked_by_other_process, load_quota_info,
-    load_session_transcript, load_statusline_snapshot, now_local_datetime_str, prune_expired_todos,
-    read_proc_meminfo, read_proc_stat_cpu, store_discovered_models_cache, today_local_ymd_str,
+    group_sessions_by_workspace_with_pins, is_quota_refresh_in_flight,
+    is_session_locked_by_other_process, load_quota_info, load_session_transcript,
+    load_statusline_snapshot, now_local_datetime_str, prune_expired_todos, read_proc_meminfo,
+    read_proc_stat_cpu, store_discovered_models_cache, today_local_ymd_str,
 };
 #[cfg(test)]
 use crate::theme::FONT_OPTIONS;
@@ -171,7 +172,8 @@ pub struct App {
     pub(crate) last_synced_window_state: String, pub(crate) last_kb_resize_at: Option<Instant>,
     pub(crate) boot_time: Instant, pub(crate) last_input_at: Instant,
     pub(crate) last_fs_poll: Instant, pub(crate) last_files_poll: Instant,
-    pub(crate) last_quota_poll: Instant, pub(crate) last_sys_poll: Instant,
+    pub(crate) last_quota_poll: Instant, pub(crate) last_quota_retry_poll: Instant,
+    pub(crate) last_sys_poll: Instant,
     pub(crate) prev_cpu_sample: Option<CpuTickSample>, pub(crate) initial_cpu_delta_done: bool,
     pub sys_cpu_pct: Option<f64>, pub sys_mem: Option<MemUsageSnapshot>,
     pub logged_in_account: Option<String>, pub(crate) last_account_poll: Instant,
@@ -278,7 +280,8 @@ impl App {
             window_maximized: false, window_action_seq: 0, last_window_action: None,
             last_synced_window_state: String::new(), last_kb_resize_at: None,
             boot_time: now, last_input_at: now - Duration::from_secs(2),
-            last_fs_poll: now, last_files_poll: now, last_quota_poll: now, last_sys_poll: now,
+            last_fs_poll: now, last_files_poll: now, last_quota_poll: now,
+            last_quota_retry_poll: now, last_sys_poll: now,
             prev_cpu_sample: None, initial_cpu_delta_done: false, sys_cpu_pct: None, sys_mem: None,
             logged_in_account: None, last_account_poll: now,
             last_transcript_stamp: None, last_statusline_stamp: None, last_statusline_tokens: None,
@@ -690,6 +693,16 @@ impl App {
                     self.token_speed_tps = Some((cur - *po) as f64 / dt);
                 }
                 self.last_statusline_tokens = Some((cid, cur, Instant::now()));
+            }
+        }
+        if self.runtime.is_live() && !is_quota_refresh_in_flight() {
+            let refresh_iv = if self.quota.has_any_bucket() {
+                Duration::from_secs(300)
+            } else {
+                Duration::from_secs(20)
+            };
+            if poll_due(&mut self.last_quota_retry_poll, refresh_iv) {
+                self.request_live_quota_refresh();
             }
         }
 

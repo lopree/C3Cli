@@ -1253,6 +1253,89 @@ print(json.dumps({ "conversation_id": "", "status": "SUCCESS", "command": { "nam
     }
 
     #[test]
+    fn quota_refresh_streams_early_on_hung_shutdown_and_retries_transient_eof() {
+        let base = temp_test_dir("rt_quota");
+
+        // 1) Fast `agy usage --json` emits valid JSON immediately, then hangs 10s simulating
+        // `Language server shutdown timed out`. Must succeed quickly without timing out.
+        let hang_cache = base.join("hang_cache.json");
+        let hang_script = r#"#!/usr/bin/env python3
+import json, sys, time
+assert sys.argv[1:3] == ["usage", "--json"], sys.argv
+print(json.dumps({
+    "conversation_id": "",
+    "status": "SUCCESS",
+    "command": {"name": "usage", "data": {"groups": [
+        {"name": "Gemini Models", "buckets": [
+            {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.93, "reset_time": "2099-01-01T00:00:00Z"},
+            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.91, "reset_time": "2099-01-05T00:00:00Z"}
+        ]},
+        {"name": "Claude and GPT models", "buckets": [
+            {"id": "3p-5h", "window": "5h", "remaining_fraction": 1.0},
+            {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0}
+        ]}
+    ]}}
+}), flush=True)
+time.sleep(10)
+"#;
+        let mock_hang = write_exec_script(&base, "mock_agy_hang.py", hang_script);
+        let t0 = Instant::now();
+        let q1 = refresh_quota_via_agy_with_paths(&mock_hang, &hang_cache, Duration::from_secs(2))
+            .expect("streaming early-exit must succeed despite hung shutdown");
+        assert!(
+            t0.elapsed() < Duration::from_millis(1500),
+            "should return immediately after JSON line, took {:?}",
+            t0.elapsed()
+        );
+        assert_close(rem_frac(&q1.gemini_5h), 0.93);
+        assert_close(rem_frac(&q1.gemini_weekly), 0.91);
+
+        // 2) Transient proxy EOF on attempt 1 -> automatically retries and succeeds on attempt 2.
+        let retry_cache = base.join("retry_cache.json");
+        let counter_file = base.join("retry_count.txt");
+        let retry_script = format!(
+            r#"#!/usr/bin/env python3
+import json, pathlib, sys
+assert sys.argv[1:3] == ["usage", "--json"], sys.argv
+p = pathlib.Path({counter:?})
+n = int(p.read_text()) + 1 if p.exists() else 1
+p.write_text(str(n))
+if n == 1:
+    print('Error: Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF', file=sys.stderr, flush=True)
+    sys.exit(1)
+print(json.dumps({{"quota": {{"gemini-5h": {{"remaining_fraction": 0.88}}, "gemini-weekly": {{"remaining_fraction": 0.94}}}}}}), flush=True)
+"#,
+            counter = counter_file.to_string_lossy()
+        );
+        let mock_retry = write_exec_script(&base, "mock_agy_retry.py", &retry_script);
+        let q2 =
+            refresh_quota_via_agy_with_paths(&mock_retry, &retry_cache, Duration::from_secs(3))
+                .expect("transient EOF must retry and succeed");
+        assert_close(rem_frac(&q2.gemini_5h), 0.88);
+        assert_eq!(fs::read_to_string(&counter_file).unwrap().trim(), "2");
+
+        // 3) Permanent auth error must not retry or fall back.
+        let auth_cache = base.join("auth_cache.json");
+        let auth_counter = base.join("auth_count.txt");
+        let auth_script = format!(
+            r#"#!/usr/bin/env python3
+import pathlib, sys
+p = pathlib.Path({counter:?})
+n = int(p.read_text()) + 1 if p.exists() else 1
+p.write_text(str(n))
+print("You are not logged into Antigravity.", file=sys.stderr, flush=True)
+sys.exit(1)
+"#,
+            counter = auth_counter.to_string_lossy()
+        );
+        let mock_auth = write_exec_script(&base, "mock_agy_auth.py", &auth_script);
+        let err = refresh_quota_via_agy_with_paths(&mock_auth, &auth_cache, Duration::from_secs(3))
+            .expect_err("auth error must fail without retrying");
+        assert!(err.contains("not logged into"), "unexpected err: {err}");
+        assert_eq!(fs::read_to_string(&auth_counter).unwrap().trim(), "1");
+    }
+
+    #[test]
     fn non_git_workspace_and_transcript_files_populate_right_panel_cleanly() {
         let base = temp_test_dir("rt");
         let ws = base.join("示例项目");

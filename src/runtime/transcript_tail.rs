@@ -9,7 +9,8 @@ use crate::domain::{
 };
 use crate::runtime::agy_pool::{
     COMPACT_CHECKPOINT_DONE_REPLY, COMPANION_AGENT_NAME, is_compact_slash_prompt,
-    resolve_agy_binary, resolve_model_slug_to_display, run_command_output_with_timeout,
+    is_transient_agy_network_error, resolve_agy_binary, resolve_model_slug_to_display,
+    spawn_pipe_bytes, spawn_with_etxtbsy_retry,
 };
 use crate::runtime::antigravity_cli_dir;
 use crate::runtime::ask_bridge::RATATUI_ASK_ANSWER_PREFIX;
@@ -22,11 +23,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Default)]
 pub struct StatuslineSnapshot {
@@ -255,6 +256,8 @@ pub fn load_quota_info() -> QuotaInfo {
 }
 
 static QUOTA_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static LAST_QUOTA_REFRESH_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
 struct QuotaRefreshGuard;
 impl Drop for QuotaRefreshGuard {
     fn drop(&mut self) {
@@ -266,54 +269,336 @@ pub fn is_quota_refresh_in_flight() -> bool {
     QUOTA_REFRESH_IN_FLIGHT.load(Ordering::Acquire)
 }
 
-/// Fetches live quota buckets headlessly via `agy -p "/usage" --output-format json` and atomically writes `cache_path`.
+pub fn last_quota_refresh_error() -> Option<String> {
+    LAST_QUOTA_REFRESH_ERROR
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+}
+
+fn set_last_quota_refresh_error(err: Option<String>) {
+    if let Ok(mut g) = LAST_QUOTA_REFRESH_ERROR
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+    {
+        *g = err;
+    }
+}
+
+enum QuotaProbeError {
+    Transient(String),
+    UnsupportedSubcommand(String),
+    Permanent(String),
+}
+
+impl QuotaProbeError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Transient(m) | Self::UnsupportedSubcommand(m) | Self::Permanent(m) => m,
+        }
+    }
+}
+
+fn parse_quota_from_output_str(raw: &str) -> Option<QuotaInfo> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        let q = parse_quota_from_value(&val);
+        if q.has_any_bucket() {
+            return Some(q);
+        }
+    }
+    for line in trimmed.lines().rev() {
+        let s = line.trim();
+        if s.starts_with('{')
+            && let Ok(val) = serde_json::from_str::<Value>(s)
+        {
+            let q = parse_quota_from_value(&val);
+            if q.has_any_bucket() {
+                return Some(q);
+            }
+        }
+    }
+    None
+}
+
+fn extract_json_error_hint(raw: &str) -> Option<String> {
+    for line in raw.trim().lines().rev() {
+        let s = line.trim();
+        if s.starts_with('{')
+            && let Ok(val) = serde_json::from_str::<Value>(s)
+            && let Some(err) = val
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+        {
+            return Some(err.to_string());
+        }
+    }
+    None
+}
+
+fn is_non_retryable_quota_auth_error(lower: &str) -> bool {
+    [
+        "not logged into",
+        "unauthenticated",
+        "permission denied",
+        "429",
+        "rate limit",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+}
+
+fn terminate_quota_child(child: &mut Child, graceful: bool) {
+    if graceful {
+        let grace_start = Instant::now();
+        while grace_start.elapsed() < Duration::from_millis(120) {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let pid = child.id() as i32;
+        if pid > 0 {
+            if graceful {
+                unsafe {
+                    let _ = kill(-pid, 15);
+                }
+                let term_start = Instant::now();
+                while term_start.elapsed() < Duration::from_millis(180) {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+            }
+            unsafe {
+                let _ = kill(-pid, 9);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Runs one headless quota probe (`agy usage --json` or `agy -p /usage --output-format json`).
+/// Streams stdout line-by-line so valid JSON is accepted immediately without waiting for `agy`'s
+/// 5-second language-server shutdown timeout.
+fn run_agy_quota_probe(
+    agy_bin: &Path,
+    args: &[&str],
+    timeout: Duration,
+    allow_subcommand_fallback: bool,
+) -> Result<QuotaInfo, QuotaProbeError> {
+    let label = if args.first() == Some(&"usage") {
+        "`agy usage --json`"
+    } else {
+        "`agy -p /usage`"
+    };
+    let mut cmd = Command::new(agy_bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if Path::new("/tmp").is_dir() {
+        cmd.current_dir("/tmp");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = spawn_with_etxtbsy_retry(&mut cmd)
+        .map_err(|e| QuotaProbeError::Permanent(format!("无法启动 {label} 获取配额：{e}")))?;
+
+    let stdout_pipe = child.stdout.take();
+    let err_h = spawn_pipe_bytes(child.stderr.take());
+    let (tx, rx) = mpsc::channel::<String>();
+    let out_h = thread::spawn(move || {
+        if let Some(pipe) = stdout_pipe {
+            let mut reader = BufReader::new(pipe);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if tx.send(std::mem::take(&mut line)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let started = Instant::now();
+    let mut all_stdout = String::new();
+    let mut stdout_closed = false;
+    let mut timed_out = false;
+
+    loop {
+        let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+            timed_out = true;
+            break;
+        };
+        match rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
+            Ok(line) => {
+                if let Some(quota) = parse_quota_from_output_str(&line) {
+                    drop(rx);
+                    terminate_quota_child(&mut child, true);
+                    let _ = out_h.join();
+                    let _ = err_h.join();
+                    return Ok(quota);
+                }
+                all_stdout.push_str(&line);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                stdout_closed = true;
+                break;
+            }
+        }
+    }
+
+    if timed_out {
+        drop(rx);
+        terminate_quota_child(&mut child, false);
+        let _ = out_h.join();
+        let _ = err_h.join();
+        if let Some(quota) = parse_quota_from_output_str(&all_stdout) {
+            return Ok(quota);
+        }
+        return Err(QuotaProbeError::Transient(format!("{label} 获取配额超时")));
+    }
+
+    let exit_code = if stdout_closed {
+        let mut status = None;
+        while started.elapsed() < timeout {
+            if let Ok(Some(st)) = child.try_wait() {
+                status = Some(st);
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        if status.is_none() {
+            terminate_quota_child(&mut child, false);
+        }
+        status.and_then(|s| s.code())
+    } else {
+        terminate_quota_child(&mut child, false);
+        None
+    };
+
+    let _ = out_h.join();
+    let stderr_bytes = err_h.join().unwrap_or_default();
+    let stderr_str = String::from_utf8_lossy(&stderr_bytes);
+
+    if let Some(quota) = parse_quota_from_output_str(&all_stdout) {
+        return Ok(quota);
+    }
+
+    let json_err = extract_json_error_hint(&all_stdout);
+    let stderr_hint = stderr_str.lines().next().unwrap_or("").trim();
+    let hint = json_err.as_deref().unwrap_or(stderr_hint);
+    let combined = format!("{all_stdout}\n{stderr_str}");
+    let combined_lc = combined.to_ascii_lowercase();
+
+    let suffix = if hint.is_empty() {
+        String::new()
+    } else {
+        format!(": {hint}")
+    };
+    let msg = if all_stdout.trim().is_empty() || json_err.is_some() {
+        format!("{label} 获取配额失败（exit {exit_code:?}）{suffix}")
+    } else {
+        format!("{label} 返回结果缺少有效配额桶（exit {exit_code:?}）{suffix}")
+    };
+
+    if is_non_retryable_quota_auth_error(&combined_lc) {
+        Err(QuotaProbeError::Permanent(msg))
+    } else if is_transient_agy_network_error(&combined) {
+        Err(QuotaProbeError::Transient(msg))
+    } else if allow_subcommand_fallback && exit_code != Some(0) {
+        Err(QuotaProbeError::UnsupportedSubcommand(msg))
+    } else if exit_code != Some(0) && all_stdout.trim().is_empty() {
+        Err(QuotaProbeError::Transient(msg))
+    } else {
+        Err(QuotaProbeError::Permanent(msg))
+    }
+}
+
+/// Fetches live quota buckets headlessly via `agy usage --json` (falling back to `agy -p "/usage"
+/// --output-format json`), retrying transient network/proxy errors, and atomically writes `cache_path`.
 pub(crate) fn refresh_quota_via_agy_with_paths(
     agy_bin: &Path,
     cache_path: &Path,
     timeout: Duration,
 ) -> Result<QuotaInfo, String> {
-    let mut cmd = Command::new(agy_bin);
-    cmd.args(["-p", "/usage", "--output-format", "json"]);
-    if Path::new("/tmp").is_dir() {
-        cmd.current_dir("/tmp");
-    }
-    let out = run_command_output_with_timeout(&mut cmd, timeout).map_err(|e| {
-        if e.kind() == io::ErrorKind::TimedOut {
-            "`agy -p /usage` 获取配额超时".to_string()
+    const MAX_ATTEMPTS: usize = 3;
+    let backoff: &[Duration] = if cfg!(test) {
+        &[Duration::from_millis(15), Duration::from_millis(30)]
+    } else {
+        &[Duration::from_millis(800), Duration::from_millis(1600)]
+    };
+    let mut use_legacy_print_mode = false;
+    let mut last_err = String::new();
+
+    for attempt in 1..=MAX_ATTEMPTS {
+        let probe_res = if !use_legacy_print_mode {
+            match run_agy_quota_probe(agy_bin, &["usage", "--json"], timeout, true) {
+                Err(QuotaProbeError::UnsupportedSubcommand(_)) => {
+                    use_legacy_print_mode = true;
+                    run_agy_quota_probe(
+                        agy_bin,
+                        &["-p", "/usage", "--output-format", "json"],
+                        timeout,
+                        false,
+                    )
+                }
+                other => other,
+            }
         } else {
-            format!("无法启动 `agy -p /usage` 获取配额：{e}")
-        }
-    })?;
-    let stdout_str = String::from_utf8_lossy(&out.stdout);
-    let stderr_str = String::from_utf8_lossy(&out.stderr);
-    let trimmed = stdout_str.trim();
-    let val = serde_json::from_str::<Value>(trimmed)
-        .ok()
-        .or_else(|| {
-            trimmed
-                .lines()
-                .rev()
-                .find(|l| l.trim_start().starts_with('{'))
-                .and_then(|l| serde_json::from_str::<Value>(l.trim()).ok())
-        })
-        .ok_or_else(|| {
-            let hint = stderr_str.lines().next().unwrap_or("").trim();
-            let suffix = if hint.is_empty() {
-                String::new()
-            } else {
-                format!(": {hint}")
-            };
-            format!(
-                "`agy -p /usage` 返回非 JSON 输出（exit {:?}）{suffix}",
-                out.status.code()
+            run_agy_quota_probe(
+                agy_bin,
+                &["-p", "/usage", "--output-format", "json"],
+                timeout,
+                false,
             )
-        })?;
-    let quota = parse_quota_from_value(&val);
-    if !quota.has_any_bucket() {
-        return Err("`agy -p /usage` 返回结果缺少有效配额桶".to_string());
+        };
+
+        match probe_res {
+            Ok(quota) => {
+                write_quota_cache_atomic(cache_path, &quota)
+                    .map_err(|e| format!("写入配额缓存失败：{e}"))?;
+                return Ok(quota);
+            }
+            Err(QuotaProbeError::Transient(msg)) if attempt < MAX_ATTEMPTS => {
+                last_err = msg;
+                let wait = backoff
+                    .get(attempt - 1)
+                    .copied()
+                    .unwrap_or(Duration::from_secs(1));
+                thread::sleep(wait);
+            }
+            Err(err) => {
+                last_err = err.into_message();
+                break;
+            }
+        }
     }
-    write_quota_cache_atomic(cache_path, &quota).map_err(|e| format!("写入配额缓存失败：{e}"))?;
-    Ok(quota)
+    Err(last_err)
 }
 
 pub fn trigger_background_quota_refresh() -> bool {
@@ -329,7 +614,10 @@ pub fn trigger_background_quota_refresh() -> bool {
     let agy_bin = resolve_agy_binary();
     thread::spawn(move || {
         let _guard = QuotaRefreshGuard;
-        let _ = refresh_quota_via_agy_with_paths(&agy_bin, &cache_path, Duration::from_secs(20));
+        match refresh_quota_via_agy_with_paths(&agy_bin, &cache_path, Duration::from_secs(35)) {
+            Ok(_) => set_last_quota_refresh_error(None),
+            Err(err) => set_last_quota_refresh_error(Some(err)),
+        }
     });
     true
 }
