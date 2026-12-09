@@ -4,7 +4,7 @@ use crate::sessions::{
     LiveTurnActivity, TurnChildSlot, build_model_catalog, collect_workspace_git_diff_summary,
     format_token_cn, format_token_count, group_sessions_by_workspace_with_pins,
     has_real_conversation_db, init_picker_selection, is_orchestrator_model,
-    is_quota_refresh_in_flight, load_quota_info, load_session_transcript,
+    is_quota_refresh_in_flight, last_quota_refresh_error, load_quota_info, load_session_transcript,
     load_sessions_from_default_db, mask_title_asterisks, migrate_custom_session_title_in_storage,
     now_local_datetime_str, remove_placeholder_session_in_storage, run_agy_turn_cancellable,
     run_agy_update, run_btw_side_question_cancellable, shutdown_all_persistent_agy_workers,
@@ -618,7 +618,11 @@ impl App {
     }
 
     pub fn request_live_quota_refresh(&mut self) -> bool {
-        self.runtime.is_live() && trigger_background_quota_refresh()
+        if !self.runtime.is_live() {
+            return false;
+        }
+        self.last_quota_retry_poll = std::time::Instant::now();
+        trigger_background_quota_refresh()
     }
 
     pub fn refresh_open_settings_catalog(&mut self) {
@@ -1548,13 +1552,25 @@ impl App {
             "usage" | "quota" => {
                 if self.runtime.is_live() {
                     self.quota = load_quota_info();
-                    if self.request_live_quota_refresh() || is_quota_refresh_in_flight() { self.set_toast(2600, " ↻ 正在后台同步最新用量配额… "); }
+                    if self.request_live_quota_refresh() || is_quota_refresh_in_flight() {
+                        self.set_toast(2600, " ↻ 正在后台同步最新用量配额… ");
+                    }
                 }
-                self.push_sys_msg(format!(
+                let mut msg = format!(
                     "当前模型池剩余配额：\n- **Gemini**（Orchestrator / Gemini 4 / Flash）：5h 剩余 `{}` ｜ 周剩余 `{}`\n- **Claude / GPT**：5h 剩余 `{}` ｜ 周剩余 `{}`",
                     self.quota.format_5h("Gemini", true), self.quota.format_weekly("Gemini", true),
                     self.quota.format_5h("Claude", true), self.quota.format_weekly("Claude", true),
-                ));
+                );
+                if self.runtime.is_live() && !self.quota.has_any_bucket() {
+                    if let Some(err) = last_quota_refresh_error() {
+                        msg.push_str(&format!(
+                            "\n\n> 上次后台同步失败：{err}（已重新发起拉取，成功后将自动更新状态栏）"
+                        ));
+                    } else if is_quota_refresh_in_flight() {
+                        msg.push_str("\n\n> 正在后台拉取最新配额，完成后将自动更新底部状态栏。");
+                    }
+                }
+                self.push_sys_msg(msg);
             }
             "mode" => match arg.to_ascii_lowercase().as_str() {
                 "auto" => { self.exec_mode = ExecutionMode::Auto; self.set_toast(2200, " ✓ 执行模式：Auto "); }
