@@ -596,6 +596,7 @@ slash_cmds! {
     ("/rename", [], "[新名称]", "重命名当前选中会话（F2）", Local, false),
     ("/resume", ["/switch", "/conversation"], "[关键词]", "快速搜索并切换历史会话（Ctrl+F）", Local, false),
     ("/settings", ["/config", "/set"], "", "打开统一设置面板（字体 / 主题 / 帮助 / 模型）", Local, false),
+    ("/privacy", [], "[on|off]", "一键切换隐私模式（遮罩会话名、工作区名与右下角邮箱）", Local, false),
     ("/keybindings", [], "", "打开设置面板查看全部快捷键说明", Local, false),
     ("/theme", [], "[主题名]", "直达「主题配色」页或直接切换指定主题", Local, false),
     ("/font", [], "", "直达设置面板「字体设置」页", Local, false),

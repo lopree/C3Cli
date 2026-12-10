@@ -52,6 +52,7 @@ pub enum PanelZone {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiHitAction {
     OpenSettings,
+    ToggleGlobalPrivacy,
     OpenCli,
     WindowMinimize,
     WindowToggleMaximize,
@@ -223,6 +224,7 @@ impl App {
     pub fn dispatch_ui_hit_action(&mut self, action: UiHitAction) {
         match action {
             UiHitAction::OpenSettings => self.open_settings_modal(),
+            UiHitAction::ToggleGlobalPrivacy => self.toggle_global_privacy(),
             UiHitAction::OpenCli => {
                 self.chat_selection = None;
                 let _ = self.open_active_session_in_cli();

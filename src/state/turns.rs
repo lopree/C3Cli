@@ -315,6 +315,9 @@ impl App {
             }
             self.persist_archive_store();
         }
+        if self.global_privacy_unmasked_sessions.remove(old_id) {
+            self.global_privacy_unmasked_sessions.insert(new_id.into());
+        }
         if self.private_session_ids.remove(old_id) {
             self.private_session_ids.insert(new_id.into());
             self.runtime
@@ -1637,6 +1640,12 @@ impl App {
             "tasks" => { self.switch_left_bottom_tab(LeftBottomTab::Schedules); self.set_toast(2200, " ✓ 已切换到左下角「定时任务」标签页 "); }
             "cli" => { let _ = self.open_active_session_in_cli(); }
             "settings" | "config" | "set" => self.open_settings_modal(),
+            "privacy" => match arg.to_ascii_lowercase().as_str() {
+                "" => self.toggle_global_privacy(),
+                "on" | "1" | "true" | "开" => self.set_global_privacy(true),
+                "off" | "0" | "false" | "关" => self.set_global_privacy(false),
+                _ => self.set_toast(2600, " ℹ 用法：/privacy [on|off]（不带参数直接切换一键隐私） "),
+            },
             "update" | "agy-update" => { let _ = self.trigger_agy_update(); }
             "theme" if arg.is_empty() => self.open_settings_tab(SettingsTab::Theme),
             "theme" => {
@@ -1667,7 +1676,7 @@ impl App {
                 - `/swarm` / `/automation` / `/remote-control` / `/grill-me` / `/teamwork` / `/learn` / `/schedule` / `/browser`：同步工作流\n\
                 - `/credits` / `/changelog` / `/skills [reload]` / `/agents` / `/hooks` / `/permissions` / `/plugin` / `/projects` / `/credentials`（`/creds`）/ `/voice` / `/record` / `/title` / `/feedback`\n\
                 - `/model [模型名] [一次性提问]` / `/effort [none|low|medium|high|xhigh|max]` / `/mode [auto|accept-edits|plan]`\n\
-                - `/settings`（`/config`）/ `/theme [主题名]` / `/font` / `/keybindings` / `/update`：设置面板、快捷换肤与更新 `agy` CLI\n\
+                - `/privacy [on|off]` / `/settings`（`/config`）/ `/theme [主题名]` / `/font` / `/keybindings` / `/update`：一键隐私、设置面板、快捷换肤与更新 `agy` CLI\n\
                 - `/new [标题]` / `/resume [词]` / `/rename`（`F2`）/ `/delete`（`Ctrl+D`）/ `/fold`（`F4`）/ `/refresh`（`F5`）/ `/clear` / `/quit`（`Esc`）\n\
                 - `@` 引用文件 · `Ctrl+X` 停止回复 · `Ctrl+F` 搜索会话 · `Ctrl+C` 复制纯文本",
             ),

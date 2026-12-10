@@ -28,13 +28,13 @@ use crate::sessions::{
     AgyTurnOutcome, AgyUpdateOutcome, BtwOutcome, CategorizedSkillEntry, CpuTickSample,
     DiscoveredAgyModel, ExecutionMode, FxRatesSnapshot, HostIpcClient, IncomingAgentQuestion,
     InstalledSkillInfo, LiveTurnActivity, MemUsageSnapshot, NativeFileDialogOutcome,
-    OrchestratorConfig, QuotaInfo, RightFileEntry, SessionItem, TodoItem, TokenUsageSummary,
-    TranscriptStamp, TurnChildSlot, UiSettings, WindowDimensions, check_session_transcript_stamp,
-    check_statusline_stamp, compute_cpu_usage_pct, extract_live_turn_activity, fallback_sessions,
-    group_sessions_by_workspace_with_pins, is_quota_refresh_in_flight,
-    is_session_locked_by_other_process, load_quota_info, load_session_transcript,
-    load_statusline_snapshot, now_local_datetime_str, prune_expired_todos, read_proc_meminfo,
-    read_proc_stat_cpu, store_discovered_models_cache, today_local_ymd_str,
+    OrchestratorConfig, PrivacyPolicy, QuotaInfo, RightFileEntry, SessionItem, TodoItem,
+    TokenUsageSummary, TranscriptStamp, TurnChildSlot, UiSettings, WindowDimensions,
+    check_session_transcript_stamp, check_statusline_stamp, compute_cpu_usage_pct,
+    extract_live_turn_activity, fallback_sessions, group_sessions_by_workspace_with_pins,
+    is_quota_refresh_in_flight, is_session_locked_by_other_process, load_quota_info,
+    load_session_transcript, load_statusline_snapshot, now_local_datetime_str, prune_expired_todos,
+    read_proc_meminfo, read_proc_stat_cpu, store_discovered_models_cache, today_local_ymd_str,
 };
 #[cfg(test)]
 use crate::theme::FONT_OPTIONS;
@@ -123,7 +123,9 @@ pub struct App {
     pub pinned_tree_rows: Vec<PinnedTreeRow>, pub pinned_scroll_offset: usize, pub archived_ids: HashSet<String>,
     pub archive_folders: Vec<String>, pub archived_session_folders: HashMap<String, String>,
     pub collapsed_archive_folders: HashSet<String>, pub private_session_ids: HashSet<String>,
-    pub private_workspaces: HashSet<String>, pub selected_session: usize,
+    pub private_workspaces: HashSet<String>, pub global_privacy: bool,
+    pub privacy_policy: PrivacyPolicy, pub global_privacy_unmasked_sessions: HashSet<String>,
+    pub global_privacy_unmasked_workspaces: HashSet<String>, pub selected_session: usize,
     pub collapsed_workspaces: HashSet<String>, pub archive_collapsed: bool,
     pub sidebar_search_active: bool, pub sidebar_search_query: InputBuffer,
     pub sidebar_filter: SidebarSessionFilter, pub sidebar_tree_rows: Vec<SidebarTreeRow>,
@@ -242,6 +244,9 @@ impl App {
             archived_ids: HashSet::new(), archive_folders: Vec::new(),
             archived_session_folders: HashMap::new(), collapsed_archive_folders: HashSet::new(),
             private_session_ids: HashSet::new(), private_workspaces: HashSet::new(),
+            global_privacy: false, privacy_policy: PrivacyPolicy::default(),
+            global_privacy_unmasked_sessions: HashSet::new(),
+            global_privacy_unmasked_workspaces: HashSet::new(),
             selected_session: 0, collapsed_workspaces: HashSet::new(), archive_collapsed: true,
             sidebar_search_active: false, sidebar_search_query: InputBuffer::default(),
             sidebar_filter: SidebarSessionFilter::All, sidebar_tree_rows: Vec::new(),
@@ -1360,5 +1365,52 @@ mod tests {
         ovr.end();
         ovr.type_char('?', true);
         assert_eq!(ovr.text, "我Zcd!\nXY?");
+    }
+
+    #[test]
+    fn privacy_policy_and_mask_if_private_are_extensible_and_default_off() {
+        use crate::sessions::{PrivacyPolicy, PrivacyTarget};
+        use std::collections::BTreeSet;
+
+        let mut app = App::new_hermetic();
+        assert!(!app.global_privacy);
+        assert!(app.privacy_policy.covers(PrivacyTarget::SessionTitle));
+        assert!(app.privacy_policy.covers(PrivacyTarget::WorkspaceName));
+        assert!(app.privacy_policy.covers(PrivacyTarget::AccountEmail));
+
+        app.logged_in_account = Some("user@test.org".into());
+        assert_eq!(
+            app.display_account_email().as_deref(),
+            Some("user@test.org")
+        );
+        assert_eq!(
+            app.mask_if_private(PrivacyTarget::AccountEmail, "user@test.org"),
+            "user@test.org"
+        );
+
+        app.set_global_privacy(true);
+        assert_eq!(
+            app.display_account_email().as_deref(),
+            Some("*************")
+        );
+        assert_eq!(
+            app.mask_if_private(PrivacyTarget::SessionTitle, "机密"),
+            "**"
+        );
+
+        app.privacy_policy = PrivacyPolicy {
+            targets: BTreeSet::from([PrivacyTarget::AccountEmail]),
+        };
+        assert!(app.is_privacy_target_masked(PrivacyTarget::AccountEmail));
+        assert!(!app.is_privacy_target_masked(PrivacyTarget::SessionTitle));
+        assert!(!app.is_privacy_target_masked(PrivacyTarget::WorkspaceName));
+        assert_eq!(
+            app.mask_if_private(PrivacyTarget::SessionTitle, "可见标题"),
+            "可见标题"
+        );
+        assert_eq!(
+            app.mask_if_private(PrivacyTarget::AccountEmail, "a@b.c"),
+            "*****"
+        );
     }
 }
