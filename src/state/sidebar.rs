@@ -2,8 +2,8 @@ use crate::runtime::RuntimePort;
 #[cfg(not(test))]
 use crate::sessions::{ARCHIVE_STORE_FILE, PRIVATE_MODE_STORE, SESSION_MODELS_STORE};
 use crate::sessions::{
-    ArchiveStore, PINNED_SESSIONS_STORE, PinnedStore, RightFileKind, SessionItem, TodoItem,
-    build_session_cli_args, collect_right_panel_files, collect_token_usage_summary,
+    ArchiveStore, PINNED_SESSIONS_STORE, PinnedStore, PrivacyTarget, RightFileKind, SessionItem,
+    TodoItem, build_session_cli_args, collect_right_panel_files, collect_token_usage_summary,
     fetch_cny_fx_rates, group_sessions_by_workspace_with_pins, has_real_conversation_db,
     load_default_model, load_quota_info, load_sessions_from_default_db, mask_title_asterisks,
     prune_expired_todos, resolve_agy_binary, today_local_ymd_str,
@@ -96,11 +96,56 @@ impl App {
     pub fn is_session_archived(&self, sid: &str) -> bool {
         self.archived_ids.contains(sid)
     }
+    pub fn is_privacy_target_masked(&self, target: PrivacyTarget) -> bool {
+        self.global_privacy && self.privacy_policy.covers(target)
+    }
+    pub fn mask_if_private(&self, target: PrivacyTarget, raw: &str) -> String {
+        if self.is_privacy_target_masked(target) {
+            mask_title_asterisks(raw)
+        } else {
+            raw.replace(['\r', '\n'], " ")
+        }
+    }
+    pub fn display_account_email(&self) -> Option<String> {
+        let email = self
+            .logged_in_account
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        Some(self.mask_if_private(PrivacyTarget::AccountEmail, email))
+    }
+    pub fn set_global_privacy(&mut self, enabled: bool) {
+        self.global_privacy = enabled;
+        self.global_privacy_unmasked_sessions.clear();
+        self.global_privacy_unmasked_workspaces.clear();
+        self.rebuild_sidebar_tree();
+        self.invalidate_chat_cache();
+        self.set_toast(
+            2200,
+            if enabled {
+                " ✓ 已开启一键隐私 "
+            } else {
+                " ✓ 已关闭一键隐私 "
+            },
+        );
+    }
+    pub fn toggle_global_privacy(&mut self) {
+        self.set_global_privacy(!self.global_privacy);
+    }
     pub fn is_workspace_private(&self, ws: &str) -> bool {
-        self.private_workspaces.contains(ws)
+        if self.is_privacy_target_masked(PrivacyTarget::WorkspaceName) {
+            !self.global_privacy_unmasked_workspaces.contains(ws)
+        } else {
+            self.private_workspaces.contains(ws)
+        }
     }
     pub fn is_session_private(&self, s: &SessionItem) -> bool {
-        self.private_workspaces.contains(&s.workspace) || self.private_session_ids.contains(&s.id)
+        if self.global_privacy && self.global_privacy_unmasked_sessions.contains(&s.id) {
+            return false;
+        }
+        self.is_privacy_target_masked(PrivacyTarget::SessionTitle)
+            || self.is_workspace_private(&s.workspace)
+            || self.private_session_ids.contains(&s.id)
     }
     pub fn is_session_id_private(&self, sid: &str) -> bool {
         self.sessions
@@ -1287,8 +1332,6 @@ impl App {
     }
 
     fn finish_private_toggle(&mut self, now_priv: bool, target_lbl: &str) -> bool {
-        self.runtime
-            .save_private_mode(&self.private_session_ids, &self.private_workspaces);
         self.invalidate_chat_cache();
         self.rebuild_sidebar_tree();
         self.set_toast(
@@ -1302,47 +1345,90 @@ impl App {
     }
 
     pub fn toggle_session_private(&mut self, session_id: &str) -> bool {
-        let now_priv = if self.is_session_id_private(session_id) {
-            if let Some(ws) = self
-                .sessions
-                .iter()
-                .find(|s| s.id == session_id)
-                .map(|s| s.workspace.clone())
-                && self.private_workspaces.remove(&ws)
-            {
-                let sibs: Vec<_> = self
-                    .sessions
-                    .iter()
-                    .filter(|s| s.workspace == ws && s.id != session_id)
-                    .map(|s| s.id.clone())
-                    .collect();
-                self.private_session_ids.extend(sibs);
+        let ws_opt = self
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .map(|s| s.workspace.clone());
+        let masked_by_global = self.is_privacy_target_masked(PrivacyTarget::SessionTitle)
+            || ws_opt.as_deref().is_some_and(|ws| {
+                self.is_privacy_target_masked(PrivacyTarget::WorkspaceName)
+                    && !self.global_privacy_unmasked_workspaces.contains(ws)
+            });
+        let now_priv = if masked_by_global {
+            if self.is_session_id_private(session_id) {
+                self.global_privacy_unmasked_sessions
+                    .insert(session_id.into());
+                false
+            } else {
+                self.global_privacy_unmasked_sessions.remove(session_id);
+                true
             }
-            self.private_session_ids.remove(session_id);
-            false
         } else {
-            self.private_session_ids.insert(session_id.into());
-            true
+            let next = if self.is_session_id_private(session_id) {
+                if let Some(ws) = ws_opt
+                    && self.private_workspaces.remove(&ws)
+                {
+                    let sibs: Vec<_> = self
+                        .sessions
+                        .iter()
+                        .filter(|s| s.workspace == ws && s.id != session_id)
+                        .map(|s| s.id.clone())
+                        .collect();
+                    self.private_session_ids.extend(sibs);
+                }
+                self.private_session_ids.remove(session_id);
+                false
+            } else {
+                self.global_privacy_unmasked_sessions.remove(session_id);
+                self.private_session_ids.insert(session_id.into());
+                true
+            };
+            self.runtime
+                .save_private_mode(&self.private_session_ids, &self.private_workspaces);
+            next
         };
         self.finish_private_toggle(now_priv, "会话")
     }
 
     pub fn toggle_workspace_private(&mut self, workspace: &str) -> bool {
-        let now_priv = if self.is_workspace_private(workspace) {
-            self.private_workspaces.remove(workspace);
-            let ids: Vec<_> = self
-                .sessions
-                .iter()
-                .filter(|s| s.workspace == workspace)
-                .map(|s| s.id.clone())
-                .collect();
-            for id in ids {
-                self.private_session_ids.remove(&id);
+        let ws_sids: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|s| s.workspace == workspace)
+            .map(|s| s.id.clone())
+            .collect();
+        let now_priv = if self.is_privacy_target_masked(PrivacyTarget::WorkspaceName) {
+            if self.is_workspace_private(workspace) {
+                self.global_privacy_unmasked_workspaces
+                    .insert(workspace.into());
+                self.global_privacy_unmasked_sessions.extend(ws_sids);
+                false
+            } else {
+                self.global_privacy_unmasked_workspaces.remove(workspace);
+                for id in ws_sids {
+                    self.global_privacy_unmasked_sessions.remove(&id);
+                }
+                true
             }
-            false
         } else {
-            self.private_workspaces.insert(workspace.into());
-            true
+            let next = if self.is_workspace_private(workspace) {
+                self.private_workspaces.remove(workspace);
+                for id in ws_sids {
+                    self.private_session_ids.remove(&id);
+                }
+                false
+            } else {
+                self.global_privacy_unmasked_workspaces.remove(workspace);
+                for id in ws_sids {
+                    self.global_privacy_unmasked_sessions.remove(&id);
+                }
+                self.private_workspaces.insert(workspace.into());
+                true
+            };
+            self.runtime
+                .save_private_mode(&self.private_session_ids, &self.private_workspaces);
+            next
         };
         self.finish_private_toggle(now_priv, "文件夹")
     }
@@ -1524,6 +1610,7 @@ impl App {
         {
             self.persist_archive_store();
         }
+        self.global_privacy_unmasked_sessions.remove(session_id);
         if self.private_session_ids.remove(session_id) {
             self.runtime
                 .save_private_mode(&self.private_session_ids, &self.private_workspaces);

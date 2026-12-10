@@ -2273,8 +2273,8 @@ mod tests {
         assert!(
             footer
                 .trim_end()
-                .ends_with("tester.account@gmail.com  \u{F013}"),
-            "expected right-aligned logged-in account followed by bracketless gear in bottom-right corner: {footer}"
+                .ends_with("tester.account@gmail.com  \u{F06E}  \u{F013}"),
+            "expected right-aligned logged-in account followed by privacy eye and bracketless gear in bottom-right corner: {footer}"
         );
         let settings_hit = rig.rect_for(UiHitAction::OpenSettings);
         assert_eq!(settings_hit.y, 45);
@@ -5869,5 +5869,246 @@ mod tests {
         rig.draw();
         assert!(rig.hits.panel(PanelZone::PinnedInner).is_none());
         assert!(rig.panel_text(PanelZone::SidebarInner).contains("ws-b"));
+    }
+
+    #[test]
+    fn global_privacy_eye_icon_click_masks_ui_blocks_search_and_preserves_manual_privacy() {
+        let mut rig = UiTestRig::sized(160, 44).with_raw_sessions(vec![
+            sess_item(
+                "s-pub",
+                "公开项目Alpha",
+                "公开摘要",
+                "/tmp/ws-alpha",
+                "2026-12-09 10:00:00",
+            ),
+            sess_item(
+                "s-man",
+                "手动私密Beta",
+                "手动摘要",
+                "/tmp/ws-beta",
+                "2026-12-09 09:00:00",
+            ),
+        ]);
+        rig.logged_in_account = Some("secret.user@example.com".into());
+        rig.private_session_ids.insert("s-man".into());
+        rig.rebuild_sidebar_tree();
+        assert!(!rig.global_privacy);
+
+        rig.draw();
+        let eye_btn = rig.rect_for(UiHitAction::ToggleGlobalPrivacy);
+        let gear_btn = rig.rect_for(UiHitAction::OpenSettings);
+        assert_eq!(eye_btn.width, 3);
+        assert_eq!(eye_btn.height, 1);
+        assert_eq!(eye_btn.y, gear_btn.y);
+        assert_eq!(eye_btn.right(), gear_btn.x);
+
+        let buf = rig.buf();
+        let footer = row_line(buf, eye_btn.y, 160);
+        assert!(
+            footer
+                .trim_end()
+                .ends_with("secret.user@example.com  \u{F06E}  \u{F013}"),
+            "footer={footer}"
+        );
+        assert_eq!(buf[(eye_btn.x + 1, eye_btn.y)].symbol(), "\u{F06E}");
+        for dx in 0..3u16 {
+            let cell = &buf[(eye_btn.x + dx, eye_btn.y)];
+            assert_eq!(cell.bg, rig.theme.bg_base);
+            assert_eq!(cell.fg, rig.theme.fg_secondary);
+        }
+
+        rig.click_at(eye_btn.x + 1, eye_btn.y);
+        assert!(rig.global_privacy);
+        rig.draw();
+        let buf_on = rig.buf();
+        let footer_on = row_line(buf_on, eye_btn.y, 160);
+        assert!(!footer_on.contains("secret.user@example.com"));
+        let masked_email = "*".repeat("secret.user@example.com".chars().count());
+        assert!(
+            footer_on
+                .trim_end()
+                .ends_with(&format!("{masked_email}  \u{F070}  \u{F013}")),
+            "footer_on={footer_on}"
+        );
+        assert_eq!(buf_on[(eye_btn.x + 1, eye_btn.y)].symbol(), "\u{F070}");
+        for dx in 0..3u16 {
+            let cell = &buf_on[(eye_btn.x + dx, eye_btn.y)];
+            assert_eq!(cell.bg, rig.theme.bg_base);
+            assert_eq!(cell.fg, rig.theme.fg_secondary);
+        }
+
+        let sb_on = rig.panel_text(PanelZone::SidebarInner);
+        assert!(!sb_on.contains("公开项目Alpha"));
+        assert!(!sb_on.contains("ws-alpha"));
+        assert!(!sb_on.contains("ws-beta"));
+        assert_eq!(
+            rig.active_session_title(),
+            "*".repeat("公开项目Alpha".chars().count())
+        );
+
+        rig.sidebar_search_active = true;
+        rig.sidebar_search_query = app::InputBuffer::from_text("Alpha");
+        rig.rebuild_sidebar_tree();
+        assert!(rig.sidebar_tree_rows.is_empty());
+        rig.clear_sidebar_search();
+
+        rig.click_at(eye_btn.x + 1, eye_btn.y);
+        assert!(!rig.global_privacy);
+        rig.draw();
+        let buf_off = rig.buf();
+        let footer_off = row_line(buf_off, eye_btn.y, 160);
+        assert!(
+            footer_off
+                .trim_end()
+                .ends_with("secret.user@example.com  \u{F06E}  \u{F013}"),
+            "footer_off={footer_off}"
+        );
+        let sb_off = rig.panel_text(PanelZone::SidebarInner);
+        assert!(sb_off.contains("公开项目Alpha"));
+        assert!(sb_off.contains("ws-alpha"));
+        assert!(!sb_off.contains("手动私密Beta"));
+        assert!(rig.is_session_id_private("s-man"));
+        assert!(!rig.is_session_id_private("s-pub"));
+
+        rig.resize(28, 24);
+        rig.draw();
+        let narrow_eye = rig.rect_for(UiHitAction::ToggleGlobalPrivacy);
+        let narrow_gear = rig.rect_for(UiHitAction::OpenSettings);
+        assert_eq!(narrow_eye.right(), narrow_gear.x);
+        let narrow_footer = row_line(rig.buf(), narrow_eye.y, 28);
+        assert!(!narrow_footer.contains("secret.user"));
+        assert!(narrow_footer.contains("\u{F06E}  \u{F013}"));
+    }
+
+    #[test]
+    fn slash_privacy_command_variants_and_help_copy_work() {
+        let mut rig = UiTestRig::new();
+        assert!(!rig.global_privacy);
+
+        rig.input = app::InputBuffer::from_text("/privacy");
+        rig.submit_input();
+        assert!(rig.global_privacy);
+
+        rig.input = app::InputBuffer::from_text("/privacy off");
+        rig.submit_input();
+        assert!(!rig.global_privacy);
+
+        rig.input = app::InputBuffer::from_text("/privacy on");
+        rig.submit_input();
+        assert!(rig.global_privacy);
+
+        rig.input = app::InputBuffer::from_text("/privacy 关");
+        rig.submit_input();
+        assert!(!rig.global_privacy);
+
+        rig.input = app::InputBuffer::from_text("/privacy 开");
+        rig.submit_input();
+        assert!(rig.global_privacy);
+
+        rig.input = app::InputBuffer::from_text("/privacy invalid-arg");
+        rig.submit_input();
+        assert!(rig.global_privacy);
+        assert!(
+            rig.active_copy_toast()
+                .is_some_and(|t| t.contains("/privacy [on|off]"))
+        );
+
+        rig.input = app::InputBuffer::from_text("/help");
+        rig.submit_input();
+        assert!(
+            rig.messages
+                .last()
+                .is_some_and(|m| m.content.contains("/privacy [on|off]"))
+        );
+    }
+
+    #[test]
+    fn right_click_session_and_workspace_toggle_private_work_under_global_privacy() {
+        let mut rig = UiTestRig::sized(160, 44).with_raw_sessions(vec![
+            sess_item(
+                "s-pub",
+                "公开项目Alpha",
+                "公开摘要",
+                "/tmp/ws-alpha",
+                "2026-12-09 10:00:00",
+            ),
+            sess_item(
+                "s-man",
+                "手动私密Beta",
+                "手动摘要",
+                "/tmp/ws-beta",
+                "2026-12-09 09:00:00",
+            ),
+        ]);
+        rig.private_session_ids.insert("s-man".into());
+        rig.set_global_privacy(true);
+        rig.draw();
+
+        let sb = rig.panel(PanelZone::SidebarInner);
+        rig.right_click_at(sb.x + 5, rig.sidebar_leaf_y(0));
+        assert!(matches!(
+            &rig.modal,
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::Session { session_id, items, .. },
+                ..
+            }) if session_id == "s-pub"
+                && items.contains(&app::SessionMenuAction::TogglePrivate(true))
+                && !items.contains(&app::SessionMenuAction::TogglePrivate(false))
+        ));
+
+        rig.click_session_menu(app::SessionMenuAction::TogglePrivate(true));
+        rig.draw();
+        assert!(!rig.is_session_id_private("s-pub"));
+        assert_eq!(rig.active_session_title(), "公开项目Alpha");
+        assert!(
+            rig.panel_text(PanelZone::SidebarInner)
+                .contains("公开项目Alpha")
+        );
+        assert!(rig.is_session_id_private("s-man"));
+
+        rig.right_click_at(sb.x + 5, rig.sidebar_leaf_y(0));
+        assert!(matches!(
+            &rig.modal,
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::Session { session_id, items, .. },
+                ..
+            }) if session_id == "s-pub"
+                && items.contains(&app::SessionMenuAction::TogglePrivate(false))
+        ));
+        rig.click_session_menu(app::SessionMenuAction::TogglePrivate(false));
+        rig.draw();
+        assert!(rig.is_session_id_private("s-pub"));
+        assert!(
+            !rig.panel_text(PanelZone::SidebarInner)
+                .contains("公开项目Alpha")
+        );
+
+        rig.right_click_at(sb.x + 4, sb.y);
+        assert!(matches!(
+            &rig.modal,
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::Workspace { workspace, items, .. },
+                ..
+            }) if workspace == "/tmp/ws-alpha"
+                && items.contains(&app::WorkspaceMenuAction::TogglePrivate(true))
+        ));
+        rig.click_workspace_menu(app::WorkspaceMenuAction::TogglePrivate(true));
+        rig.draw();
+        assert!(!rig.is_workspace_private("/tmp/ws-alpha"));
+        assert!(!rig.is_session_id_private("s-pub"));
+        let sb_ws_open = rig.panel_text(PanelZone::SidebarInner);
+        assert!(sb_ws_open.contains("ws-alpha") && sb_ws_open.contains("公开项目Alpha"));
+        assert!(rig.is_workspace_private("/tmp/ws-beta"));
+
+        rig.right_click_at(sb.x + 4, sb.y);
+        rig.click_workspace_menu(app::WorkspaceMenuAction::TogglePrivate(false));
+        rig.draw();
+        assert!(rig.is_workspace_private("/tmp/ws-alpha"));
+        assert!(rig.is_session_id_private("s-pub"));
+
+        rig.set_global_privacy(false);
+        assert!(!rig.is_session_id_private("s-pub"));
+        assert!(rig.is_session_id_private("s-man"));
+        assert!(!rig.is_workspace_private("/tmp/ws-alpha"));
     }
 }

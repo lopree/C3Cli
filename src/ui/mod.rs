@@ -173,17 +173,24 @@ fn render_bottom_date_bar(frame: &mut Frame, app: &mut App, area: Rect) {
         Span::styled(mem_txt, obg(sty(mem_fg))),
     ];
 
-    let (total_w, settings_lbl) = (area.width as usize, " \u{F013} ");
-    let settings_w = settings_lbl.width();
+    let total_w = area.width as usize;
+    let privacy_lbl = if app.global_privacy {
+        " \u{F070} "
+    } else {
+        " \u{F06E} "
+    };
+    let settings_lbl = " \u{F013} ";
+    let (privacy_w, settings_w) = (privacy_lbl.width(), settings_lbl.width());
     let show_settings = total_w >= settings_w + 3;
+    let show_privacy = show_settings && total_w >= settings_w + privacy_w + 3;
+    let controls_w =
+        if show_privacy { privacy_w } else { 0 } + if show_settings { settings_w } else { 0 };
     let right_acct = app
-        .logged_in_account
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && area.width >= 32)
-        .map(|a| truncate_str(a, (total_w / 2).saturating_sub(settings_w + 1).max(12)));
+        .display_account_email()
+        .filter(|_| area.width >= 32)
+        .map(|a| truncate_str(&a, (total_w / 2).saturating_sub(controls_w + 1).max(12)));
     let right_w = right_acct.as_ref().map_or(0, |a| a.width() + 1)
-        + if show_settings { settings_w + 1 } else { 1 };
+        + if show_settings { controls_w + 1 } else { 1 };
     let mut clipped = truncate_spans(raw_spans, total_w.saturating_sub(right_w + 2));
     let left_w: usize = clipped.iter().map(|s| s.content.width()).sum();
 
@@ -200,6 +207,20 @@ fn render_bottom_date_bar(frame: &mut Frame, app: &mut App, area: Rect) {
         if show_settings {
             spans.push(Span::styled(" ", blank_st));
         }
+    }
+    if show_privacy {
+        spans.push(Span::styled(privacy_lbl, base_st));
+        app.hits.register(
+            HitLayer::Chrome,
+            Rect::new(
+                area.right()
+                    .saturating_sub((settings_w + privacy_w + 1) as u16),
+                area.y,
+                privacy_w as u16,
+                1,
+            ),
+            UiHitAction::ToggleGlobalPrivacy,
+        );
     }
     if show_settings {
         let st = if matches!(app.modal, ModalState::Settings { .. }) {

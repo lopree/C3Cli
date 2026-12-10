@@ -231,6 +231,36 @@ pub struct PrivateModeConfig {
     pub workspaces: BTreeSet<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PrivacyTarget {
+    SessionTitle,
+    WorkspaceName,
+    AccountEmail,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivacyPolicy {
+    pub targets: BTreeSet<PrivacyTarget>,
+}
+
+impl Default for PrivacyPolicy {
+    fn default() -> Self {
+        Self {
+            targets: BTreeSet::from([
+                PrivacyTarget::SessionTitle,
+                PrivacyTarget::WorkspaceName,
+                PrivacyTarget::AccountEmail,
+            ]),
+        }
+    }
+}
+
+impl PrivacyPolicy {
+    pub fn covers(&self, target: PrivacyTarget) -> bool {
+        self.targets.contains(&target)
+    }
+}
+
 pub fn mask_title_asterisks(title: &str) -> String {
     "*".repeat(title.replace(['\r', '\n'], " ").chars().count().max(1))
 }
