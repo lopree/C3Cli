@@ -2,10 +2,10 @@ use crate::markdown::parse_markdown_doc_sections;
 use crate::runtime::RuntimePort;
 use crate::sessions::{
     AgentQuestionAnswer, AskBridgeResponse, CategorizedSkillEntry, GLOBAL_RULES_TEMPLATE,
-    HUMAN_PROFILE_TEMPLATE, IncomingAgentQuestion, ModelFamilySpec, RightFileKind, SkillCategory,
-    build_model_catalog, init_picker_selection, is_orchestrator_model,
-    orchestrator_variant_to_planner_family, planner_family_to_orchestrator_variant,
-    split_model_and_tier, validate_artifact_filename,
+    HUMAN_PROFILE_TEMPLATE, IncomingAgentQuestion, ModelFamilySpec, ORCHESTRATOR_EXECUTOR_FAMILIES,
+    ORCHESTRATOR_PLANNER_FAMILIES, RightFileKind, SkillCategory, build_model_catalog,
+    init_picker_selection, is_orchestrator_model, orchestrator_variant_to_planner_family,
+    planner_family_to_orchestrator_variant, split_model_and_tier, validate_artifact_filename,
 };
 use crate::state::{
     App, ArchiveFolderMenuAction, ArchiveHeaderMenuAction, ArchiveMoveTarget, ConfirmKind,
@@ -773,10 +773,21 @@ impl App {
         delta: isize,
         catalog: &[ModelFamilySpec],
     ) {
-        let cands: Vec<_> = catalog
+        let allowed = if is_planner {
+            ORCHESTRATOR_PLANNER_FAMILIES
+        } else {
+            ORCHESTRATOR_EXECUTOR_FAMILIES
+        };
+        let mut cands: Vec<&ModelFamilySpec> = allowed
             .iter()
-            .filter(|s| !s.family.eq_ignore_ascii_case("Orchestrator"))
+            .filter_map(|fam| catalog.iter().find(|s| s.family.eq_ignore_ascii_case(fam)))
             .collect();
+        if cands.is_empty() {
+            cands = catalog
+                .iter()
+                .filter(|s| !s.family.eq_ignore_ascii_case("Orchestrator"))
+                .collect();
+        }
         if cands.is_empty() {
             return;
         }

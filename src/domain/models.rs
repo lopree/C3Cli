@@ -32,12 +32,13 @@ impl ModelFamilySpec {
 
 pub fn tier_description(tier: &str) -> &'static str {
     match tier {
+        "None" => "极速直出 · 关闭深度思考",
         "Low" => "轻量极速 · 低延迟省配额",
         "Medium" => "日常均衡 · 速度与质量兼顾",
         "High" => "深度推理 · 适合复杂代码与架构",
         "XHigh" | "Max" => "极限推演 · 最高推理算力预算",
         "Thinking" => "专项思维链 · 固定单挡模式",
-        "Neon" | "Carbon" | "Argon" => "多智能体编排模型挡位",
+        "Neon" | "Carbon" | "Argon" | "Hydrogen" | "Opus 5.5" => "多智能体编排模型挡位",
         _ => "标准推理挡位",
     }
 }
@@ -118,10 +119,21 @@ pub fn parse_agy_models_output(raw: &str) -> Vec<DiscoveredAgyModel> {
         };
     let parse_tsv = |text: &str, out: &mut Vec<DiscoveredAgyModel>, seen: &mut HashSet<String>| {
         for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
             if let Some((id, label)) = line.split_once('\t')
                 && !id.trim().is_empty()
                 && !id.trim().chars().any(char::is_whitespace)
                 && !label.trim().is_empty()
+            {
+                push(id, label, out, seen);
+            } else if let Some((id, label)) = trimmed.split_once("  ")
+                && !id.trim().is_empty()
+                && !id.trim().chars().any(char::is_whitespace)
+                && !label.trim().is_empty()
+                && id.contains('-')
             {
                 push(id, label, out, seen);
             }
@@ -179,7 +191,8 @@ const STATIC_SLUGS: &[(&str, &str)] = &[
     ("Claude Opus 5.5 (Medium)", "claude-opus-5-5-medium"), ("Claude Opus 5.5 (High)", "claude-opus-5-5-high"),
     ("Claude Sonnet 5.5 (Low)", "claude-sonnet-5-5-low"), ("Claude Sonnet 5.5 (Medium)", "claude-sonnet-5-5-medium"),
     ("Claude Sonnet 5.5 (High)", "claude-sonnet-5-5-high"), ("Orchestrator (Neon)", "gemini-pro-orchestrator-neon"),
-    ("Orchestrator (Carbon)", "gemini-pro-orchestrator"), ("Orchestrator (Argon)", "gemini-pro-orchestrator-argon"),
+    ("Orchestrator (Carbon)", "gemini-pro-orchestrator"), ("Orchestrator (Opus 5.5)", "gemini-pro-orchestrator"),
+    ("Orchestrator (Claude Opus 5.5)", "gemini-pro-orchestrator"), ("Orchestrator (Argon)", "gemini-pro-orchestrator-argon"),
     ("GPT-OSS 120B (Medium)", "gpt-oss-120b-medium"),
 ];
 
@@ -199,8 +212,71 @@ pub fn model_display_to_agy_slug_with_discovered(
     }
     STATIC_SLUGS
         .iter()
-        .find_map(|(k, v)| (*k == t).then(|| (*v).to_string()))
+        .find_map(|(k, v)| k.eq_ignore_ascii_case(t).then(|| (*v).to_string()))
         .or_else(|| (!t.contains(' ')).then(|| t.to_string()))
+}
+
+/// Resolves a user-entered model query (exact label, agy slug, family prefix, or fuzzy tokens)
+/// against the live catalog + discovered list into a canonical display name.
+pub fn resolve_model_query_with_discovered(
+    query: &str,
+    catalog: &[ModelFamilySpec],
+    discovered: &[DiscoveredAgyModel],
+) -> Option<String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let ql = q.to_ascii_lowercase();
+    if let Some(m) = discovered
+        .iter()
+        .find(|m| m.label.eq_ignore_ascii_case(q) || m.id.eq_ignore_ascii_case(q))
+    {
+        return Some(m.label.clone());
+    }
+    if let Some((label, _)) = STATIC_SLUGS
+        .iter()
+        .find(|(label, slug)| label.eq_ignore_ascii_case(q) || slug.eq_ignore_ascii_case(q))
+    {
+        return Some((*label).to_string());
+    }
+    for spec in catalog {
+        if spec.family.eq_ignore_ascii_case(q) {
+            return Some(spec.compose_name(spec.default_tier_idx));
+        }
+        for ti in 0..spec.tiers.len() {
+            let full = spec.compose_name(ti);
+            if full.eq_ignore_ascii_case(q) {
+                return Some(full);
+            }
+        }
+    }
+    let tokens: Vec<&str> = ql.split_whitespace().collect();
+    if !tokens.is_empty() {
+        for spec in catalog {
+            for ti in 0..spec.tiers.len().max(1) {
+                let full = spec.compose_name(ti);
+                let fl = full.to_ascii_lowercase();
+                let slug = model_display_to_agy_slug_with_discovered(discovered, &full)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if tokens
+                    .iter()
+                    .all(|tok| fl.contains(tok) || slug.contains(tok))
+                {
+                    if tokens.len() == 1 && spec.family.to_ascii_lowercase().contains(tokens[0]) {
+                        return Some(spec.compose_name(spec.default_tier_idx));
+                    }
+                    return Some(full);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_model_query(query: &str, catalog: &[ModelFamilySpec]) -> Option<String> {
+    resolve_model_query_with_discovered(query, catalog, &current_discovered_models())
 }
 
 pub fn model_display_to_agy_slug(display_name: &str) -> Option<String> {
@@ -221,11 +297,12 @@ pub fn split_model_and_tier(full_name: &str) -> (&str, Option<&str>) {
 
 pub(crate) fn standard_effort_rank(tier: &str) -> Option<u8> {
     match tier.to_ascii_lowercase().as_str() {
-        "low" => Some(0),
-        "medium" => Some(1),
-        "high" => Some(2),
-        "xhigh" => Some(3),
-        "max" => Some(4),
+        "none" => Some(0),
+        "low" => Some(1),
+        "medium" => Some(2),
+        "high" => Some(3),
+        "xhigh" => Some(4),
+        "max" => Some(5),
         _ => None,
     }
 }
@@ -240,7 +317,7 @@ pub(crate) fn static_baseline_model_catalog() -> Vec<ModelFamilySpec> {
         ("Gemini 3.8 Flash", &["Low", "Medium", "High"], 2),
         ("Claude Opus 5.5", &["Low", "Medium", "High"], 2),
         ("Claude Sonnet 5.5", &["Low", "Medium", "High"], 2),
-        ("Orchestrator", &["Carbon", "Argon", "Neon"], 0),
+        ("Orchestrator", &["Neon", "Carbon", "Opus 5.5"], 0),
         ("GPT-OSS 120B", &["Medium"], 0),
     ];
     SPECS
@@ -288,7 +365,18 @@ pub fn build_model_catalog_with_discovered(
             accums
                 .into_iter()
                 .map(|(family, mut tiers, first_tier)| {
-                    if tiers.len() > 1 && tiers.iter().all(|t| standard_effort_rank(t).is_some()) {
+                    if family.eq_ignore_ascii_case("Orchestrator") {
+                        // Align with agy 1.5.27+ Orchestrator planner variants: Neon / Carbon / Opus 5.5
+                        // (retiring legacy Argon when `agy models` still lists the older slug).
+                        tiers.retain(|t| !t.eq_ignore_ascii_case("Argon"));
+                        for expected in ["Neon", "Carbon", "Opus 5.5"] {
+                            if !tiers.iter().any(|t| t.eq_ignore_ascii_case(expected)) {
+                                tiers.push(expected.to_string());
+                            }
+                        }
+                    } else if tiers.len() > 1
+                        && tiers.iter().all(|t| standard_effort_rank(t).is_some())
+                    {
                         tiers.sort_by_key(|t| standard_effort_rank(t).unwrap_or(99));
                     }
                     let default_tier_idx = if first_tier
@@ -370,11 +458,17 @@ pub struct OrchestratorConfig {
     pub executor: String,
 }
 
+pub const ORCHESTRATOR_PLANNER_FAMILIES: &[&str] =
+    &["Gemini 4 Neon", "Gemini 4 Carbon", "Claude Opus 5.5"];
+
+pub const ORCHESTRATOR_EXECUTOR_FAMILIES: &[&str] =
+    &["Gemini 4 Hydrogen", "Gemini 4 Neon", "Claude Sonnet 5.5"];
+
 impl Default for OrchestratorConfig {
     fn default() -> Self {
         Self {
             planner: "Gemini 4 Neon (High)".into(),
-            executor: "Gemini 3.8 Flash (High)".into(),
+            executor: "Gemini 4 Hydrogen (High)".into(),
         }
     }
 }
@@ -393,19 +487,30 @@ pub fn is_orchestrator_model(model_name: &str) -> bool {
 }
 
 pub fn orchestrator_variant_to_planner_family(variant: &str) -> &'static str {
-    match variant.trim().to_ascii_lowercase().as_str() {
-        "neon" => "Gemini 4 Neon",
-        "argon" => "Gemini 4 Argon",
-        "hydrogen" => "Gemini 4 Hydrogen",
-        _ => "Gemini 4 Carbon",
+    let lc = variant.trim().to_ascii_lowercase();
+    if lc.contains("neon") {
+        "Gemini 4 Neon"
+    } else if lc.contains("opus") {
+        "Claude Opus 5.5"
+    } else if lc.contains("argon") {
+        "Gemini 4 Argon"
+    } else if lc.contains("hydrogen") {
+        "Gemini 4 Hydrogen"
+    } else {
+        "Gemini 4 Carbon"
     }
 }
 
 pub fn planner_family_to_orchestrator_variant(family: &str) -> Option<&'static str> {
     let lc = family.trim().to_ascii_lowercase();
-    [("neon", "Neon"), ("argon", "Argon"), ("carbon", "Carbon")]
-        .into_iter()
-        .find_map(|(k, v)| lc.contains(k).then_some(v))
+    [
+        ("neon", "Neon"),
+        ("carbon", "Carbon"),
+        ("opus", "Opus 5.5"),
+        ("argon", "Argon"),
+    ]
+    .into_iter()
+    .find_map(|(k, v)| lc.contains(k).then_some(v))
 }
 
 pub fn normalize_model_stat_name(raw: &str) -> String {

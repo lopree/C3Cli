@@ -6,17 +6,19 @@ use crate::sessions::{
     has_real_conversation_db, init_picker_selection, is_orchestrator_model,
     is_quota_refresh_in_flight, last_quota_refresh_error, load_quota_info, load_session_transcript,
     load_sessions_from_default_db, mask_title_asterisks, migrate_custom_session_title_in_storage,
-    now_local_datetime_str, remove_placeholder_session_in_storage, run_agy_turn_cancellable,
-    run_agy_update, run_btw_side_question_cancellable, shutdown_all_persistent_agy_workers,
-    split_model_and_tier, trigger_background_quota_refresh,
+    model_display_to_agy_slug, now_local_datetime_str, remove_placeholder_session_in_storage,
+    resolve_model_query, run_agy_turn_cancellable, run_agy_update,
+    run_btw_side_question_cancellable, shutdown_all_persistent_agy_workers, split_model_and_tier,
+    trigger_background_quota_refresh,
 };
 use crate::state::{
     ActiveAgyTurn, ActiveBtwTurn, App, BgEvent, BtwDrawerState, ChatMessage, ChatSelection,
-    InputBuffer, LeftBottomTab, MessageRole, ModalState, SLASH_COMMANDS, SettingsTab,
-    SlashCommandSource, SlashCommandSpec, SlashPopupState, SlashSuggestionItem, TextPos,
-    TokenStatsTab, copy_text_to_clipboard, expand_home_tilde, extract_line_columns,
+    InputBuffer, LeftBottomTab, MessageRole, ModalState, RightSidebarTab, SLASH_COMMANDS,
+    SettingsTab, SlashCommandSource, SlashCommandSpec, SlashPopupState, SlashSuggestionItem,
+    TextPos, TokenStatsTab, copy_text_to_clipboard, expand_home_tilde, extract_line_columns,
     launch_file_manager_detached, scrollbar_ratio_offset, step_u,
 };
+use crate::theme::ThemePreset;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use std::path::Path;
@@ -625,6 +627,19 @@ impl App {
         trigger_background_quota_refresh()
     }
 
+    pub fn request_live_models_refresh(&self) {
+        #[cfg(not(test))]
+        if self.runtime.is_live() {
+            let (m_tx, m_wake) = (self.bg_tx.clone(), Arc::clone(&self.bg_wakeup));
+            std::thread::spawn(move || {
+                if let Ok(models) = crate::sessions::fetch_and_cache_agy_models() {
+                    let _ = m_tx.send(BgEvent::AgyModelsSynced(models));
+                    m_wake.store(true, Ordering::Release);
+                }
+            });
+        }
+    }
+
     pub fn refresh_open_settings_catalog(&mut self) {
         if let ModalState::Settings {
             catalog,
@@ -898,8 +913,12 @@ impl App {
         let arg_t = arg_part.trim();
         let arg_l = arg_t.to_ascii_lowercase();
         let items: Vec<SlashSuggestionItem> = match cmd_lower {
-            "/mode" if arg_l != "auto" && arg_l != "plan" => [
+            "/mode" if !matches!(arg_l.as_str(), "auto" | "accept-edits" | "plan") => [
                 ("auto", "Auto 自动执行模式（自动读写修改与运行命令）"),
+                (
+                    "accept-edits",
+                    "AcceptEdits 自动同意文件修改（命令仍需确认）",
+                ),
                 ("plan", "Plan 只读规划模式（先分析出方案，不直接改文件）"),
             ]
             .into_iter()
@@ -908,6 +927,27 @@ impl App {
             })
             .map(|(o, d)| subarg_item(format!("/mode {o}"), d))
             .collect(),
+            "/theme" => {
+                if ThemePreset::ALL.iter().any(|p| {
+                    p.id().eq_ignore_ascii_case(arg_t) || p.name().eq_ignore_ascii_case(arg_t)
+                }) {
+                    return None;
+                }
+                ThemePreset::ALL
+                    .iter()
+                    .filter(|p| {
+                        arg_l.is_empty()
+                            || p.id().to_ascii_lowercase().contains(&arg_l)
+                            || p.name().to_lowercase().contains(&arg_l)
+                    })
+                    .map(|p| {
+                        subarg_item(
+                            format!("/theme {}", p.id()),
+                            format!("切换到主题：{}", p.name()),
+                        )
+                    })
+                    .collect()
+            }
             "/effort" => {
                 let cat = build_model_catalog(&self.model_name, &self.default_model);
                 let tgt = if is_orchestrator_model(&self.model_name) {
@@ -939,30 +979,51 @@ impl App {
                 let cat = build_model_catalog(&self.model_name, &self.default_model);
                 if cat.iter().any(|s| {
                     (s.family.eq_ignore_ascii_case(arg_t) && s.tiers.is_empty())
-                        || (0..s.tiers.len())
-                            .any(|ti| s.compose_name(ti).eq_ignore_ascii_case(arg_t))
+                        || (0..s.tiers.len()).any(|ti| {
+                            let full = s.compose_name(ti);
+                            full.eq_ignore_ascii_case(arg_t)
+                                || model_display_to_agy_slug(&full)
+                                    .is_some_and(|sl| sl.eq_ignore_ascii_case(arg_t))
+                        })
                 }) {
                     return None;
                 }
-                cat.into_iter()
-                    .filter_map(|s| {
+                let mut out = Vec::new();
+                let tokens: Vec<&str> = arg_l.split_whitespace().collect();
+                for s in cat {
+                    if tokens.is_empty() {
                         let full = s.compose_name(s.default_tier_idx);
-                        let hit = arg_l.is_empty()
-                            || s.family.to_ascii_lowercase().contains(&arg_l)
-                            || full.to_ascii_lowercase().contains(&arg_l);
                         let t_txt = if s.tiers.is_empty() {
                             "默认".into()
                         } else {
                             s.tiers.join("/")
                         };
-                        hit.then(|| {
-                            subarg_item(
-                                format!("/model {full}"),
-                                format!("切换到 {}（可选挡位：{t_txt}）", s.family),
-                            )
-                        })
-                    })
-                    .collect()
+                        out.push(subarg_item(
+                            format!("/model {full}"),
+                            format!("切换到 {}（可选挡位：{t_txt}）", s.family),
+                        ));
+                    } else {
+                        for ti in 0..s.tiers.len().max(1) {
+                            let full = s.compose_name(ti);
+                            let fl = full.to_ascii_lowercase();
+                            let slug = model_display_to_agy_slug(&full)
+                                .unwrap_or_default()
+                                .to_ascii_lowercase();
+                            if tokens
+                                .iter()
+                                .all(|tok| fl.contains(tok) || slug.contains(tok))
+                            {
+                                let desc = if slug.is_empty() {
+                                    format!("切换到 {full}")
+                                } else {
+                                    format!("切换到 {full}（{slug}）")
+                                };
+                                out.push(subarg_item(format!("/model {full}"), desc));
+                            }
+                        }
+                    }
+                }
+                out
             }
             _ => return None,
         };
@@ -1163,15 +1224,36 @@ impl App {
         }
         if let Some((cmd_raw, arg_opt)) = Self::split_slash_command_parts(trimmed) {
             let cmd_l = format!("/{}", cmd_raw.to_ascii_lowercase());
-            if let Some(spec) = Self::find_slash_command_spec(&cmd_l) {
+            let arg_t = arg_opt.unwrap_or("").trim();
+            // `/skills reload` refreshes C3Cli's local skills catalog immediately.
+            if cmd_l == "/skills" && arg_t.eq_ignore_ascii_case("reload") {
+                self.reload_workspace_skills();
+                return self.set_toast(
+                    2400,
+                    format!(
+                        " ✓ 已重新扫描并加载 {} 个工作区/全局技能 ",
+                        self.installed_skills.len()
+                    ),
+                );
+            }
+            // `/model <model-slug-or-name> <prompt>` forwards a one-shot cross-model prompt to `agy`
+            // without changing the active default model (matching native `agy` CLI behavior).
+            let is_oneshot_model_prompt = cmd_l == "/model" && !arg_t.is_empty() && {
+                let cat = build_model_catalog(&self.model_name, &self.default_model);
+                resolve_model_query(arg_t, &cat).is_none()
+                    && arg_t
+                        .split_once(char::is_whitespace)
+                        .is_some_and(|(head, tail)| {
+                            !tail.trim().is_empty() && resolve_model_query(head, &cat).is_some()
+                        })
+            };
+            if !is_oneshot_model_prompt && let Some(spec) = Self::find_slash_command_spec(&cmd_l) {
                 match spec.source {
                     SlashCommandSource::Local => {
                         return self
                             .handle_slash_command(trimmed.strip_prefix('/').unwrap_or(trimmed));
                     }
-                    SlashCommandSource::Agy
-                        if spec.requires_arg && arg_opt.unwrap_or("").trim().is_empty() =>
-                    {
+                    SlashCommandSource::Agy if spec.requires_arg && arg_t.is_empty() => {
                         self.input = InputBuffer::from_text(&format!("{} ", spec.cmd));
                         self.on_composer_text_edited();
                         return self.set_toast(
@@ -1184,13 +1266,9 @@ impl App {
                     }
                     _ => {}
                 }
-            } else if !self
-                .installed_skills
-                .iter()
-                .any(|s| s.name.eq_ignore_ascii_case(cmd_raw))
-            {
-                return self.handle_slash_command(trimmed.strip_prefix('/').unwrap_or(trimmed));
             }
+            // Any known `Agy` command, installed skill, or future/unlisted `/command` automatically
+            // passes through to `agy` instead of being blocked as an unknown local command.
         }
         if self
             .active_session()
@@ -1496,13 +1574,42 @@ impl App {
                 self.set_toast(2200, if self.show_thinking { " ✓ 已展开思考过程 (/thinking on) " } else { " ✓ 已收起思考过程 (/thinking off) " });
             }
             "copy" if arg.eq_ignore_ascii_case("btw") => { let _ = self.copy_btw_answer(); }
-            "copy" => if let Some(raw_ai) = self.messages.iter().rev().find(|m| m.role == MessageRole::Assistant && !m.content.trim().is_empty()).map(|m| m.content.clone()) {
-                let plain = crate::markdown::markdown_to_plain_text(&raw_ai);
-                self.copy_snippet(if plain.trim().is_empty() { &raw_ai } else { &plain }, "已复制最新 AI 回复全文");
-            } else {
-                self.set_toast(2400, " ℹ 当前会话暂无可复制的 AI 回复 ");
-            },
+            "copy" => {
+                let nth = arg.parse::<usize>().ok().filter(|&n| n >= 1).unwrap_or(1);
+                if let Some(raw_ai) = self
+                    .messages
+                    .iter()
+                    .rev()
+                    .filter(|m| m.role == MessageRole::Assistant && !m.content.trim().is_empty())
+                    .nth(nth - 1)
+                    .map(|m| m.content.clone())
+                {
+                    let plain = crate::markdown::markdown_to_plain_text(&raw_ai);
+                    let lbl = if nth == 1 {
+                        "已复制最新 AI 回复全文".to_string()
+                    } else {
+                        format!("已复制倒数第 {nth} 条 AI 回复")
+                    };
+                    self.copy_snippet(if plain.trim().is_empty() { &raw_ai } else { &plain }, &lbl);
+                } else {
+                    self.set_toast(2400, " ℹ 当前会话暂无对应可复制的 AI 回复 ");
+                }
+            }
             "diff" => { self.refresh_right_files(); self.push_sys_msg(collect_workspace_git_diff_summary(&self.workspace_path)); }
+            "artifact" => {
+                self.right_sidebar_tab = RightSidebarTab::Files;
+                self.refresh_right_files();
+                self.set_toast(2200, " ✓ 已切换到右侧「改动与产物」面板 ");
+            }
+            "resume" | "switch" | "conversation" => {
+                self.sidebar_search_active = true;
+                if !arg.is_empty() {
+                    self.sidebar_search_query = InputBuffer::from_text(arg);
+                }
+                self.rebuild_sidebar_tree();
+                self.set_toast(2200, " 🔍 已打开会话搜索（输入关键词筛选，Enter 确认） ");
+            }
+            "keybindings" => self.open_settings_tab(SettingsTab::Help),
             "open" if arg.is_empty() => { let _ = self.open_workspace_directory(&self.workspace_path.clone()); }
             "open" => {
                 let exp = expand_home_tilde(arg);
@@ -1531,22 +1638,37 @@ impl App {
             "cli" => { let _ = self.open_active_session_in_cli(); }
             "settings" | "config" | "set" => self.open_settings_modal(),
             "update" | "agy-update" => { let _ = self.trigger_agy_update(); }
-            "theme" => self.open_settings_tab(SettingsTab::Theme),
+            "theme" if arg.is_empty() => self.open_settings_tab(SettingsTab::Theme),
+            "theme" => {
+                let q = arg.to_ascii_lowercase();
+                if let Some(p) = ThemePreset::ALL.iter().copied().find(|p| {
+                    p.id().eq_ignore_ascii_case(arg)
+                        || p.name().eq_ignore_ascii_case(arg)
+                        || p.id().to_ascii_lowercase().contains(&q)
+                        || p.name().to_lowercase().contains(&q)
+                }) {
+                    self.select_theme_index(p.index());
+                    self.set_toast(2400, format!(" ✓ 主题已切换：{} ", p.name()));
+                } else {
+                    self.open_settings_tab(SettingsTab::Theme);
+                    self.set_toast(2400, format!(" ℹ 未匹配主题「{arg}」，请在面板中选择 "));
+                }
+            }
             "font" => self.open_settings_tab(SettingsTab::Font),
             "tokens" | "token" => { self.switch_token_stats_tab(TokenStatsTab::AllTime); self.set_toast(2200, " ✓ 已切换到右上角「Token统计」总计页 "); }
             "fx" | "rates" => { self.switch_left_bottom_tab(LeftBottomTab::FxRates); self.set_toast(2200, " ✓ 已切换到左下角「汇率」标签页 "); }
             "help" | "h" => self.push_sys_msg(
-                "可用 `/` 指令、同步技能与快捷键（键入 `/` 即可实时弹出候选与参数提醒）：\n\
+                "可用 `/` 指令、同步技能与快捷键（键入 `/` 即可实时弹出候选与参数提醒；其余未列出的 `agy` 新指令也会自动透传执行）：\n\
                 - `/btw <问题>`：右侧下方拉出独立卡片提问（不打断当前生成、不写入主对话；`/copy btw` 可复制答案）\n\
-                - `/context` / `/diff` / `/thinking [on|off]` / `/copy [btw]`：查看上下文占比、Git 改动、开关思考与复制回答\n\
+                - `/context` / `/diff` / `/artifact` / `/thinking [on|off]` / `/copy [n|btw]`：上下文、Git 改动、产物面板、思考与复制\n\
                 - `/todo <内容>` / `/tasks` / `/tokens` / `/fx`：添加待办、切换定时任务 / Token统计 / 汇率\n\
                 - `/usage`（`/quota`）/ `/cli` / `/mcp` / `/open [路径]` / `/add-dir [目录]`：查配额、开原生 CLI / MCP / 目录\n\
-                - `/compact` / `/plan <任务>` / `/goal <目标>` / `/boost <课题>` / `/codesearch` / `/fork` / `/rewind`：上下文与探索指令\n\
+                - `/compact` / `/plan <任务>` / `/goal <目标>` / `/boost <课题>` / `/codesearch`（`/cs`）/ `/fork`（`/branch`）/ `/rewind`（`/undo`）\n\
                 - `/swarm` / `/automation` / `/remote-control` / `/grill-me` / `/teamwork` / `/learn` / `/schedule` / `/browser`：同步工作流\n\
-                - `/credits` / `/changelog` / `/skills` / `/agents` / `/hooks` / `/permissions` / `/plugin` / `/projects` / `/voice`：CLI 状态查询\n\
-                - `/model [模型名]` / `/effort [挡位]` / `/mode [auto|plan]`：切换模型、推理挡位与 Auto/Plan（`Ctrl+O` / `Ctrl+P`）\n\
-                - `/settings`（`/config`）/ `/theme` / `/font` / `/update`：设置面板与更新 `agy` CLI\n\
-                - `/new [标题]` / `/rename`（`F2`）/ `/delete`（`Ctrl+D`）/ `/fold`（`F4`）/ `/refresh`（`F5`）/ `/clear` / `/quit`（`Esc`）\n\
+                - `/credits` / `/changelog` / `/skills [reload]` / `/agents` / `/hooks` / `/permissions` / `/plugin` / `/projects` / `/credentials`（`/creds`）/ `/voice` / `/record` / `/title` / `/feedback`\n\
+                - `/model [模型名] [一次性提问]` / `/effort [none|low|medium|high|xhigh|max]` / `/mode [auto|accept-edits|plan]`\n\
+                - `/settings`（`/config`）/ `/theme [主题名]` / `/font` / `/keybindings` / `/update`：设置面板、快捷换肤与更新 `agy` CLI\n\
+                - `/new [标题]` / `/resume [词]` / `/rename`（`F2`）/ `/delete`（`Ctrl+D`）/ `/fold`（`F4`）/ `/refresh`（`F5`）/ `/clear` / `/quit`（`Esc`）\n\
                 - `@` 引用文件 · `Ctrl+X` 停止回复 · `Ctrl+F` 搜索会话 · `Ctrl+C` 复制纯文本",
             ),
             "usage" | "quota" => {
@@ -1574,6 +1696,7 @@ impl App {
             }
             "mode" => match arg.to_ascii_lowercase().as_str() {
                 "auto" => { self.exec_mode = ExecutionMode::Auto; self.set_toast(2200, " ✓ 执行模式：Auto "); }
+                "accept-edits" | "accept_edits" | "acceptedits" => { self.exec_mode = ExecutionMode::AcceptEdits; self.set_toast(2200, " ✓ 执行模式：AcceptEdits "); }
                 "plan" => { self.exec_mode = ExecutionMode::Plan; self.set_toast(2200, " ✓ 执行模式：Plan "); }
                 _ => self.toggle_exec_mode(),
             },
@@ -1585,9 +1708,12 @@ impl App {
                 let req = arg.trim().to_ascii_lowercase();
                 let spec_opt = cat.iter().find(|s| s.family == fam);
                 let matched = spec_opt.and_then(|s| {
-                    let ti = s.tiers.iter().position(|t| {
-                        let tl = t.to_ascii_lowercase();
-                        tl == req || (req == "max" && (tl == "xhigh" || tl == "high"))
+                    let exact = s.tiers.iter().position(|t| t.eq_ignore_ascii_case(&req));
+                    let ti = exact.or_else(|| {
+                        (req == "max").then(|| {
+                            s.tiers.iter().position(|t| t.eq_ignore_ascii_case("xhigh"))
+                                .or_else(|| s.tiers.iter().position(|t| t.eq_ignore_ascii_case("high")))
+                        }).flatten()
                     })?;
                     Some(s.compose_name(ti))
                 });
@@ -1614,7 +1740,14 @@ impl App {
                 }
             }
             "refresh" => { self.refresh_sessions(); self.persist_active_session(); }
-            "model" => if arg.is_empty() { self.open_model_picker(); } else { self.apply_model(arg.into()); }
+            "model" => if arg.is_empty() {
+                self.open_model_picker();
+            } else {
+                let cat = build_model_catalog(&self.model_name, &self.default_model);
+                let target = resolve_model_query(arg, &cat).unwrap_or_else(|| arg.to_string());
+                self.apply_model(target.clone());
+                self.set_toast(2400, format!(" ✓ 模型已切换：{target} "));
+            },
             "rename" => if arg.is_empty() { self.open_rename_modal(); } else if let Some(id) = self.active_session().map(|s| s.id.clone()) { self.rename_session_by_id(&id, arg); }
             "delete" => self.open_delete_modal(),
             "clear" => {

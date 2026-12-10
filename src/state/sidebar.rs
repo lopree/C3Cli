@@ -1047,6 +1047,7 @@ impl App {
         let prev_id = self.active_session().map(|s| s.id.clone());
         self.quota = load_quota_info();
         self.request_live_quota_refresh();
+        self.request_live_models_refresh();
         self.default_model = load_default_model();
         let pin_store = PINNED_SESSIONS_STORE.load();
         self.pinned_ids = pin_store.sessions.into_iter().collect();

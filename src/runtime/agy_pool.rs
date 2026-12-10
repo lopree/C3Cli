@@ -76,12 +76,21 @@ pub(crate) fn max_transient_attempts_for_prompt(prompt: &str) -> usize {
                 "/compact"
                     | "/schedule"
                     | "/plugin"
+                    | "/plugins"
                     | "/permissions"
                     | "/hooks"
                     | "/agents"
                     | "/skills"
                     | "/credits"
                     | "/changelog"
+                    | "/credentials"
+                    | "/creds"
+                    | "/feedback"
+                    | "/title"
+                    | "/statusline"
+                    | "/projects"
+                    | "/voice"
+                    | "/record"
             )
         })
     {
@@ -394,16 +403,162 @@ pub fn detect_agy_version() -> Option<String> {
     detect_agy_version_with_bin(&resolve_agy_binary())
 }
 
-pub fn fetch_agy_models_with_bin(agy_bin: &Path) -> Result<Vec<DiscoveredAgyModel>, String> {
+pub(crate) fn terminate_child_process_group(child: &mut Child, graceful: bool) {
+    if graceful {
+        let grace_start = Instant::now();
+        while grace_start.elapsed() < Duration::from_millis(120) {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let pid = child.id() as i32;
+        if pid > 0 {
+            if graceful {
+                unsafe {
+                    let _ = kill(-pid, 15);
+                }
+                let term_start = Instant::now();
+                while term_start.elapsed() < Duration::from_millis(180) {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+            }
+            unsafe {
+                let _ = kill(-pid, 9);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+enum ModelsProbeError {
+    Transient(String),
+    Permanent(String),
+}
+
+fn run_agy_models_probe(
+    agy_bin: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Vec<DiscoveredAgyModel>, ModelsProbeError> {
     let mut cmd = Command::new(agy_bin);
-    cmd.args(["--output-format", "json", "models"]);
-    let out = run_command_output_with_timeout(&mut cmd, Duration::from_secs(15))
-        .map_err(|e| format!("无法执行 agy models：{e}"))?;
-    let (so, se) = (
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
-    for raw in [so.as_ref(), se.as_ref()] {
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if Path::new("/tmp").is_dir() {
+        cmd.current_dir("/tmp");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = spawn_with_etxtbsy_retry(&mut cmd)
+        .map_err(|e| ModelsProbeError::Permanent(format!("无法执行 agy models：{e}")))?;
+    let stdout_pipe = child.stdout.take();
+    let err_h = spawn_pipe_bytes(child.stderr.take());
+    let (tx, rx) = mpsc::channel::<String>();
+    let out_h = thread::spawn(move || {
+        if let Some(pipe) = stdout_pipe {
+            let mut reader = BufReader::new(pipe);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if tx.send(std::mem::take(&mut line)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let started = Instant::now();
+    let mut all_stdout = String::new();
+    let mut stdout_closed = false;
+    let mut timed_out = false;
+    loop {
+        let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+            timed_out = true;
+            break;
+        };
+        match rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
+            Ok(line) => {
+                // Early return as soon as a complete JSON models payload arrives (avoids waiting
+                // 5s for `agy`'s internal language server shutdown timeout).
+                if line.trim_start().starts_with('{') {
+                    let parsed = parse_agy_models_output(&line);
+                    if !parsed.is_empty() {
+                        drop(rx);
+                        terminate_child_process_group(&mut child, true);
+                        let _ = out_h.join();
+                        let _ = err_h.join();
+                        return Ok(parsed);
+                    }
+                }
+                all_stdout.push_str(&line);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                stdout_closed = true;
+                break;
+            }
+        }
+    }
+
+    if timed_out {
+        drop(rx);
+        terminate_child_process_group(&mut child, false);
+        let _ = out_h.join();
+        let stderr_bytes = err_h.join().unwrap_or_default();
+        let se = String::from_utf8_lossy(&stderr_bytes);
+        for raw in [all_stdout.as_str(), se.as_ref()] {
+            let parsed = parse_agy_models_output(raw);
+            if !parsed.is_empty() {
+                return Ok(parsed);
+            }
+        }
+        return Err(ModelsProbeError::Transient(
+            "agy models 获取模型列表超时".into(),
+        ));
+    }
+
+    let exit_code = if stdout_closed {
+        let mut status = None;
+        while started.elapsed() < timeout {
+            if let Ok(Some(st)) = child.try_wait() {
+                status = Some(st);
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        if status.is_none() {
+            terminate_child_process_group(&mut child, false);
+        }
+        status.and_then(|s| s.code())
+    } else {
+        terminate_child_process_group(&mut child, false);
+        None
+    };
+
+    let _ = out_h.join();
+    let stderr_bytes = err_h.join().unwrap_or_default();
+    let se = String::from_utf8_lossy(&stderr_bytes);
+    for raw in [all_stdout.as_str(), se.as_ref()] {
         let parsed = parse_agy_models_output(raw);
         if !parsed.is_empty() {
             return Ok(parsed);
@@ -411,22 +566,75 @@ pub fn fetch_agy_models_with_bin(agy_bin: &Path) -> Result<Vec<DiscoveredAgyMode
     }
     let (r, fb) = (
         clean_cli_terminal_output(&se),
-        clean_cli_terminal_output(&so),
+        clean_cli_terminal_output(&all_stdout),
     );
-    Err(if !r.is_empty() {
+    let combined = format!("{all_stdout}\n{se}");
+    let msg = if !r.is_empty() {
         r
     } else if !fb.is_empty() {
         fb
     } else {
-        format!(
-            "agy --output-format json models 未返回模型列表（退出码 {:?}）",
-            out.status.code()
-        )
-    })
+        format!("agy --output-format json models 未返回模型列表（退出码 {exit_code:?}）")
+    };
+    if is_transient_agy_network_error(&combined) {
+        Err(ModelsProbeError::Transient(msg))
+    } else {
+        Err(ModelsProbeError::Permanent(msg))
+    }
+}
+
+pub fn fetch_agy_models_with_bin(agy_bin: &Path) -> Result<Vec<DiscoveredAgyModel>, String> {
+    const MAX_ATTEMPTS: usize = 3;
+    let timeout = if cfg!(test) {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_secs(25)
+    };
+    let backoff: &[Duration] = if cfg!(test) {
+        &[Duration::from_millis(15), Duration::from_millis(30)]
+    } else {
+        &[Duration::from_millis(800), Duration::from_millis(1600)]
+    };
+    let mut last_err = String::new();
+    for attempt in 1..=MAX_ATTEMPTS {
+        match run_agy_models_probe(agy_bin, &["--output-format", "json", "models"], timeout) {
+            Ok(models) => return Ok(models),
+            Err(ModelsProbeError::Transient(msg)) if attempt < MAX_ATTEMPTS => {
+                last_err = msg;
+                thread::sleep(
+                    backoff
+                        .get(attempt - 1)
+                        .copied()
+                        .unwrap_or(Duration::from_secs(1)),
+                );
+            }
+            Err(ModelsProbeError::Transient(msg)) | Err(ModelsProbeError::Permanent(msg)) => {
+                last_err = msg;
+                break;
+            }
+        }
+    }
+    Err(last_err)
 }
 
 #[cfg(not(test))]
+static MODELS_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+#[cfg(not(test))]
 pub fn fetch_and_cache_agy_models() -> Result<Vec<DiscoveredAgyModel>, String> {
+    if MODELS_REFRESH_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("模型列表正在后台同步中".into());
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            MODELS_REFRESH_IN_FLIGHT.store(false, Ordering::Release);
+        }
+    }
+    let _g = Guard;
     let models = fetch_agy_models_with_bin(&resolve_agy_binary())?;
     store_discovered_models_cache(&models);
     Ok(models)
@@ -1668,6 +1876,7 @@ pub fn resolve_model_slug_to_display(raw: &str) -> Option<String> {
         ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
         ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
         ("gemini-pro-orchestrator-carbon", "Orchestrator (Carbon)"),
+        ("gemini-pro-orchestrator-opus", "Orchestrator (Opus 5.5)"),
         ("gemini-pro-orchestrator-argon", "Orchestrator (Argon)"),
         ("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"), ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
         ("gemini-4-neon-medium", "Gemini 4 Neon (Medium)"), ("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
