@@ -37,8 +37,8 @@
 ```text
 请帮我安装并配置 https://github.com/lopree/C3Cli 这个项目：
 1. 先把它 git clone 到 ~/C3Cli（或我常用的代码目录），第一时间完整阅读仓库里的 AGENT_HANDOFF.md；
-2. 严格按照 AGENT_HANDOFF.md 里的步骤，先检查我的系统环境、agy 登录状态、Rust 版本、图形窗口依赖和推荐字体；
-3. 自动帮我补齐缺少的依赖和「霞鹜文楷等宽 (LXGW WenKai Mono)」字体，然后执行编译安装和自检测试；
+2. 严格按照 AGENT_HANDOFF.md 里的步骤，先检查我的系统环境、agy 登录状态、Rust 版本和图形窗口依赖；
+3. 自动帮我补齐缺少的依赖（默认直接使用系统等宽字体，可选安装「霞鹜文楷等宽 (LXGW WenKai Mono)」），然后执行编译安装和自检测试；
 4. 全部完成后，用简单好懂的话告诉我怎么启动、怎么开始第一次使用。
 ```
 
@@ -47,8 +47,8 @@
 ```text
 Please install and set up https://github.com/lopree/C3Cli for me:
 1. Clone the repository locally and read AGENT_HANDOFF.md first.
-2. Follow AGENT_HANDOFF.md step by step: check my OS environment, agy CLI login, Rust toolchain, GUI shell dependencies, and recommended font.
-3. Install any missing dependencies and the "LXGW WenKai Mono" font, build and install C3Cli, and run all verification smoke tests.
+2. Follow AGENT_HANDOFF.md step by step: check my OS environment, agy CLI login, Rust toolchain, and GUI shell dependencies.
+3. Install any missing dependencies (C3Cli defaults to the system monospace font; "LXGW WenKai Mono" is optional), build and install C3Cli, and run all verification smoke tests.
 4. When finished, explain in plain language how I can launch and use it.
 ```
 
@@ -116,7 +116,9 @@ Please install and set up https://github.com/lopree/C3Cli for me:
 
 *(如果还没装 Rust 编译工具，执行这一行安装：`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && source "$HOME/.cargo/env"`)*
 
-### 第 2 步：安装推荐字体「霞鹜文楷等宽」（强烈推荐，排版最对齐）
+### 第 2 步：（可选）安装推荐字体「霞鹜文楷等宽」
+
+> **开箱默认直接使用你的系统等宽字体**，无需安装任何字体即可直接跳到第 3 步；若希望额外体验 `LXGW WenKai Mono` 中英文混排，可执行下方命令安装后在「设置 → 字体设置」中切换：
 
 ```bash
 mkdir -p ~/.local/share/fonts && \
@@ -124,7 +126,6 @@ curl -fL "https://github.com/lxgw/LxgwWenKai/releases/latest/download/LXGWWenKai
   -o ~/.local/share/fonts/LXGWWenKaiMono_Regular.ttf && \
 fc-cache -fv
 ```
-*(若 GitHub 下载较慢，也可以跳过此步先编译运行，界面会自动使用系统等宽字体)*
 
 ### 第 3 步：下载并一键编译安装
 

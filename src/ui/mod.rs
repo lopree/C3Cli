@@ -23,7 +23,7 @@ use crate::sessions::{
     format_cny_100_amount, format_foreign_100_to_cny, format_token_cn, format_token_speed,
     month_calendar_grid, now_local_gregorian_and_lunar, today_local_ymd_str,
 };
-use crate::theme::{FONT_OPTIONS, FONT_SIZE_OPTIONS, Theme, ThemePreset};
+use crate::theme::{FONT_SIZE_OPTIONS, Theme, ThemePreset};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -1227,15 +1227,19 @@ mod tests {
         rig.draw();
         let txt = rig.text();
         assert!(txt.contains(" \u{F013} ") && !txt.contains("[ \u{F013} ]"));
-        assert!(txt.contains("霞鹜文楷等宽") && txt.contains("9pt") && txt.contains("14pt"));
+        assert!(txt.contains("系统默认") && txt.contains("9pt") && txt.contains("14pt"));
         for gone in [
             "LXGW WenKai Mono",
+            "霞鹜文楷等宽",
             "文泉驿",
             "系统默认推荐",
             "╭──────╮",
             "╰──────╯",
         ] {
-            assert!(!txt.contains(gone));
+            assert!(
+                !txt.contains(gone),
+                "unexpected '{gone}' in default font tab"
+            );
         }
         let reg = &rig.app.hits.registry;
         assert!(
@@ -1267,25 +1271,86 @@ mod tests {
         rig.draw();
         let theme_txt = rig.text();
         for present in [
-            "Claude 经典暗曜",
-            "传统色 · 德化白瓷",
-            "传统色 · 杏粉莓红",
-            "传统色 · 汝窑天青",
-            "传统色 · 护眼宣纸",
-            "古籍 · 做旧宣纸",
+            "经典暗曜",
+            "德化白瓷",
+            "暖棕深咖",
+            "杏粉莓红",
+            "汝窑天青",
+            "纯黑极夜",
+            "护眼宣纸",
+            "做旧宣纸",
+            "✓ 德化白瓷",
+            "Aa  文",
+            "━━ ━━ ━━",
+            "方向键或点击切换",
         ] {
-            assert!(theme_txt.contains(present));
+            assert!(
+                theme_txt.contains(present),
+                "missing '{present}' in theme grid"
+            );
         }
-        for gone in ["#F3E7CC", "#E7CEC3", "色板联动预览", "Aa ", "温润护眼"] {
-            assert!(!theme_txt.contains(gone));
+        for gone in [
+            "Claude 经典暗曜",
+            "传统色 ·",
+            "古籍 ·",
+            "#F3E7CC",
+            "#E7CEC3",
+            "色板联动预览",
+            "温润护眼",
+        ] {
+            assert!(
+                !theme_txt.contains(gone),
+                "unexpected '{gone}' in theme grid"
+            );
         }
-        assert!(
-            rig.app
-                .hits
-                .registry
-                .iter()
-                .any(|e| matches!(e.action, UiHitAction::SettingsThemeRow(_)))
+        let theme_rects: Vec<(usize, Rect)> = rig
+            .app
+            .hits
+            .registry
+            .iter()
+            .filter_map(|e| match e.action {
+                UiHitAction::SettingsThemeRow(i) => Some((i, e.rect)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(theme_rects.len(), 8);
+        for (_, r) in &theme_rects {
+            assert_eq!((r.width, r.height), (18, 5));
+        }
+        // Row 0 (0..4) share y, Row 1 (4..8) share y = row0 + 6 (5 card + 1 gap), col stride = 20 (18 + 2)
+        assert_eq!(theme_rects[0].1.y, theme_rects[3].1.y);
+        assert_eq!(theme_rects[4].1.y, theme_rects[0].1.y + 6);
+        assert_eq!(theme_rects[1].1.x, theme_rects[0].1.x + 20);
+
+        // 2D grid keyboard navigation: index 1 (德化白瓷) -> Down -> 5 (纯黑极夜) -> Down clamps at 5
+        // -> Right -> 6 (护眼宣纸) -> Up -> 2 (暖棕深咖) -> Up clamps at 2 -> Left -> 1 (德化白瓷)
+        use ratatui::crossterm::event::KeyCode;
+        rig.app
+            .handle_settings_key(SettingsTab::Theme, KeyCode::Down);
+        assert_eq!(rig.app.ui_settings.theme_preset, ThemePreset::ClaudePitch);
+        rig.app
+            .handle_settings_key(SettingsTab::Theme, KeyCode::Down);
+        assert_eq!(rig.app.ui_settings.theme_preset, ThemePreset::ClaudePitch);
+        rig.app
+            .handle_settings_key(SettingsTab::Theme, KeyCode::Right);
+        assert_eq!(rig.app.ui_settings.theme_preset, ThemePreset::ClaudePaper);
+        rig.app.handle_settings_key(SettingsTab::Theme, KeyCode::Up);
+        assert_eq!(
+            rig.app.ui_settings.theme_preset,
+            ThemePreset::ClaudeEspresso
         );
+        rig.app.handle_settings_key(SettingsTab::Theme, KeyCode::Up);
+        assert_eq!(
+            rig.app.ui_settings.theme_preset,
+            ThemePreset::ClaudeEspresso
+        );
+        rig.app
+            .handle_settings_key(SettingsTab::Theme, KeyCode::Left);
+        assert_eq!(
+            rig.app.ui_settings.theme_preset,
+            ThemePreset::ClaudeParchment
+        );
+        rig.draw();
         assert_ne!(rig.buf()[(0, 0)].bg, Color::Rgb(24, 23, 22));
         rig.app.close_modal();
         rig.draw();
@@ -1326,6 +1391,82 @@ mod tests {
             rig.draw();
             assert_eq!(rig.buf()[(0, 0)].bg, expected_rgb);
         }
+    }
+
+    #[test]
+    fn settings_font_tab_deduplicates_and_hides_lxgw_and_narrow_theme_grid_uses_2x4() {
+        // 1) System mono IS LXGW WenKai Mono (installed) -> deduplicated to 1 row
+        let mut rig = MiniUiRig::sized(160, 42);
+        rig.app.font_env_override = Some(("LXGW WenKai Mono".into(), true));
+        rig.app.ui_settings.font_family = "LXGW WenKai Mono".into();
+        rig.app.open_settings_tab(SettingsTab::Font);
+        rig.draw();
+        let txt1 = rig.text();
+        assert!(txt1.contains("系统默认（LXGW WenKai Mono）"));
+        assert!(!txt1.contains("霞鹜文楷等宽"));
+        assert_eq!(rig.app.font_option_index(), 0);
+        assert_eq!(
+            rig.app
+                .hits
+                .registry
+                .iter()
+                .filter(|e| matches!(e.action, UiHitAction::SettingsFontRow(_)))
+                .count(),
+            1
+        );
+
+        // 2) System mono is NOT LXGW, and LXGW IS installed -> 2 rows
+        rig.app.font_env_override = Some(("JetBrains Mono".into(), true));
+        rig.app.ui_settings.font_family = "system".into();
+        rig.app.open_settings_tab(SettingsTab::Font);
+        rig.draw();
+        let txt2 = rig.text();
+        assert!(txt2.contains("系统默认（JetBrains Mono）"));
+        assert!(txt2.contains("霞鹜文楷等宽"));
+        assert_eq!(
+            rig.app
+                .hits
+                .registry
+                .iter()
+                .filter(|e| matches!(e.action, UiHitAction::SettingsFontRow(_)))
+                .count(),
+            2
+        );
+        rig.app.select_font_index(1);
+        assert_eq!(rig.app.ui_settings.font_family, "LXGW WenKai Mono");
+        assert_eq!(rig.app.font_option_index(), 1);
+        rig.app.select_font_index(0);
+        assert_eq!(rig.app.ui_settings.font_family, "system");
+        assert_eq!(rig.app.font_option_index(), 0);
+
+        // 3) LXGW NOT installed -> automatically hidden (1 row), legacy saved LXGW folds to index 0
+        rig.app.font_env_override = Some(("DejaVu Sans Mono".into(), false));
+        rig.app.ui_settings.font_family = "LXGW WenKai Mono".into();
+        rig.app.open_settings_tab(SettingsTab::Font);
+        rig.draw();
+        let txt3 = rig.text();
+        assert!(txt3.contains("系统默认（DejaVu Sans Mono）"));
+        assert!(!txt3.contains("霞鹜文楷等宽"));
+        assert_eq!(rig.app.font_option_index(), 0);
+
+        // 4) Narrow terminal (width 56 -> body.width < 60) degrades Theme grid to 2 columns
+        let mut narrow = MiniUiRig::sized(56, 36);
+        narrow.app.open_settings_tab(SettingsTab::Theme);
+        narrow.draw();
+        let rects: Vec<(usize, Rect)> = narrow
+            .app
+            .hits
+            .registry
+            .iter()
+            .filter_map(|e| match e.action {
+                UiHitAction::SettingsThemeRow(i) => Some((i, e.rect)),
+                _ => None,
+            })
+            .collect();
+        assert!(rects.len() >= 4);
+        assert_eq!(rects[0].1.y, rects[1].1.y);
+        assert_eq!(rects[2].1.x, rects[0].1.x);
+        assert_eq!(rects[2].1.y, rects[0].1.y + 6);
     }
 
     #[test]

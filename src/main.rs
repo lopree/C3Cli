@@ -178,7 +178,7 @@ fn spawn_in_terminal(original_args: &[String], window_borderless: bool) -> io::R
     let cfg = sessions::UI_SETTINGS_STORE.load();
     let theme = cfg.theme_preset.theme();
     let ff = &cfg.font_family;
-    let opts = [
+    let mut opts = vec![
         format!(
             "window.decorations=\"{}\"",
             if window_borderless { "None" } else { "Full" }
@@ -193,12 +193,16 @@ fn spawn_in_terminal(original_args: &[String], window_borderless: bool) -> io::R
         format!("colors.primary.foreground=\"{}\"", theme.fg_hex()),
         "cursor.style={shape=\"Underline\",blinking=\"Off\"}".into(),
         "cursor.thickness=0.22".into(),
-        format!("font.normal={{family=\"{ff}\"}}"),
-        format!("font.bold={{family=\"{ff}\"}}"),
-        format!("font.italic={{family=\"{ff}\"}}"),
-        format!("font.bold_italic={{family=\"{ff}\"}}"),
-        format!("font.size={}.0", cfg.font_size),
     ];
+    if !crate::theme::is_system_font_family(ff) {
+        opts.extend([
+            format!("font.normal={{family=\"{ff}\"}}"),
+            format!("font.bold={{family=\"{ff}\"}}"),
+            format!("font.italic={{family=\"{ff}\"}}"),
+            format!("font.bold_italic={{family=\"{ff}\"}}"),
+        ]);
+    }
+    opts.push(format!("font.size={}.0", cfg.font_size));
     let mut alac = Command::new("alacritty");
     alac.args([
         "--class",

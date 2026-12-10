@@ -10,7 +10,7 @@
 - `src/ui/`：三栏布局渲染与磨砂弹窗层（`mod.rs`、`sidebar.rs`、`chat.rs` 视口虚拟化、`inspector.rs`、`modals.rs`、`aged_paper.rs` LUT 宣纸纹理）。
 - `src/text/`：Extended Grapheme Cluster 安全的宽字符导航、截断与对齐工具。
 - `src/markdown.rs`：CommonMark/GFM + CJK 友好排版与纯文本提取。
-- `src/theme.rs`：主题配色与字体配置（仅保留 `霞鹜文楷等宽` / `LXGW WenKai Mono`）。
+- `src/theme.rs`：8 套纯名主题配色（4×2 色块网格）与字体配置（默认跟随系统等宽字体 `"system"`，本机已安装且与系统字体不重复时可选 `霞鹜文楷等宽` / `LXGW WenKai Mono`）。
 - `src/avatars.rs`：半块像素头像（`▀▄█`）渲染。
 - `src/macos_shell.py`：Wayland GTK3/VTE 无边框圆角宿主壳与 Unix Socket IPC 弹窗圆角底板（同步发布至 `~/.gemini/antigravity-cli/ratatui_macos_shell.py`）。
 - `publish.sh`：编译 release 并安装到 `~/.local/share/ratatui-anticli/ratatui-anticli`（入口 `~/.local/bin/antigravity`）。
@@ -38,12 +38,18 @@
 
 ## 4. 关键技术约束与避坑铁律（4 项核心红线已由自动化 Lint 单测与 CI 强制门禁）
 1. **底层协议**（`lint_agy_protocol_invariants` 强制校验）：严禁使用 `agy acp`；主对话走常驻 `agy --input-format stream-json --output-format stream-json` 进程池，`/btw` 走隔离只读 `--dangerously-skip-permissions --mode plan -p=<prompt>`（`-p=` 必须紧贴参数值；必须传 `--dangerously-skip-permissions` 避免无头模式工具审批触发 `soft-denying` 中止，且不得与 `--disable-slash-commands` 混用以免 `--mode plan` 失效）并在结束后清理临时会话。
-2. **字体与宽字符防重叠**（`lint_no_unpadded_ambiguous_glyphs_in_brackets` 强制校验）：全局字体固定 `LXGW WenKai Mono`（`/usr/local/share/fonts/l/LXGWWenKaiMono_Regular.ttf`）。凡是字形宽度为 `1000/1000 em` 的东亚歧义宽度符号（如 `□`、`⧉`、`⇄`、`↗`、`▼`、`▶`），放入中括号时**必须在符号后补一个空格**（如 `[□ ]`、`[⧉ ]`、`[⇄ ]`），否则会与右侧 `]` 重叠；新增图标前务必先用 `fontTools` 核查字形覆盖与 `adv`/`xMax`。
+2. **字体与宽字符防重叠**（`lint_no_unpadded_ambiguous_glyphs_in_brackets` 强制校验）：开箱默认跟随系统等宽字体（`"system"`，按 KDE `kdeglobals` → GNOME `gsettings` → `fc-match monospace` → `"monospace"` 顺序解析并缓存，Rust `RuntimePort` 与 `macos_shell.py` 同源），并将 `LXGW WenKai Mono` 作为可选推荐字体（已安装且非系统默认时自动显示，否则自动去重/隐藏）。凡是字形宽度为 `1000/1000 em` 的东亚歧义宽度符号（如 `□`、`⧉`、`⇄`、`↗`、`▼`、`▶`），放入中括号时**必须在符号后补一个空格**（如 `[□ ]`、`[⧉ ]`、`[⇄ ]`），否则会与右侧 `]` 重叠；新增图标前务必先用 `fontTools` 核查字形覆盖与 `adv`/`xMax`。
 3. **原子写入与文案不变量**（`lint_no_raw_non_atomic_fs_write_in_prod` / `lint_ui_copy_invariants_across_views` 强制校验）：所有生产落盘统一使用 `atomic_write_bytes` / `save_json_atomic`；`汇率` 页严禁中文字符，状态栏严禁大写 `"Token"`。
 4. **单测必须 100% Hermetic**（`RuntimePort` 编译期隔离 + `lint_no_persist_bool_threading_in_state` 强制校验）：测试统一通过 `App::new_hermetic()`（绑定零副作用 `HermeticRuntime`）与 `std::env::temp_dir()` 运行，在 `src/state/` 中禁止 `persist: bool` / `live_backend` 穿透，严禁读写用户真实的 `~/.gemini/antigravity-cli/` 配置或拉起真实 `agy`/外部进程。
 5. **内部临时工作区过滤**：已彻底移除 `progress-companion` 后台模型调用，执行步骤完全基于本地只读解析 `transcript.jsonl`；侧边栏仍保留对 `ratatui-anticli-companion` 与 `ratatui-anticli-btw` 工作区的过滤，避免污染左侧会话树。
 
-## 5. 每次改动后的标准验证与发布命令
+## 5. AI 高效编码与编译规则
+1. **极简注释**：默认不写任何代码注释与文档注释；仅当存在反直觉的底层避坑/协议约束时，允许写不超过 1 行的原因说明（Why，不写 What）。
+2. **精简回复**：面向用户汇报时禁止贴大段实现代码，仅简述改动效果、涉及文件及验证结果。
+3. **分阶段编译**：修改过程中优先用 `cargo check` 和定向 `cargo test <关键词>` 快速验证；严禁在调试中途反复执行 `cargo build --release` 或 `./publish.sh`，待所有改动完成并全量测试通过后再统一执行发布构建。
+4. **克制改动**：严格限定在当前需求范围内修改，不顺手重构无关代码；同一文件多处修改尽量单次合并完成。
+
+## 6. 每次改动后的标准验证与发布命令
 改动完成后一次性执行全套检查并发布正式版：
 ```bash
 cargo fmt --all -- --check && cargo test && cargo clippy --all-targets -- -D warnings && python3 src/macos_shell.py --self-test && ./publish.sh && ~/.local/bin/antigravity --smoke-test

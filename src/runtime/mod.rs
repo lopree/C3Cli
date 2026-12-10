@@ -435,12 +435,55 @@ mod tests {
         let base = temp_test_dir("rt");
         let path = base.join("ui_settings.json");
 
-        // Defaults match global rules (ClaudeDark + LXGW WenKai Mono + 10pt + tips enabled)
+        // Defaults match system monospace sentinel (ClaudeDark + "system" + 10pt + tips enabled)
         let def = UI_SETTINGS_STORE.read_from_path(&path);
         assert_eq!(def.theme_preset, crate::theme::ThemePreset::ClaudeDark);
-        assert_eq!(def.font_family, "LXGW WenKai Mono");
+        assert_eq!(def.font_family, "system");
         assert_eq!(def.font_size, 10);
         assert!(def.show_help_tips);
+
+        // Blank / "system" / "monospace" normalize to "system"; explicit LXGW stays intact
+        for raw_f in ["", "   ", "system", "SYSTEM", "monospace", "MonoSpace"] {
+            assert_eq!(
+                UiSettings {
+                    font_family: raw_f.into(),
+                    ..UiSettings::default()
+                }
+                .normalized()
+                .font_family,
+                "system"
+            );
+        }
+        assert_eq!(
+            UiSettings {
+                font_family: "LXGW WenKai Mono".into(),
+                ..UiSettings::default()
+            }
+            .normalized()
+            .font_family,
+            "LXGW WenKai Mono"
+        );
+
+        // Pure system monospace font parsers (KDE / GNOME / fc-list)
+        assert_eq!(
+            parse_kdeglobals_fixed_font(
+                "[Other]\nfixed=Wrong,10\n[General]\nfixed=JetBrains Mono,10,-1,5,400,0,0,0,0,0\n"
+            )
+            .as_deref(),
+            Some("JetBrains Mono")
+        );
+        assert_eq!(
+            parse_gsettings_monospace_font("'Ubuntu Mono 11'\n").as_deref(),
+            Some("Ubuntu Mono")
+        );
+        assert!(parse_fc_list_has_family(
+            "DejaVu Sans Mono\nLXGW WenKai Mono,霞鹜文楷等宽\n",
+            "LXGW WenKai Mono"
+        ));
+        assert!(!parse_fc_list_has_family(
+            "DejaVu Sans Mono\nNoto Sans Mono\n",
+            "LXGW WenKai Mono"
+        ));
 
         let custom = UiSettings {
             theme_preset: crate::theme::ThemePreset::ClaudeParchment,

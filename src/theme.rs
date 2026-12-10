@@ -1,6 +1,9 @@
 use ratatui::style::{Color, Modifier, Style};
 
 pub const FONT_SIZE_OPTIONS: &[u16] = &[9, 10, 11, 12, 13, 14];
+pub const SYSTEM_FONT_FAMILY: &str = "system";
+pub const LXGW_FONT_FAMILY: &str = "LXGW WenKai Mono";
+pub const LXGW_FONT_LABEL: &str = "霞鹜文楷等宽";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FontOption {
@@ -8,10 +11,65 @@ pub struct FontOption {
     pub label: &'static str,
 }
 
-pub const FONT_OPTIONS: &[FontOption] = &[FontOption {
-    family: "LXGW WenKai Mono",
-    label: "霞鹜文楷等宽",
-}];
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedFontOption {
+    pub family: String,
+    pub label: String,
+}
+
+pub const FONT_OPTIONS: &[FontOption] = &[
+    FontOption {
+        family: SYSTEM_FONT_FAMILY,
+        label: "系统默认",
+    },
+    FontOption {
+        family: LXGW_FONT_FAMILY,
+        label: LXGW_FONT_LABEL,
+    },
+];
+
+pub fn is_system_font_family(family: &str) -> bool {
+    let t = family.trim();
+    t.is_empty()
+        || t.eq_ignore_ascii_case(SYSTEM_FONT_FAMILY)
+        || t.eq_ignore_ascii_case("monospace")
+}
+
+pub fn normalize_font_family(family: &str) -> String {
+    if is_system_font_family(family) {
+        SYSTEM_FONT_FAMILY.to_string()
+    } else {
+        family.trim().to_string()
+    }
+}
+
+pub fn build_dynamic_font_options(
+    system_mono_family: &str,
+    has_lxgw: bool,
+) -> Vec<ResolvedFontOption> {
+    let sys_clean = system_mono_family.trim();
+    let sys_is_known = !sys_clean.is_empty()
+        && !sys_clean.eq_ignore_ascii_case(SYSTEM_FONT_FAMILY)
+        && !sys_clean.eq_ignore_ascii_case("monospace");
+    let sys_opt = FONT_OPTIONS[0];
+    let lxgw_opt = FONT_OPTIONS[1];
+    let sys_label = if sys_is_known {
+        format!("{}（{sys_clean}）", sys_opt.label)
+    } else {
+        sys_opt.label.to_string()
+    };
+    let mut opts = vec![ResolvedFontOption {
+        family: sys_opt.family.to_string(),
+        label: sys_label,
+    }];
+    if has_lxgw && !sys_clean.eq_ignore_ascii_case(lxgw_opt.family) {
+        opts.push(ResolvedFontOption {
+            family: lxgw_opt.family.to_string(),
+            label: lxgw_opt.label.to_string(),
+        });
+    }
+    opts
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[allow(clippy::enum_variant_names)]
@@ -44,14 +102,14 @@ const fn pal(c: [(u8, u8, u8); 16], scrim_rgb: (u8, u8, u8), scrim_fg_rgb: (u8, 
 
 #[rustfmt::skip]
 const PRESET_META: &[(ThemePreset, &str, &str)] = &[
-    (ThemePreset::ClaudeDark, "claude-dark", "Claude 经典暗曜"),
-    (ThemePreset::ClaudeParchment, "claude-parchment", "传统色 · 德化白瓷"),
-    (ThemePreset::ClaudeEspresso, "claude-espresso", "Claude 暖棕深咖"),
-    (ThemePreset::ClaudeSand, "claude-sand", "传统色 · 杏粉莓红"),
-    (ThemePreset::ClaudeMidnight, "claude-midnight", "传统色 · 汝窑天青"),
-    (ThemePreset::ClaudePitch, "claude-pitch", "Claude 纯黑极夜"),
-    (ThemePreset::ClaudePaper, "claude-paper", "传统色 · 护眼宣纸"),
-    (ThemePreset::AgedParchment, "aged-parchment", "古籍 · 做旧宣纸"),
+    (ThemePreset::ClaudeDark, "claude-dark", "经典暗曜"),
+    (ThemePreset::ClaudeParchment, "claude-parchment", "德化白瓷"),
+    (ThemePreset::ClaudeEspresso, "claude-espresso", "暖棕深咖"),
+    (ThemePreset::ClaudeSand, "claude-sand", "杏粉莓红"),
+    (ThemePreset::ClaudeMidnight, "claude-midnight", "汝窑天青"),
+    (ThemePreset::ClaudePitch, "claude-pitch", "纯黑极夜"),
+    (ThemePreset::ClaudePaper, "claude-paper", "护眼宣纸"),
+    (ThemePreset::AgedParchment, "aged-parchment", "做旧宣纸"),
 ];
 
 impl ThemePreset {

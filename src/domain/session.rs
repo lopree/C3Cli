@@ -294,7 +294,7 @@ impl Default for UiSettings {
     fn default() -> Self {
         Self {
             theme_preset: crate::theme::ThemePreset::ClaudeDark,
-            font_family: "LXGW WenKai Mono".to_string(),
+            font_family: crate::theme::SYSTEM_FONT_FAMILY.to_string(),
             font_size: 10,
             show_help_tips: true,
         }
@@ -303,12 +303,7 @@ impl Default for UiSettings {
 
 impl UiSettings {
     pub fn normalized(mut self) -> Self {
-        let t = self.font_family.trim();
-        self.font_family = if t.is_empty() {
-            "LXGW WenKai Mono".to_string()
-        } else {
-            t.to_string()
-        };
+        self.font_family = crate::theme::normalize_font_family(&self.font_family);
         self.font_size = self.font_size.clamp(8, 20);
         self
     }

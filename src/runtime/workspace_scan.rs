@@ -1220,3 +1220,106 @@ pub fn discover_categorized_skills(workspace_dir: &str) -> Vec<CategorizedSkillE
         &locks,
     )
 }
+
+/// Parses `[General]` `fixed=<Family>,...` from KDE `~/.config/kdeglobals`.
+pub fn parse_kdeglobals_fixed_font(content: &str) -> Option<String> {
+    let mut in_general = false;
+    for line in content.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+            continue;
+        }
+        if t.starts_with('[') && t.ends_with(']') {
+            in_general = t.eq_ignore_ascii_case("[General]");
+            continue;
+        }
+        if in_general
+            && let Some((k, v)) = t.split_once('=')
+            && k.trim().eq_ignore_ascii_case("fixed")
+        {
+            let fam = v
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches(|c| c == '\'' || c == '"');
+            if !fam.is_empty() {
+                return Some(fam.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Parses `gsettings get org.gnome.desktop.interface monospace-font-name` output
+/// (e.g. `'Ubuntu Mono 11'` -> `"Ubuntu Mono"`).
+pub fn parse_gsettings_monospace_font(raw: &str) -> Option<String> {
+    let cleaned = raw.trim().trim_matches(|c| c == '\'' || c == '"').trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<&str> = cleaned.split_whitespace().collect();
+    if parts.len() >= 2
+        && let Some(last) = parts.last()
+        && last.parse::<f32>().is_ok()
+    {
+        parts.pop();
+    }
+    let fam = parts.join(" ");
+    (!fam.is_empty()).then_some(fam)
+}
+
+/// Checks whether `fc-list : family` stdout contains `target_family` (case-insensitive).
+pub fn parse_fc_list_has_family(output: &str, target_family: &str) -> bool {
+    let target = target_family.trim();
+    if target.is_empty() {
+        return false;
+    }
+    output.lines().any(|line| {
+        line.split(',')
+            .any(|token| token.trim().eq_ignore_ascii_case(target))
+    })
+}
+
+#[cfg(not(test))]
+fn run_font_probe_cmd(program: &str, args: &[&str]) -> Option<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    let out = run_command_output_with_timeout(&mut cmd, Duration::from_secs(2)).ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(not(test))]
+pub(crate) fn cached_system_font_env() -> &'static (String, bool) {
+    static FONT_ENV: std::sync::OnceLock<(String, bool)> = std::sync::OnceLock::new();
+    FONT_ENV.get_or_init(|| {
+        let kde_font = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(".config/kdeglobals"))
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|s| parse_kdeglobals_fixed_font(&s));
+        let sys_mono = kde_font
+            .or_else(|| {
+                run_font_probe_cmd(
+                    "gsettings",
+                    &["get", "org.gnome.desktop.interface", "monospace-font-name"],
+                )
+                .and_then(|s| parse_gsettings_monospace_font(&s))
+            })
+            .or_else(|| {
+                run_font_probe_cmd("fc-match", &["-f", "%{family[0]}\n", "monospace"]).and_then(
+                    |s| {
+                        s.lines()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty())
+                            .map(str::to_owned)
+                    },
+                )
+            })
+            .unwrap_or_else(|| "monospace".to_string());
+        let has_lxgw = run_font_probe_cmd("fc-list", &[":", "family"])
+            .is_some_and(|out| parse_fc_list_has_family(&out, crate::theme::LXGW_FONT_FAMILY));
+        (sys_mono, has_lxgw)
+    })
+}

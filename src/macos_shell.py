@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import tempfile
 
@@ -31,8 +32,113 @@ SUPER_EXP = 4.5
 BG_HEX = "#181716"
 FG_HEX = "#F0EBE1"
 BG_RGB = (24 / 255.0, 23 / 255.0, 22 / 255.0)
-DEFAULT_FONT_FAMILY = "LXGW WenKai Mono"
+SYSTEM_FONT_FAMILY = "system"
+DEFAULT_FONT_FAMILY = SYSTEM_FONT_FAMILY
 DEFAULT_FONT_SIZE = 10
+
+_SYSTEM_MONO_CACHE: str | None = None
+
+
+def parse_kdeglobals_fixed_font(content: str) -> str | None:
+    in_general = False
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_general = line.lower() == "[general]"
+            continue
+        if in_general and "=" in line:
+            k, v = line.split("=", 1)
+            if k.strip().lower() == "fixed":
+                fam = v.split(",", 1)[0].strip().strip("'\"")
+                if fam:
+                    return fam
+    return None
+
+
+def parse_gsettings_monospace_font(raw: str) -> str | None:
+    cleaned = raw.strip().strip("'\"").strip()
+    if not cleaned:
+        return None
+    parts = cleaned.split()
+    if len(parts) >= 2:
+        try:
+            float(parts[-1])
+            parts.pop()
+        except ValueError:
+            pass
+    fam = " ".join(parts).strip()
+    return fam or None
+
+
+def detect_system_mono_font() -> str:
+    global _SYSTEM_MONO_CACHE
+    if _SYSTEM_MONO_CACHE is not None:
+        return _SYSTEM_MONO_CACHE
+
+    # 1. KDE ~/.config/kdeglobals [General] fixed=
+    try:
+        kde_path = Path.home() / ".config" / "kdeglobals"
+        if kde_path.is_file():
+            fam = parse_kdeglobals_fixed_font(kde_path.read_text(encoding="utf-8", errors="replace"))
+            if fam:
+                _SYSTEM_MONO_CACHE = fam
+                return fam
+    except Exception:
+        pass
+
+    # 2. GNOME gsettings monospace-font-name
+    try:
+        res = subprocess.run(
+            ["gsettings", "get", "org.gnome.desktop.interface", "monospace-font-name"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if res.returncode == 0:
+            fam = parse_gsettings_monospace_font(res.stdout)
+            if fam:
+                _SYSTEM_MONO_CACHE = fam
+                return fam
+    except Exception:
+        pass
+
+    # 3. fc-match -f '%{family[0]}\n' monospace
+    try:
+        res = subprocess.run(
+            ["fc-match", "-f", "%{family[0]}\n", "monospace"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                fam = line.strip()
+                if fam:
+                    _SYSTEM_MONO_CACHE = fam
+                    return fam
+    except Exception:
+        pass
+
+    _SYSTEM_MONO_CACHE = "monospace"
+    return _SYSTEM_MONO_CACHE
+
+
+def normalize_font_family(font: str) -> str:
+    t = (font or "").strip()
+    if not t or t.lower() in (SYSTEM_FONT_FAMILY, "monospace"):
+        return SYSTEM_FONT_FAMILY
+    return t
+
+
+def resolve_effective_font_family(font: str) -> str:
+    norm = normalize_font_family(font)
+    if norm == SYSTEM_FONT_FAMILY:
+        return detect_system_mono_font()
+    return norm
 
 
 def ui_settings_path() -> Path:
@@ -87,8 +193,7 @@ def load_ui_settings_dict() -> dict:
     if isinstance(raw.get("is_light"), bool):
         cfg["is_light"] = raw["is_light"]
     font = str(raw.get("font_family") or "").strip()
-    if font:
-        cfg["font_family"] = font
+    cfg["font_family"] = normalize_font_family(font)
     sz = raw.get("font_size")
     if isinstance(sz, (int, float)) and 8 <= int(sz) <= 20:
         cfg["font_size"] = int(sz)
@@ -413,7 +518,7 @@ def build_window(
         "fg_hex": cfg["fg_hex"],
         "bg_rgb": hex_to_rgb_unit(cfg["bg_hex"]),
         "is_light": bool(cfg.get("is_light", False)),
-        "font_family": str(cfg.get("font_family") or DEFAULT_FONT_FAMILY),
+        "font_family": normalize_font_family(str(cfg.get("font_family") or DEFAULT_FONT_FAMILY)),
         "font_size": int(cfg.get("font_size") or DEFAULT_FONT_SIZE),
     }
 
@@ -479,10 +584,9 @@ def build_window(
     )
 
     vte = Vte.Terminal()
+    eff_font = resolve_effective_font_family(ui_state["font_family"])
     vte.set_font(
-        Pango.FontDescription.from_string(
-            f"{ui_state['font_family']} {ui_state['font_size']}"
-        )
+        Pango.FontDescription.from_string(f"{eff_font} {ui_state['font_size']}")
     )
     vte.set_bold_is_bright(False)
     vte.set_audible_bell(False)
@@ -517,14 +621,15 @@ def build_window(
         new_bg = str(new_cfg.get("bg_hex") or BG_HEX)
         new_fg = str(new_cfg.get("fg_hex") or FG_HEX)
         new_light = bool(new_cfg.get("is_light", False))
-        new_fam = str(new_cfg.get("font_family") or DEFAULT_FONT_FAMILY)
+        new_fam = normalize_font_family(str(new_cfg.get("font_family") or DEFAULT_FONT_FAMILY))
         new_size = int(new_cfg.get("font_size") or DEFAULT_FONT_SIZE)
 
         changed = False
         if (new_fam, new_size) != (ui_state["font_family"], ui_state["font_size"]):
             ui_state["font_family"] = new_fam
             ui_state["font_size"] = new_size
-            vte.set_font(Pango.FontDescription.from_string(f"{new_fam} {new_size}"))
+            eff_fam = resolve_effective_font_family(new_fam)
+            vte.set_font(Pango.FontDescription.from_string(f"{eff_fam} {new_size}"))
             changed = True
         if (new_bg, new_fg, new_light, new_theme) != (
             ui_state["bg_hex"],
@@ -1012,13 +1117,21 @@ def run_self_test() -> int:
     top_edge_rgb = (w_data[top_idx + 2], w_data[top_idx + 1], w_data[top_idx], w_data[top_idx + 3])
     assert max(top_edge_rgb[:3]) < 40, f"expected dark top edge on full win draw, got {top_edge_rgb}"
 
-    # 7. Verify Traditional Dehua Porcelain Light Mode (#F3E7CC) live switch updates squircle canvas + rim cleanly
+    # 7. Verify system monospace font parsers & Dehua Porcelain Light Mode (#F3E7CC) live switch
+    assert parse_kdeglobals_fixed_font("[General]\nfixed=JetBrains Mono,10,-1,5,400,0,0,0,0,0\n") == "JetBrains Mono"
+    assert parse_gsettings_monospace_font("'Ubuntu Mono 11'\n") == "Ubuntu Mono"
+    assert normalize_font_family("") == SYSTEM_FONT_FAMILY
+    assert normalize_font_family("monospace") == SYSTEM_FONT_FAMILY
+    assert normalize_font_family("SYSTEM") == SYSTEM_FONT_FAMILY
+    assert resolve_effective_font_family("system") == detect_system_mono_font()
+    assert resolve_effective_font_family("LXGW WenKai Mono") == "LXGW WenKai Mono"
+
     win._apply_ui_settings(  # type: ignore[attr-defined]
         {
             "bg_hex": "#F3E7CC",
             "fg_hex": "#242426",
             "is_light": True,
-            "font_family": "LXGW WenKai Mono",
+            "font_family": "system",
             "font_size": 11,
         }
     )

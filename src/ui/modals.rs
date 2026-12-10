@@ -1307,9 +1307,10 @@ fn render_settings_modal(frame: &mut Frame, app: &mut App, full: Rect) {
     let summary = match tab {
         SettingsTab::Font => {
             render_settings_font_tab(frame, app, mf.body, font_cursor);
-            let lbl = FONT_OPTIONS
+            let opts = app.resolved_font_options();
+            let lbl = opts
                 .get(app.font_option_index())
-                .map_or("霞鹜文楷等宽", |o| o.label);
+                .map_or("系统默认", |o| o.label.as_str());
             format!(
                 "当前：{lbl} · {}pt · ←/→ 或拖动滑块调字号",
                 app.ui_settings.font_size
@@ -1318,7 +1319,7 @@ fn render_settings_modal(frame: &mut Frame, app: &mut App, full: Rect) {
         SettingsTab::Theme => {
             render_settings_theme_tab(frame, app, mf.body, theme_cursor);
             format!(
-                "当前：{} · ↑/↓ 或点击切换",
+                "当前：{} · 方向键或点击切换",
                 app.ui_settings.theme_preset.name()
             )
         }
@@ -1409,18 +1410,20 @@ fn render_settings_font_tab(frame: &mut Frame, app: &mut App, body: Rect, font_c
         return;
     }
     let (t, bg) = (app.theme, app.theme.bg_panel);
+    let opts = app.resolved_font_options();
     let act_i = app.font_option_index();
+    let clamped_cursor = font_cursor.min(opts.len().saturating_sub(1));
     let mut lines = Vec::with_capacity(body.height as usize);
-    for (i, opt) in FONT_OPTIONS.iter().enumerate() {
+    for (i, opt) in opts.iter().enumerate() {
         if lines.len() >= body.height as usize {
             break;
         }
         let r = Rect::new(body.x, body.y + lines.len() as u16, body.width, 1);
         hit(app, r, UiHitAction::SettingsFontRow(i));
         lines.push(selector_row(
-            opt.label,
+            &opt.label,
             body.width as usize,
-            i == font_cursor,
+            i == clamped_cursor,
             i == act_i,
             t,
         ));
@@ -1488,37 +1491,110 @@ fn render_settings_font_tab(frame: &mut Frame, app: &mut App, body: Rect, font_c
 }
 
 fn render_settings_theme_tab(frame: &mut Frame, app: &mut App, body: Rect, theme_cursor: usize) {
-    if body.height == 0 || body.width < 12 {
+    const CARD_W: u16 = 18;
+    const CARD_H: u16 = 5;
+    const COL_GAP: u16 = 2;
+    const ROW_GAP: u16 = 1;
+
+    if body.height == 0 || body.width < 18 {
         return;
     }
-    let t = app.theme;
+    let (t, bg) = (app.theme, app.theme.bg_panel);
     let act_i = app.ui_settings.theme_preset.index();
-    let max_r = (body.height as usize).min(ThemePreset::ALL.len());
-    let start = if max_r > 0 && theme_cursor >= max_r {
-        theme_cursor + 1 - max_r
+    let count = ThemePreset::ALL.len();
+    let cols: usize = if body.width >= 60 { 4 } else { 2 };
+    let total_rows = count.div_ceil(cols);
+    let grid_w = (cols as u16) * CARD_W + (cols.saturating_sub(1) as u16) * COL_GAP;
+    let grid_h = (total_rows as u16) * CARD_H + (total_rows.saturating_sub(1) as u16) * ROW_GAP;
+    let start_x = body.x + body.width.saturating_sub(grid_w) / 2;
+
+    let row_stride = CARD_H + ROW_GAP;
+    let (vis_row_start, start_y) = if body.height >= grid_h {
+        (0usize, body.y + (body.height - grid_h) / 2)
     } else {
-        0
+        let max_vis_rows = ((body.height + ROW_GAP) / row_stride).max(1) as usize;
+        let cur_row = (theme_cursor / cols).min(total_rows.saturating_sub(1));
+        let rs = if cur_row >= max_vis_rows {
+            cur_row + 1 - max_vis_rows
+        } else {
+            0
+        };
+        (rs, body.y)
     };
-    let mut lines = Vec::with_capacity(max_r);
-    for (vi, (i, p)) in ThemePreset::ALL
-        .iter()
-        .copied()
-        .enumerate()
-        .skip(start)
-        .take(max_r)
-        .enumerate()
-    {
-        let r = Rect::new(body.x, body.y + vi as u16, body.width, 1);
-        hit(app, r, UiHitAction::SettingsThemeRow(i));
-        lines.push(selector_row(
-            p.name(),
-            body.width as usize,
-            i == theme_cursor,
-            i == act_i,
-            t,
-        ));
+
+    for (i, &preset) in ThemePreset::ALL.iter().enumerate() {
+        let row = i / cols;
+        let col = i % cols;
+        if row < vis_row_start {
+            continue;
+        }
+        let rel_row = (row - vis_row_start) as u16;
+        let cy = start_y.saturating_add(rel_row.saturating_mul(row_stride));
+        if cy >= body.bottom() {
+            continue;
+        }
+        let cx = start_x.saturating_add((col as u16).saturating_mul(CARD_W + COL_GAP));
+        if cx >= body.right() {
+            continue;
+        }
+        let vis_w = CARD_W.min(body.right().saturating_sub(cx));
+        let vis_h = CARD_H.min(body.bottom().saturating_sub(cy));
+        let card_rect = Rect::new(cx, cy, vis_w, vis_h);
+        hit(app, card_rect, UiHitAction::SettingsThemeRow(i));
+
+        let selected = i == act_i || i == theme_cursor;
+        let pt = preset.theme();
+        let border_st = if selected {
+            sty_bg_bold(t.accent_brand, bg)
+        } else {
+            sty_bg(t.border_dim, bg)
+        };
+
+        let label_text = if selected {
+            format!("✓ {}", preset.name())
+        } else {
+            preset.name().to_string()
+        };
+        let lw = label_text.width();
+        let lp = (CARD_W as usize).saturating_sub(lw) / 2;
+        let rp = (CARD_W as usize).saturating_sub(lp + lw);
+        let label_st = if selected {
+            sty_bg_bold(t.accent_brand, bg)
+        } else {
+            sty_bg(t.fg_secondary, bg)
+        };
+
+        let card_lines = vec![
+            Line::from(Span::styled("╭────────────────╮", border_st)),
+            Line::from(vec![
+                Span::styled("│", border_st),
+                pad_sp(5, pt.bg_base),
+                spb("Aa", pt.fg_bold, pt.bg_base),
+                pad_sp(2, pt.bg_base),
+                sp("文", pt.fg_secondary, pt.bg_base),
+                pad_sp(5, pt.bg_base),
+                Span::styled("│", border_st),
+            ]),
+            Line::from(vec![
+                Span::styled("│", border_st),
+                pad_sp(4, pt.bg_base),
+                sp("━━", pt.accent_brand, pt.bg_base),
+                pad_sp(1, pt.bg_base),
+                sp("━━", pt.accent_green, pt.bg_base),
+                pad_sp(1, pt.bg_base),
+                sp("━━", pt.accent_amber, pt.bg_base),
+                pad_sp(4, pt.bg_base),
+                Span::styled("│", border_st),
+            ]),
+            Line::from(Span::styled("╰────────────────╯", border_st)),
+            Line::from(vec![
+                pad_sp(lp, bg),
+                Span::styled(label_text, label_st),
+                pad_sp(rp, bg),
+            ]),
+        ];
+        frame.render_widget(Paragraph::new(card_lines), card_rect);
     }
-    frame.render_widget(Paragraph::new(lines), body);
 }
 
 fn render_settings_help_tab(frame: &mut Frame, app: &mut App, body: Rect, help_scroll: u16) {

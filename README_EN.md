@@ -35,8 +35,8 @@ Just open your favorite AI coding assistant (`agy`, Claude Code, Cursor, Codex, 
 ```text
 Please install and set up https://github.com/lopree/C3Cli for me:
 1. Clone the repository to ~/C3Cli (or my usual projects folder) and read AGENT_HANDOFF.md first.
-2. Follow AGENT_HANDOFF.md step by step: check my OS environment, agy CLI login, Rust toolchain, GUI shell dependencies, and recommended font.
-3. Install any missing dependencies and the "LXGW WenKai Mono" font, build and install C3Cli, and run all verification smoke tests.
+2. Follow AGENT_HANDOFF.md step by step: check my OS environment, agy CLI login, Rust toolchain, and GUI shell dependencies.
+3. Install any missing dependencies (C3Cli defaults to the system monospace font; "LXGW WenKai Mono" is optional), build and install C3Cli, and run all verification smoke tests.
 4. When finished, explain in plain language how I can launch and use it.
 ```
 
@@ -104,7 +104,9 @@ Pick the command for your Linux distribution:
 
 *(Don't have Rust yet? Run: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && source "$HOME/.cargo/env"`)*
 
-### Step 2: Install the Recommended Font (`LXGW WenKai Mono`)
+### Step 2 (Optional): Install the Recommended Font (`LXGW WenKai Mono`)
+
+> C3Cli **defaults to your system monospace font out of the box** — you can skip straight to Step 3. If you'd like `LXGW WenKai Mono` as an optional CJK-aligned font in **Settings → Font**, install it below:
 
 ```bash
 mkdir -p ~/.local/share/fonts && \
