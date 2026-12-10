@@ -49,8 +49,8 @@ pkg-config --modversion sqlite3 2>/dev/null || [ -f /usr/include/sqlite3.h ] && 
 echo "=== GTK3 + VTE Rounded Host Shell (Optional on Headless/macOS) ==="
 python3 -c "import gi; gi.require_version('Gtk','3.0'); gi.require_version('Vte','2.91'); from gi.repository import Gtk, Vte; print('OK: GTK3 + VTE 2.91')" 2>/dev/null || echo "MISSING_OR_HEADLESS: GTK3/VTE Python bindings"
 
-echo "=== Recommended Font ==="
-fc-list 2>/dev/null | grep -i "LXGW WenKai Mono" | head -n 2 || echo "MISSING: LXGW WenKai Mono"
+echo "=== Optional Recommended Font ==="
+fc-list 2>/dev/null | grep -i "LXGW WenKai Mono" | head -n 2 || echo "OPTIONAL_MISSING: LXGW WenKai Mono (defaults to system monospace font)"
 
 echo "=== PATH Check ==="
 case ":$PATH:" in *":$HOME/.local/bin:"*) echo "OK: ~/.local/bin in PATH" ;; *) echo "NOTE: ~/.local/bin NOT in PATH" ;; esac
@@ -106,10 +106,10 @@ case ":$PATH:" in *":$HOME/.local/bin:"*) echo "OK: ~/.local/bin in PATH" ;; *) 
   rustup update stable
   ```
 
-### 2.3 安装推荐等宽字体 `霞鹜文楷等宽 (LXGW WenKai Mono)`（无需 `sudo`）
+### 2.3 （可选）安装推荐等宽字体 `霞鹜文楷等宽 (LXGW WenKai Mono)`（无需 `sudo`）
 
-本项目的字距、表格与中英文混排针对 `LXGW WenKai Mono` 做了像素级对齐调校。若 Linux 下未检测到该字体，请直接安装到用户字体目录：
-*(No root required—install into `~/.local/share/fonts` on Linux if missing:)*
+C3Cli **开箱默认自动使用系统等宽字体**（无需额外安装即可正常运行）。如果你偏爱中文混排效果，也可以选择安装 `LXGW WenKai Mono` 到用户字体目录，安装后即可在设置 → 字体设置中自由切换（若系统等宽字体本身已是它，列表会自动去重；未安装时会自动隐藏该项）：
+*(Optional, no root required — C3Cli defaults to your system monospace font out of the box. Install `LXGW WenKai Mono` into `~/.local/share/fonts` if you want it as an additional font option:)*
 
 ```bash
 mkdir -p ~/.local/share/fonts
@@ -117,7 +117,7 @@ curl -fL --retry 3 "https://github.com/lxgw/LxgwWenKai/releases/latest/download/
   -o ~/.local/share/fonts/LXGWWenKaiMono_Regular.ttf
 fc-cache -fv ~/.local/share/fonts
 ```
-*(若因网络原因无法连接 GitHub Release，可告知用户跳过字体步骤，客户端会自动回退使用系统等宽字体，不影响功能运行。)*
+*(本步骤完全可选：若跳过或 GitHub 下载较慢，直接进入 Step 3 即可，客户端默认跟随系统等宽字体运行。)*
 
 ---
 

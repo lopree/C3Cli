@@ -14,7 +14,9 @@ use crate::state::{
     TodoMenuAction, TopConfigItem, compute_skill_repo_groups, expand_home_tilde,
     launch_file_manager_detached, scrollbar_ratio_offset, step_u,
 };
-use crate::theme::{FONT_OPTIONS, FONT_SIZE_OPTIONS, ThemePreset};
+use crate::theme::{
+    FONT_SIZE_OPTIONS, ResolvedFontOption, ThemePreset, build_dynamic_font_options,
+};
 use ratatui::layout::Rect;
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -523,9 +525,20 @@ impl App {
         }
     }
 
+    pub fn resolved_font_options(&self) -> Vec<ResolvedFontOption> {
+        #[cfg(test)]
+        if let Some((sys, has_lxgw)) = &self.font_env_override {
+            return build_dynamic_font_options(sys, *has_lxgw);
+        }
+        build_dynamic_font_options(
+            &self.runtime.system_mono_font(),
+            self.runtime.has_lxgw_font(),
+        )
+    }
+
     pub fn font_option_index(&self) -> usize {
-        FONT_OPTIONS
-            .iter()
+        let opts = self.resolved_font_options();
+        opts.iter()
             .position(|o| o.family.eq_ignore_ascii_case(&self.ui_settings.font_family))
             .unwrap_or(0)
     }
@@ -602,10 +615,36 @@ impl App {
         self.select_theme_index(step_u(cur, delta, ThemePreset::ALL.len().saturating_sub(1)));
     }
 
+    pub fn step_settings_theme_grid(&mut self, dh: isize, dv: isize) {
+        let len = ThemePreset::ALL.len();
+        if len == 0 {
+            return;
+        }
+        let cur = match &self.modal {
+            ModalState::Settings { theme_cursor, .. } => *theme_cursor,
+            _ => self.ui_settings.theme_preset.index(),
+        };
+        let next = if dh != 0 {
+            step_u(cur, dh, len - 1)
+        } else if dv > 0 {
+            let cand = cur.saturating_add(4);
+            if cand < len { cand } else { cur }
+        } else if dv < 0 {
+            if cur >= 4 { cur - 4 } else { cur }
+        } else {
+            cur
+        };
+        self.select_theme_index(next);
+    }
+
     pub fn select_font_index(&mut self, idx: usize) {
-        let c = idx.min(FONT_OPTIONS.len().saturating_sub(1));
-        let opt = FONT_OPTIONS[c];
-        self.ui_settings.font_family = opt.family.into();
+        let opts = self.resolved_font_options();
+        if opts.is_empty() {
+            return;
+        }
+        let c = idx.min(opts.len() - 1);
+        let opt = &opts[c];
+        self.ui_settings.font_family = opt.family.clone();
         if let ModalState::Settings { font_cursor, .. } = &mut self.modal {
             *font_cursor = c;
         }
@@ -617,11 +656,12 @@ impl App {
     }
 
     pub fn step_settings_font_family(&mut self, delta: isize) {
+        let opts = self.resolved_font_options();
         let cur = match &self.modal {
             ModalState::Settings { font_cursor, .. } => *font_cursor,
             _ => self.font_option_index(),
         };
-        self.select_font_index(step_u(cur, delta, FONT_OPTIONS.len().saturating_sub(1)));
+        self.select_font_index(step_u(cur, delta, opts.len().saturating_sub(1)));
     }
 
     pub fn select_font_size(&mut self, size_pt: u16) {
@@ -1223,7 +1263,8 @@ impl App {
                     let cur = FONT_SIZE_OPTIONS.iter().position(|&s| s == self.ui_settings.font_size).unwrap_or(1);
                     self.select_font_size(FONT_SIZE_OPTIONS[step_u(cur, h_dir, FONT_SIZE_OPTIONS.len().saturating_sub(1))]);
                 }
-                SettingsTab::Theme if v_dir != 0 => self.step_settings_theme(v_dir),
+                SettingsTab::Theme if h_dir != 0 => self.step_settings_theme_grid(h_dir, 0),
+                SettingsTab::Theme if v_dir != 0 => self.step_settings_theme_grid(0, v_dir),
                 SettingsTab::Font | SettingsTab::Theme if code == KeyCode::Enter => self.close_modal(),
                 SettingsTab::Help if v_dir != 0 => self.scroll_help(v_dir as i16),
                 SettingsTab::Help if matches!(code, KeyCode::PageUp | KeyCode::PageDown) => self.scroll_help(if code == KeyCode::PageUp { -8 } else { 8 }),

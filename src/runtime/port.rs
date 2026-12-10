@@ -19,7 +19,7 @@ use crate::runtime::{
     sqlite_repo::{
         create_session_in_storage, delete_session_in_storage, rename_session_in_storage,
     },
-    workspace_scan::rename_artifact_on_disk,
+    workspace_scan::{cached_system_font_env, rename_artifact_on_disk},
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -73,6 +73,8 @@ define_runtime_port! {
         Ok(old_path.parent().unwrap_or_else(|| Path::new(".")).join(crate::domain::validate_artifact_filename(new_name)?))
     }
     fn global_config_dir(&self) -> Option<PathBuf> { None }
+    fn system_mono_font(&self) -> String { "monospace".into() }
+    fn has_lxgw_font(&self) -> bool { false }
 }
 
 /// Production runtime performing real atomic persistence and OS/process interactions.
@@ -108,6 +110,8 @@ impl RuntimePort for LiveRuntime {
     fn launch_cli(&self, ws: &str, bin: PathBuf, args: Vec<String>) { launch_session_cli_in_default_terminal(ws, bin, args); }
     fn rename_artifact(&self, old: &Path, new_name: &str) -> Result<PathBuf, String> { rename_artifact_on_disk(old, new_name) }
     fn global_config_dir(&self) -> Option<PathBuf> { antigravity_config_dir() }
+    fn system_mono_font(&self) -> String { cached_system_font_env().0.clone() }
+    fn has_lxgw_font(&self) -> bool { cached_system_font_env().1 }
 }
 
 /// Zero-I/O hermetic runtime used exclusively in tests and `--smoke-test`.

@@ -184,6 +184,7 @@ pub struct App {
     #[cfg(test)] pub simulated_locked_sessions: HashSet<String>,
     #[cfg(test)] pub config_dir_override: Option<PathBuf>,
     #[cfg(test)] pub builtin_skills_dir_override: Option<PathBuf>,
+    #[cfg(test)] pub font_env_override: Option<(String, bool)>,
 }
 
 #[inline]
@@ -289,6 +290,7 @@ impl App {
             #[cfg(test)] simulated_locked_sessions: HashSet::new(),
             #[cfg(test)] config_dir_override: None,
             #[cfg(test)] builtin_skills_dir_override: None,
+            #[cfg(test)] font_env_override: None,
         };
         app.rebuild_sidebar_tree();
         app.sync_active_session();
@@ -1244,11 +1246,14 @@ mod tests {
         assert_eq!(app.theme.fg_hex(), "#242426");
         assert!(app.chat_cache.key.is_none());
 
-        // Keep only the single active font (`霞鹜文楷等宽`), update font size & help tips in memory
-        assert_eq!(FONT_OPTIONS.len(), 1);
+        // Default font uses system monospace sentinel ("system"), with optional LXGW WenKai Mono
+        assert_eq!(FONT_OPTIONS.len(), 2);
+        assert_eq!(FONT_OPTIONS[0].family, "system");
+        assert_eq!(FONT_OPTIONS[0].label, "系统默认");
+        assert_eq!(FONT_OPTIONS[1].family, "LXGW WenKai Mono");
+        assert_eq!(FONT_OPTIONS[1].label, "霞鹜文楷等宽");
         app.select_font_index(0);
-        assert_eq!(app.ui_settings.font_family, FONT_OPTIONS[0].family);
-        assert_eq!(FONT_OPTIONS[0].label, "霞鹜文楷等宽");
+        assert_eq!(app.ui_settings.font_family, "system");
         app.select_font_size(12);
         assert_eq!(app.ui_settings.font_size, 12);
         let prev_tips = app.ui_settings.show_help_tips;
