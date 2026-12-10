@@ -2184,6 +2184,99 @@ else:
     }
 
     #[test]
+    fn model_discovery_supports_none_tier_space_columns_streaming_and_retry() {
+        // Space-padded plain text output + `None` effort tier sorting before `Low`.
+        let spaced = "gemini-4-neon-high             Gemini 4 Neon (High)\n\
+                      gemini-4-neon-none             Gemini 4 Neon (None)\n\
+                      gemini-4-neon-low              Gemini 4 Neon (Low)\n\
+                      claude-opus-5-5-high           Claude Opus 5.5 (High)\n";
+        let discovered = parse_agy_models_output(spaced);
+        assert_eq!(discovered.len(), 4);
+        let catalog = build_model_catalog_with_discovered(
+            &discovered,
+            "Gemini 4 Neon (High)",
+            "Gemini 4 Neon (High)",
+        );
+        let neon = catalog
+            .iter()
+            .find(|c| c.family == "Gemini 4 Neon")
+            .expect("Gemini 4 Neon present");
+        assert_eq!(neon.tiers, vec!["None", "Low", "High"]);
+        assert_eq!(
+            resolve_model_query_with_discovered("gemini-4-neon-none", &catalog, &discovered)
+                .as_deref(),
+            Some("Gemini 4 Neon (None)")
+        );
+        assert_eq!(
+            resolve_model_query_with_discovered("opus", &catalog, &discovered).as_deref(),
+            Some("Claude Opus 5.5 (High)")
+        );
+        assert_eq!(
+            OrchestratorConfig::default().executor,
+            "Gemini 4 Hydrogen (High)"
+        );
+        // Orchestrator replaces retired Argon with Opus 5.5 even when `agy models` still returns Argon.
+        let orch_raw = "gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n\
+                        gemini-pro-orchestrator\tOrchestrator (Carbon)\n\
+                        gemini-pro-orchestrator-argon\tOrchestrator (Argon)\n";
+        let orch_cat = build_model_catalog_with_discovered(
+            &parse_agy_models_output(orch_raw),
+            "Gemini 4 Neon (High)",
+            "Gemini 4 Neon (High)",
+        );
+        let orch = orch_cat
+            .iter()
+            .find(|c| c.family == "Orchestrator")
+            .expect("Orchestrator present");
+        assert_eq!(orch.tiers, vec!["Neon", "Carbon", "Opus 5.5"]);
+        assert_eq!(
+            orchestrator_variant_to_planner_family("Opus 5.5"),
+            "Claude Opus 5.5"
+        );
+        assert_eq!(
+            planner_family_to_orchestrator_variant("Claude Opus 5.5"),
+            Some("Opus 5.5")
+        );
+        assert_eq!(
+            model_display_to_agy_slug("Orchestrator (Opus 5.5)").as_deref(),
+            Some("gemini-pro-orchestrator")
+        );
+        assert!(!uses_gemini_quota("Orchestrator (Opus 5.5)"));
+
+        // Streaming early-exit on hung shutdown + transient EOF retry.
+        let base = temp_test_dir("rt_models");
+        let counter_file = base.join("models_attempts.txt");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, pathlib, sys, time
+assert sys.argv[1:4] == ["--output-format", "json", "models"], sys.argv
+p = pathlib.Path({counter:?})
+n = int(p.read_text()) + 1 if p.exists() else 1
+p.write_text(str(n))
+if n == 1:
+    print('Error: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels": EOF', file=sys.stderr, flush=True)
+    sys.exit(1)
+print(json.dumps({{"command": {{"name": "models", "data": {{"models": [
+    {{"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"}},
+    {{"id": "gemini-4-neon-none", "label": "Gemini 4 Neon (None)"}}
+]}}}}}}), flush=True)
+time.sleep(10)
+"#,
+            counter = counter_file.to_string_lossy()
+        );
+        let mock_agy = write_exec_script(&base, "mock_agy_models_retry.py", &script);
+        let t0 = Instant::now();
+        let models = fetch_agy_models_with_bin(&mock_agy).expect("must retry EOF and return early");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "should exit early before 10s shutdown hang, took {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(models.len(), 2);
+        assert_eq!(fs::read_to_string(&counter_file).unwrap().trim(), "2");
+    }
+
+    #[test]
     fn mock_agy_version_and_update_pipeline_refreshes_version_and_models() {
         let base = temp_test_dir("rt");
         let ver_file = base.join("version.txt");

@@ -133,6 +133,7 @@ pub struct CreatedSessionRecord {
 pub enum ExecutionMode {
     #[default]
     Auto,
+    AcceptEdits,
     Plan,
 }
 
@@ -140,18 +141,20 @@ impl ExecutionMode {
     pub fn as_agy_flag(self) -> &'static str {
         match self {
             Self::Auto => "auto",
+            Self::AcceptEdits => "accept-edits",
             Self::Plan => "plan",
         }
     }
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "Auto",
+            Self::AcceptEdits => "AcceptEdits",
             Self::Plan => "Plan",
         }
     }
     pub fn toggle(self) -> Self {
         match self {
-            Self::Auto => Self::Plan,
+            Self::Auto | Self::AcceptEdits => Self::Plan,
             Self::Plan => Self::Auto,
         }
     }

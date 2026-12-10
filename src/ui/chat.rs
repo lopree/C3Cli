@@ -528,10 +528,10 @@ fn render_composer_status_line(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     spans.push(sfb(model_disp, t.accent_soft));
     if show_mode && area.x + prefix_w + model_w + gap_w + mode_w <= area.right() {
-        let fg = if app.exec_mode == crate::sessions::ExecutionMode::Auto {
-            t.accent_green
-        } else {
-            t.accent_amber
+        let fg = match app.exec_mode {
+            crate::sessions::ExecutionMode::Auto => t.accent_green,
+            crate::sessions::ExecutionMode::AcceptEdits => t.accent_brand,
+            crate::sessions::ExecutionMode::Plan => t.accent_amber,
         };
         spans.extend([Span::raw(mode_gap), sfb(mode_lbl, fg)]);
         app.hits.register(

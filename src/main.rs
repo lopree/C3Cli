@@ -970,6 +970,48 @@ mod tests {
         rig.input = crate::app::InputBuffer::from_text("/effort medium");
         rig.submit_input();
         assert_eq!(rig.orchestrator_config.planner, "Gemini 4 Neon (Medium)");
+
+        // Stepping Planner cycles strictly through Neon -> Carbon -> Opus 5.5 (and syncs Orchestrator variant)
+        rig.open_model_picker();
+        let cat = crate::sessions::build_model_catalog(&rig.model_name, &rig.default_model);
+        rig.step_orchestrator_role_family(true, 1, &cat);
+        assert!(
+            rig.orchestrator_config
+                .planner
+                .starts_with("Gemini 4 Carbon")
+        );
+        assert_eq!(rig.model_name, "Orchestrator (Carbon)");
+        rig.step_orchestrator_role_family(true, 1, &cat);
+        assert!(
+            rig.orchestrator_config
+                .planner
+                .starts_with("Claude Opus 5.5")
+        );
+        assert_eq!(rig.model_name, "Orchestrator (Opus 5.5)");
+        rig.step_orchestrator_role_family(true, 1, &cat);
+        assert!(rig.orchestrator_config.planner.starts_with("Gemini 4 Neon"));
+        assert_eq!(rig.model_name, "Orchestrator (Neon)");
+
+        // Stepping Executor cycles strictly through Hydrogen -> Neon -> Sonnet 5.5
+        rig.set_orchestrator_executor_model("Gemini 4 Hydrogen (High)".into());
+        rig.step_orchestrator_role_family(false, 1, &cat);
+        assert!(
+            rig.orchestrator_config
+                .executor
+                .starts_with("Gemini 4 Neon")
+        );
+        rig.step_orchestrator_role_family(false, 1, &cat);
+        assert!(
+            rig.orchestrator_config
+                .executor
+                .starts_with("Claude Sonnet 5.5")
+        );
+        rig.step_orchestrator_role_family(false, 1, &cat);
+        assert!(
+            rig.orchestrator_config
+                .executor
+                .starts_with("Gemini 4 Hydrogen")
+        );
     }
 
     #[test]
@@ -3009,6 +3051,82 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn adapted_models_modes_and_agy_slash_commands_with_passthrough_work() {
+        let mut rig = UiTestRig::new();
+
+        // 1. `/model <slug>` resolves to canonical display label
+        rig.input = crate::app::InputBuffer::from_text("/model gemini-4-neon-xhigh");
+        rig.submit_input();
+        assert_eq!(rig.model_name, "Gemini 4 Neon (XHigh)");
+
+        // 2. `/model <slug> <prompt>` forwards one-shot cross-model prompt without altering default
+        rig.input = crate::app::InputBuffer::from_text("/model gemini-4-carbon-low 总结一下");
+        rig.submit_input();
+        assert_eq!(rig.model_name, "Gemini 4 Neon (XHigh)");
+        assert!(rig.is_waiting_response());
+        let oneshot_msg = rig.messages.last().unwrap();
+        assert_eq!(oneshot_msg.role, crate::app::MessageRole::User);
+        assert_eq!(oneshot_msg.content, "/model gemini-4-carbon-low 总结一下");
+        rig.local_pending_reply = None;
+
+        // 3. `/mode accept-edits` switches to AcceptEdits and `--mode` flag matches `accept-edits`
+        rig.input = crate::app::InputBuffer::from_text("/mode accept-edits");
+        rig.submit_input();
+        assert_eq!(rig.exec_mode, crate::sessions::ExecutionMode::AcceptEdits);
+        assert_eq!(rig.exec_mode.as_agy_flag(), "accept-edits");
+
+        // 4. `/theme claude-parchment` switches theme directly
+        rig.input = crate::app::InputBuffer::from_text("/theme claude-parchment");
+        rig.submit_input();
+        assert_eq!(
+            rig.ui_settings.theme_preset,
+            crate::theme::ThemePreset::ClaudeParchment
+        );
+
+        // 5. `/artifact`, `/resume <q>`, `/keybindings`, `/copy 2` work locally
+        rig.input = crate::app::InputBuffer::from_text("/artifact");
+        rig.submit_input();
+        assert_eq!(rig.right_sidebar_tab, crate::app::RightSidebarTab::Files);
+
+        rig.input = crate::app::InputBuffer::from_text("/resume 测试");
+        rig.submit_input();
+        assert!(rig.sidebar_search_active);
+        assert_eq!(rig.sidebar_search_query.text, "测试");
+        rig.clear_sidebar_search();
+
+        rig.input = crate::app::InputBuffer::from_text("/keybindings");
+        rig.submit_input();
+        assert!(matches!(
+            rig.modal,
+            ModalState::Settings {
+                tab: crate::app::SettingsTab::Help,
+                ..
+            }
+        ));
+        rig.close_modal();
+
+        // 6. New `agy` commands (`/credentials`, `/creds`, `/cs`, `/branch`, `/undo`) & unknown
+        // future `/future-cmd` automatically pass through instead of failing with `"未知命令"`.
+        let before_unknown = rig.messages.len();
+        rig.input = crate::app::InputBuffer::from_text("/future-agy-cmd --flag");
+        rig.submit_input();
+        assert_eq!(rig.messages.len(), before_unknown + 1);
+        let msg = rig.messages.last().unwrap();
+        assert_eq!(msg.role, crate::app::MessageRole::User);
+        assert_eq!(msg.content, "/future-agy-cmd --flag");
+        rig.local_pending_reply = None;
+
+        // Alias discovery check for `/creds` and `/cs`
+        rig.input = crate::app::InputBuffer::from_text("/creds");
+        match rig.slash_popup_state() {
+            crate::app::SlashPopupState::CandidateList { items, .. } => {
+                assert!(items.iter().any(|i| i.display_cmd == "/credentials"));
+            }
+            other => panic!("expected /credentials match for /creds, got {other:?}"),
+        }
     }
 
     #[test]

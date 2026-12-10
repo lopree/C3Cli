@@ -10,7 +10,7 @@ use crate::domain::{
 use crate::runtime::agy_pool::{
     COMPACT_CHECKPOINT_DONE_REPLY, COMPANION_AGENT_NAME, is_compact_slash_prompt,
     is_transient_agy_network_error, resolve_agy_binary, resolve_model_slug_to_display,
-    spawn_pipe_bytes, spawn_with_etxtbsy_retry,
+    spawn_pipe_bytes, spawn_with_etxtbsy_retry, terminate_child_process_group,
 };
 use crate::runtime::antigravity_cli_dir;
 use crate::runtime::ask_bridge::RATATUI_ASK_ANSWER_PREFIX;
@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
@@ -354,44 +354,6 @@ fn is_non_retryable_quota_auth_error(lower: &str) -> bool {
     .any(|k| lower.contains(k))
 }
 
-fn terminate_quota_child(child: &mut Child, graceful: bool) {
-    if graceful {
-        let grace_start = Instant::now();
-        while grace_start.elapsed() < Duration::from_millis(120) {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-    #[cfg(unix)]
-    {
-        unsafe extern "C" {
-            fn kill(pid: i32, sig: i32) -> i32;
-        }
-        let pid = child.id() as i32;
-        if pid > 0 {
-            if graceful {
-                unsafe {
-                    let _ = kill(-pid, 15);
-                }
-                let term_start = Instant::now();
-                while term_start.elapsed() < Duration::from_millis(180) {
-                    if matches!(child.try_wait(), Ok(Some(_))) {
-                        return;
-                    }
-                    thread::sleep(Duration::from_millis(15));
-                }
-            }
-            unsafe {
-                let _ = kill(-pid, 9);
-            }
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
 /// Runs one headless quota probe (`agy usage --json` or `agy -p /usage --output-format json`).
 /// Streams stdout line-by-line so valid JSON is accepted immediately without waiting for `agy`'s
 /// 5-second language-server shutdown timeout.
@@ -457,7 +419,7 @@ fn run_agy_quota_probe(
             Ok(line) => {
                 if let Some(quota) = parse_quota_from_output_str(&line) {
                     drop(rx);
-                    terminate_quota_child(&mut child, true);
+                    terminate_child_process_group(&mut child, true);
                     let _ = out_h.join();
                     let _ = err_h.join();
                     return Ok(quota);
@@ -474,7 +436,7 @@ fn run_agy_quota_probe(
 
     if timed_out {
         drop(rx);
-        terminate_quota_child(&mut child, false);
+        terminate_child_process_group(&mut child, false);
         let _ = out_h.join();
         let _ = err_h.join();
         if let Some(quota) = parse_quota_from_output_str(&all_stdout) {
@@ -493,11 +455,11 @@ fn run_agy_quota_probe(
             thread::sleep(Duration::from_millis(15));
         }
         if status.is_none() {
-            terminate_quota_child(&mut child, false);
+            terminate_child_process_group(&mut child, false);
         }
         status.and_then(|s| s.code())
     } else {
-        terminate_quota_child(&mut child, false);
+        terminate_child_process_group(&mut child, false);
         None
     };
 
