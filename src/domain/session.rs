@@ -25,11 +25,15 @@ pub struct SessionItem {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QuotaBucket {
     pub remaining_fraction: Option<f64>,
+    pub remaining_amount: Option<i64>,
     pub reset_in_seconds: Option<i64>,
     pub reset_epoch_secs: Option<i64>,
 }
 
 impl QuotaBucket {
+    pub fn has_data(&self) -> bool {
+        self.remaining_fraction.is_some() || self.remaining_amount.is_some()
+    }
     pub fn effective_reset_secs(&self) -> Option<i64> {
         if let Some(ep) = self.reset_epoch_secs {
             let now = now_epoch_secs();
@@ -56,7 +60,7 @@ impl QuotaInfo {
             &self.third_party_weekly,
         ]
         .into_iter()
-        .any(|b| b.as_ref().is_some_and(|x| x.remaining_fraction.is_some()))
+        .any(|b| b.as_ref().is_some_and(QuotaBucket::has_data))
     }
     fn pick_fmt(gem: bool, a: Option<&QuotaBucket>, b: Option<&QuotaBucket>, inc: bool) -> String {
         format_bucket(if gem { a.or(b) } else { b.or(a) }, inc)
@@ -103,13 +107,19 @@ pub fn uses_gemini_quota(model_name: &str) -> bool {
 }
 
 pub(crate) fn format_bucket(bucket: Option<&QuotaBucket>, include_reset: bool) -> String {
-    let Some((b, frac)) = bucket.and_then(|b| Some((b, b.remaining_fraction?))) else {
+    let Some(b) = bucket else {
         return "--".into();
     };
-    let pct = (frac * 100.0).clamp(0.0, 100.0);
+    let core = if let Some(frac) = b.remaining_fraction {
+        format!("{:.1}%", (frac * 100.0).clamp(0.0, 100.0))
+    } else if let Some(amount) = b.remaining_amount {
+        format!("{}次", amount.max(0))
+    } else {
+        return "--".into();
+    };
     match include_reset.then(|| b.effective_reset_secs()).flatten() {
-        Some(secs) => format!("{pct:.1}%({})", format_seconds(secs)),
-        None => format!("{pct:.1}%"),
+        Some(secs) => format!("{core}({})", format_seconds(secs)),
+        None => core,
     }
 }
 
@@ -220,6 +230,182 @@ impl PinnedStore {
     #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.sessions.is_empty() && self.workspaces.is_empty()
+    }
+}
+
+pub const CLEAR_MEMORY_DIVIDER_TEXT: &str = "─── 已清除会话记忆，以下对话不附带此前上下文 ───";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSegmentEntry {
+    #[serde(default)]
+    pub prior_backend_ids: Vec<String>,
+    #[serde(default)]
+    pub active_backend_id: Option<String>,
+    #[serde(default)]
+    pub cleared_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSegmentsStore {
+    #[serde(default)]
+    pub sessions: BTreeMap<String, SessionSegmentEntry>,
+}
+
+impl SessionSegmentsStore {
+    pub fn normalize(&mut self) {
+        let mut cleaned = BTreeMap::new();
+        for (raw_lid, mut entry) in std::mem::take(&mut self.sessions) {
+            let lid = raw_lid.trim().to_string();
+            if lid.is_empty() {
+                continue;
+            }
+            let mut seen = HashSet::new();
+            entry.prior_backend_ids = entry
+                .prior_backend_ids
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+                .collect();
+            entry.active_backend_id = entry
+                .active_backend_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && !seen.contains(s));
+            entry.cleared_at = entry
+                .cleared_at
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if !entry.prior_backend_ids.is_empty() || entry.active_backend_id.is_some() {
+                cleaned.insert(lid, entry);
+            }
+        }
+        self.sessions = cleaned;
+    }
+
+    pub fn effective_backend_id<'a>(&'a self, logical_id: &'a str) -> Option<&'a str> {
+        match self.sessions.get(logical_id) {
+            Some(entry) => entry.active_backend_id.as_deref(),
+            None => Some(logical_id),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_awaiting_fresh_context(&self, logical_id: &str) -> bool {
+        self.sessions
+            .get(logical_id)
+            .is_some_and(|e| e.active_backend_id.is_none())
+    }
+
+    pub fn all_backend_ids_for(&self, logical_id: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push = |id: &str| {
+            let t = id.trim();
+            if !t.is_empty() && !out.iter().any(|x: &String| x == t) {
+                out.push(t.to_string());
+            }
+        };
+        if let Some(entry) = self.sessions.get(logical_id) {
+            for pid in &entry.prior_backend_ids {
+                push(pid);
+            }
+            if let Some(aid) = entry.active_backend_id.as_deref() {
+                push(aid);
+            }
+        }
+        push(logical_id);
+        out
+    }
+
+    pub fn secondary_backend_to_logical(&self) -> std::collections::HashMap<String, String> {
+        let mut map = std::collections::HashMap::new();
+        for (lid, entry) in &self.sessions {
+            for pid in &entry.prior_backend_ids {
+                if pid != lid {
+                    map.insert(pid.clone(), lid.clone());
+                }
+            }
+            if let Some(aid) = entry.active_backend_id.as_deref()
+                && aid != lid
+            {
+                map.insert(aid.to_string(), lid.clone());
+            }
+        }
+        map
+    }
+
+    pub fn clear_session(
+        &mut self,
+        logical_id: &str,
+        cleared_at: String,
+    ) -> (bool, Option<String>) {
+        if let Some(entry) = self.sessions.get_mut(logical_id) {
+            let Some(prev) = entry.active_backend_id.take() else {
+                return (false, None);
+            };
+            if !entry.prior_backend_ids.iter().any(|p| p == &prev) {
+                entry.prior_backend_ids.push(prev.clone());
+            }
+            entry.cleared_at = Some(cleared_at);
+            return (true, Some(prev));
+        }
+        self.sessions.insert(
+            logical_id.to_string(),
+            SessionSegmentEntry {
+                prior_backend_ids: vec![logical_id.to_string()],
+                active_backend_id: None,
+                cleared_at: Some(cleared_at),
+            },
+        );
+        (true, Some(logical_id.to_string()))
+    }
+
+    pub fn bind_active_backend(&mut self, logical_id: &str, new_backend_id: String) -> bool {
+        let trimmed = new_backend_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(entry) = self.sessions.get_mut(logical_id) else {
+            return false;
+        };
+        if entry.active_backend_id.as_deref() == Some(trimmed) {
+            return false;
+        }
+        entry.active_backend_id = Some(trimmed.to_string());
+        true
+    }
+
+    pub fn promote_logical_id(&mut self, old_id: &str, new_id: &str) -> bool {
+        let Some(mut entry) = self.sessions.remove(old_id) else {
+            return false;
+        };
+        for pid in &mut entry.prior_backend_ids {
+            if pid == old_id {
+                *pid = new_id.to_string();
+            }
+        }
+        if entry.active_backend_id.as_deref() == Some(old_id) {
+            entry.active_backend_id = Some(new_id.to_string());
+        }
+        self.sessions.insert(new_id.to_string(), entry);
+        true
+    }
+
+    pub fn remove_logical(&mut self, logical_id: &str) -> Vec<String> {
+        let Some(entry) = self.sessions.remove(logical_id) else {
+            return Vec::new();
+        };
+        let mut extra = Vec::new();
+        for pid in entry.prior_backend_ids {
+            if pid != logical_id && !extra.contains(&pid) {
+                extra.push(pid);
+            }
+        }
+        if let Some(aid) = entry.active_backend_id
+            && aid != logical_id
+            && !extra.contains(&aid)
+        {
+            extra.push(aid);
+        }
+        extra
     }
 }
 

@@ -576,6 +576,16 @@ pub fn load_sessions_from_db_with_repairs(
         .as_deref()
         .map(load_created_sessions_in_dir)
         .unwrap_or_default();
+    let segment_secondary_to_logical = base_dir_opt
+        .as_deref()
+        .map(|d| {
+            crate::runtime::json_store::SESSION_SEGMENTS_STORE
+                .read_from_path(&crate::runtime::json_store::SESSION_SEGMENTS_STORE.path_in_dir(d))
+                .secondary_backend_to_logical()
+        })
+        .unwrap_or_default();
+    let mut secondary_latest_updated: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     let mut custom_titles_dirty = false;
     let (mut pbtxt_repairs, mut db_repairs, mut meta_repairs, mut missing_created) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -609,6 +619,27 @@ pub fn load_sessions_from_db_with_repairs(
                 || item.workspace.contains("ratatui-anticli-companion")
                 || item.workspace.contains("ratatui-anticli-btw")
             {
+                continue;
+            }
+            if let Some(logical_owner) = segment_secondary_to_logical.get(&item.id) {
+                let dt = if item.updated_at.is_empty() || item.updated_at.starts_with("0001-01-01")
+                {
+                    base_dir_opt
+                        .as_deref()
+                        .and_then(|b| inspect_transcript_fallback(b, &item.id))
+                        .map(|(_, d, _)| d)
+                        .unwrap_or_default()
+                } else {
+                    item.updated_at.clone()
+                };
+                if !dt.is_empty() {
+                    let entry = secondary_latest_updated
+                        .entry(logical_owner.clone())
+                        .or_default();
+                    if dt > *entry {
+                        *entry = dt;
+                    }
+                }
                 continue;
             }
             let tinfo = base_dir_opt
@@ -693,6 +724,13 @@ pub fn load_sessions_from_db_with_repairs(
                 created_at: rec.created_at.clone(),
             },
         ));
+    }
+    for s in &mut sessions {
+        if let Some(seg_dt) = secondary_latest_updated.get(&s.id)
+            && *seg_dt > s.updated_at
+        {
+            s.updated_at = seg_dt.clone();
+        }
     }
     sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
 

@@ -1,15 +1,15 @@
 use crate::runtime::RuntimePort;
 use crate::sessions::{
-    AgyTurnOutcome, AgyTurnRequest, AgyUpdateOutcome, AskBridgeResponse, BtwRequest, ExecutionMode,
-    LiveTurnActivity, TurnChildSlot, build_model_catalog, collect_workspace_git_diff_summary,
-    format_token_cn, format_token_count, group_sessions_by_workspace_with_pins,
-    has_real_conversation_db, init_picker_selection, is_orchestrator_model,
-    is_quota_refresh_in_flight, last_quota_refresh_error, load_quota_info, load_session_transcript,
-    load_sessions_from_default_db, mask_title_asterisks, migrate_custom_session_title_in_storage,
-    model_display_to_agy_slug, now_local_datetime_str, remove_placeholder_session_in_storage,
-    resolve_model_query, run_agy_turn_cancellable, run_agy_update,
-    run_btw_side_question_cancellable, shutdown_all_persistent_agy_workers, split_model_and_tier,
-    trigger_background_quota_refresh,
+    AgyTurnOutcome, AgyTurnRequest, AgyUpdateOutcome, AskBridgeResponse, BtwRequest,
+    CLEAR_MEMORY_DIVIDER_TEXT, ExecutionMode, LiveTurnActivity, TurnChildSlot, build_model_catalog,
+    collect_workspace_git_diff_summary, format_token_cn, format_token_count, generate_session_uuid,
+    group_sessions_by_workspace_with_pins, has_real_conversation_db, init_picker_selection,
+    is_orchestrator_model, is_quota_refresh_in_flight, last_quota_refresh_error, load_quota_info,
+    load_session_transcript_with_segments, load_sessions_from_default_db, mask_title_asterisks,
+    migrate_custom_session_title_in_storage, model_display_to_agy_slug, now_local_datetime_str,
+    remove_placeholder_session_in_storage, resolve_model_query, run_agy_turn_cancellable,
+    run_agy_update, run_btw_side_question_cancellable, shutdown_all_persistent_agy_workers,
+    split_model_and_tier, trigger_background_quota_refresh,
 };
 use crate::state::{
     ActiveAgyTurn, ActiveBtwTurn, App, BgEvent, BtwDrawerState, ChatMessage, ChatSelection,
@@ -144,6 +144,8 @@ impl App {
             session_id.into(),
             ActiveAgyTurn {
                 session_id: session_id.into(),
+                backend_session_id: session_id.into(),
+                is_segmented_turn: false,
                 user_prompt: prompt.into(),
                 user_timestamp: ts,
                 started_at: now,
@@ -215,7 +217,10 @@ impl App {
     pub(crate) fn terminate_turn_handle(runtime: crate::runtime::AppRuntime, turn: &ActiveAgyTurn) {
         turn.cancel_flag.store(true, Ordering::Release);
         kill_child_slot(&turn.child_slot);
-        runtime.evict_worker(&turn.session_id);
+        runtime.evict_worker(&turn.backend_session_id);
+        if turn.backend_session_id != turn.session_id {
+            runtime.evict_worker(&turn.session_id);
+        }
     }
 
     pub fn cancel_all_active_turns(&mut self) {
@@ -349,6 +354,9 @@ impl App {
                 *session_key = new_id.into();
             }
         }
+        if self.session_segments.promote_logical_id(old_id, new_id) {
+            self.runtime.save_session_segments(&self.session_segments);
+        }
         if self.runtime.is_live() {
             remove_placeholder_session_in_storage(old_id);
         }
@@ -387,18 +395,30 @@ impl App {
             return self.rebuild_sidebar_tree();
         }
 
-        let target_id = outcome
-            .real_conversation_id
-            .unwrap_or_else(|| outcome.requested_session_id.clone());
-        let migrated_title = (target_id != outcome.requested_session_id)
-            .then(|| {
-                self.migrate_promoted_session_id(
-                    &outcome.requested_session_id,
-                    &target_id,
-                    outcome.custom_title.as_deref(),
-                )
-            })
-            .flatten();
+        let (target_id, migrated_title) = if turn.is_segmented_turn {
+            if let Some(real_backend) = outcome.real_conversation_id.clone()
+                && self
+                    .session_segments
+                    .bind_active_backend(&turn.session_id, real_backend)
+            {
+                self.runtime.save_session_segments(&self.session_segments);
+            }
+            (turn.session_id.clone(), None)
+        } else {
+            let tid = outcome
+                .real_conversation_id
+                .unwrap_or_else(|| outcome.requested_session_id.clone());
+            let mt = (tid != outcome.requested_session_id)
+                .then(|| {
+                    self.migrate_promoted_session_id(
+                        &outcome.requested_session_id,
+                        &tid,
+                        outcome.custom_title.as_deref(),
+                    )
+                })
+                .flatten();
+            (tid, mt)
+        };
         let keep_id = if viewing {
             Some(target_id.clone())
         } else {
@@ -544,6 +564,9 @@ impl App {
             .get(self.selected_session)
             .map(|s| s.id.clone());
         if self.live_activity_session_id != target_sid {
+            if self.active_btw_turn.is_some() || self.btw_drawer.is_some() {
+                self.close_btw_drawer();
+            }
             self.reset_live_turn_activity(target_sid);
         }
         let Some(session) = self.sessions.get(self.selected_session).cloned() else {
@@ -562,7 +585,11 @@ impl App {
             return self.refresh_token_usage();
         };
 
-        let tr = load_session_transcript(&session, &self.default_model);
+        let tr = load_session_transcript_with_segments(
+            &session,
+            &self.default_model,
+            self.session_segments.sessions.get(&session.id),
+        );
         self.messages = tr.messages;
         if let Some(turn) = self.active_agy_turns.get(&session.id)
             && self
@@ -1250,6 +1277,9 @@ impl App {
                             !tail.trim().is_empty() && resolve_model_query(head, &cat).is_some()
                         })
             };
+            if matches!(cmd_l.as_str(), "/statusline" | "/title") {
+                return self.handle_slash_command(trimmed.strip_prefix('/').unwrap_or(trimmed));
+            }
             if !is_oneshot_model_prompt && let Some(spec) = Self::find_slash_command_spec(&cmd_l) {
                 match spec.source {
                     SlashCommandSource::Local => {
@@ -1327,8 +1357,14 @@ impl App {
             let ws = self.workspace_path.clone();
             self.create_session_in_workspace(&ws)
         });
+        let is_segmented_turn = self.session_segments.sessions.contains_key(&session.id);
+        let backend_session_id = match self.session_segments.effective_backend_id(&session.id) {
+            Some(bid) => bid.to_string(),
+            None => generate_session_uuid(),
+        };
         self.reset_live_turn_activity(Some(session.id.clone()));
-        let custom_title = (!has_real_conversation_db(&session.id)
+        let custom_title = (!is_segmented_turn
+            && !has_real_conversation_db(&session.id)
             && session.title != "新会话"
             && !session.title.starts_with("新会话 "))
         .then(|| session.title.clone());
@@ -1336,7 +1372,8 @@ impl App {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let child_slot: TurnChildSlot = Arc::new(Mutex::new(None));
         let req = AgyTurnRequest {
-            requested_session_id: session.id.clone(),
+            requested_session_id: backend_session_id.clone(),
+            ui_session_id: Some(session.id.clone()),
             workspace_dir: session.workspace,
             model_display: self.model_name.clone(),
             exec_mode: self.exec_mode,
@@ -1356,6 +1393,8 @@ impl App {
             session.id.clone(),
             ActiveAgyTurn {
                 session_id: session.id,
+                backend_session_id,
+                is_segmented_turn,
                 user_prompt: prompt_str,
                 user_timestamp: user_ts,
                 started_at: now,
@@ -1672,12 +1711,12 @@ impl App {
                 - `/context` / `/diff` / `/artifact` / `/thinking [on|off]` / `/copy [n|btw]`：上下文、Git 改动、产物面板、思考与复制\n\
                 - `/todo <内容>` / `/tasks` / `/tokens` / `/fx`：添加待办、切换定时任务 / Token统计 / 汇率\n\
                 - `/usage`（`/quota`）/ `/cli` / `/mcp` / `/open [路径]` / `/add-dir [目录]`：查配额、开原生 CLI / MCP / 目录\n\
-                - `/compact` / `/plan <任务>` / `/goal <目标>` / `/boost <课题>` / `/codesearch`（`/cs`）/ `/fork`（`/branch`）/ `/rewind`（`/undo`）\n\
-                - `/swarm` / `/automation` / `/remote-control` / `/grill-me` / `/teamwork` / `/learn` / `/schedule` / `/browser`：同步工作流\n\
-                - `/credits` / `/changelog` / `/skills [reload]` / `/agents` / `/hooks` / `/permissions` / `/plugin` / `/projects` / `/credentials`（`/creds`）/ `/voice` / `/record` / `/title` / `/feedback`\n\
+                - `/compact` / `/plan <任务>` / `/goal <目标>` / `/boost <课题>` / `/codesearch`（`/cs`）：压缩上下文与工作流\n\
+                - `/swarm` / `/automation` / `/remote-control [start|status|stop]` / `/grill-me` / `/teamwork` / `/learn` / `/schedule` / `/browser`：同步工作流与远程控制\n\
+                - `/credits` / `/changelog` / `/skills [reload]` / `/agents` / `/hooks` / `/permissions` / `/plugin` / `/logout`：配额积分、日志、插件与登出\n\
                 - `/model [模型名] [一次性提问]` / `/effort [none|low|medium|high|xhigh|max]` / `/mode [auto|accept-edits|plan]`\n\
                 - `/privacy [on|off]` / `/settings`（`/config`）/ `/theme [主题名]` / `/font` / `/keybindings` / `/update`：一键隐私、设置面板、快捷换肤与更新 `agy` CLI\n\
-                - `/new [标题]` / `/resume [词]` / `/rename`（`F2`）/ `/delete`（`Ctrl+D`）/ `/fold`（`F4`）/ `/refresh`（`F5`）/ `/clear` / `/quit`（`Esc`）\n\
+                - `/new [标题]` / `/resume [词]` / `/rename`（`F2`）/ `/delete`（`Ctrl+D`）/ `/fold`（`F4`）/ `/refresh`（`F5`）/ `/clear`（清除记忆保留历史）/ `/quit`（`Esc`）\n\
                 - `@` 引用文件 · `Ctrl+X` 停止回复 · `Ctrl+F` 搜索会话 · `Ctrl+C` 复制纯文本",
             ),
             "usage" | "quota" => {
@@ -1759,12 +1798,134 @@ impl App {
             },
             "rename" => if arg.is_empty() { self.open_rename_modal(); } else if let Some(id) = self.active_session().map(|s| s.id.clone()) { self.rename_session_by_id(&id, arg); }
             "delete" => self.open_delete_modal(),
-            "clear" => {
-                self.messages.clear(); self.local_pending_reply = None; self.demo_anim = false; self.chat_selection = None;
-                self.invalidate_chat_cache(); self.last_rendered_chat_base = Arc::from([]); self.last_rendered_pending_lines.clear(); self.chat_scroll = 0;
+            "clear" => self.clear_active_session_memory(),
+            "logout" => {
+                self.chat_selection = None;
+                self.modal = ModalState::Confirm(crate::state::ConfirmKind::Logout);
+            }
+            "remote-control" => self.handle_remote_control_command(arg),
+            "fork" | "branch" | "rewind" | "undo" | "projects" | "voice" | "record"
+            | "credentials" | "creds" | "feedback" | "statusline" | "title" => {
+                let canonical = format!("/{cmd}");
+                let hint = match cmd {
+                    "statusline" | "title" => format!(
+                        "`{canonical}` 仅用于原版终端状态栏/窗口标题配置，在当前桌面 TUI 中无需设置。"
+                    ),
+                    _ => format!(
+                        "`agy 1.6+` 的无头流式协议仅允许在原版交互终端中执行 `{canonical}`。\n请点击右上角 **`[ CLI ]`**（或输入 `/cli`）在原生终端打开当前会话后直接执行 `{canonical}`。"
+                    ),
+                };
+                self.push_sys_msg(hint);
+                self.set_toast(2800, format!(" ℹ {canonical} 需在原生 CLI 中执行（可点 [ CLI ]） "));
             }
             "quit" | "exit" | "q" => self.should_quit = true,
             other => self.push_sys_msg(format!("未知命令：`/{other}`（输入 `/help` 查看可用命令）")),
+        }
+    }
+
+    pub fn clear_active_session_memory(&mut self) {
+        let Some(sid) = self.active_session().map(|s| s.id.clone()) else {
+            return;
+        };
+        if self.active_agy_turns.contains_key(&sid) {
+            self.set_toast(
+                2800,
+                " ⚠ 当前会话正在生成中，请先按 Ctrl+X 停止后再清除记忆 ",
+            );
+            return;
+        }
+        if self.active_btw_turn.is_some() || self.btw_drawer.is_some() {
+            self.close_btw_drawer();
+        }
+        let now_str = now_local_datetime_str();
+        let (did_clear, old_backend) = self.session_segments.clear_session(&sid, now_str.clone());
+        if let Some(old_bid) = old_backend {
+            self.runtime.evict_worker(&old_bid);
+        }
+        self.evict_worker_and_sync(&sid);
+        self.runtime.save_session_segments(&self.session_segments);
+        self.context_tokens = 0;
+        self.token_speed_tps = None;
+        self.transcript_pending = false;
+        self.local_pending_reply = None;
+        self.demo_anim = false;
+        self.chat_selection = None;
+        if did_clear {
+            self.messages.push(chat_msg(
+                MessageRole::System,
+                now_str,
+                CLEAR_MEMORY_DIVIDER_TEXT,
+            ));
+            self.invalidate_chat_cache();
+            self.auto_follow_chat = true;
+            self.auto_follow_outline = true;
+            self.rebuild_sidebar_tree();
+            self.set_toast(
+                3200,
+                " ✓ 已清除会话记忆（历史已保留，后续对话不附带此前上下文） ",
+            );
+        } else {
+            self.set_toast(2600, " ℹ 当前会话记忆已清空，直接发送消息将开启全新上下文 ");
+        }
+    }
+
+    pub fn execute_logout(&mut self) {
+        self.cancel_all_active_turns();
+        self.close_btw_drawer();
+        self.last_btw_qa = None;
+        match self
+            .runtime
+            .run_agy_subcommand(&["logout"], Duration::from_secs(12))
+        {
+            Ok(out) => {
+                self.logged_in_account = None;
+                self.quota = crate::domain::QuotaInfo::default();
+                self.runtime.clear_quota_cache();
+                let detail = if out.trim().is_empty() {
+                    "已退出当前 AntiGravity 登录账号，已停止在途任务并清理配额缓存。请在终端执行 `agy login` 重新登录。".to_string()
+                } else {
+                    format!("已退出当前登录账号：\n{out}")
+                };
+                self.push_sys_msg(detail);
+                self.set_toast(3000, " ✓ 已退出当前登录账号 ");
+            }
+            Err(err) => {
+                self.push_sys_msg(format!("执行 `agy logout` 失败：{err}"));
+                self.set_toast(3000, " ⚠ 退出登录失败，请查看对话区详情 ");
+            }
+        }
+    }
+
+    fn handle_remote_control_command(&mut self, arg: &str) {
+        let sub = match arg.trim().to_ascii_lowercase().as_str() {
+            "" | "status" => "status",
+            "on" | "start" => "start",
+            "off" | "stop" => "stop",
+            other => {
+                self.set_toast(
+                    2800,
+                    format!(" ℹ 用法：/remote-control [start|status|stop]（收到：{other}） "),
+                );
+                return;
+            }
+        };
+        match self
+            .runtime
+            .run_agy_subcommand(&["remote-control", sub], Duration::from_secs(12))
+        {
+            Ok(out) => {
+                let body = if out.trim().is_empty() {
+                    format!("已执行 `agy remote-control {sub}`。")
+                } else {
+                    format!("`agy remote-control {sub}`：\n{out}")
+                };
+                self.push_sys_msg(body);
+                self.set_toast(2600, format!(" ✓ remote-control {sub} 已完成 "));
+            }
+            Err(err) => {
+                self.push_sys_msg(format!("执行 `agy remote-control {sub}` 失败：{err}"));
+                self.set_toast(3000, " ⚠ remote-control 执行失败，请查看详情 ");
+            }
         }
     }
 }

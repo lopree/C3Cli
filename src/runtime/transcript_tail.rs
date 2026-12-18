@@ -1,11 +1,11 @@
 use crate::app::{ChatMessage, MessageRole};
 use crate::domain::{
-    ExecutionMode, LiveChecklistItem, LiveStepState, LiveToolStep, LiveTurnActivity,
-    ModelTokenSummary, QuotaBucket, QuotaInfo, SessionItem, SessionTokenSummary, SessionTranscript,
-    TokenBucketTotals, TokenUsageSummary, TranscriptStamp, estimate_step_cost_nanodollars,
-    extract_model_selection, extract_user_request, fallback_messages_for_session,
-    format_iso_local_datetime, local_ymd_days_ago, normalize_model_stat_name,
-    parse_iso8601_to_epoch, today_local_ymd_str,
+    CLEAR_MEMORY_DIVIDER_TEXT, ExecutionMode, LiveChecklistItem, LiveStepState, LiveToolStep,
+    LiveTurnActivity, ModelTokenSummary, QuotaBucket, QuotaInfo, SessionItem, SessionSegmentEntry,
+    SessionTokenSummary, SessionTranscript, TokenBucketTotals, TokenUsageSummary, TranscriptStamp,
+    estimate_step_cost_nanodollars, extract_model_selection, extract_user_request,
+    fallback_messages_for_session, format_iso_local_datetime, local_ymd_days_ago,
+    normalize_model_stat_name, parse_iso8601_to_epoch, today_local_ymd_str,
 };
 use crate::runtime::agy_pool::{
     COMPACT_CHECKPOINT_DONE_REPLY, COMPANION_AGENT_NAME, is_compact_slash_prompt,
@@ -78,6 +78,7 @@ pub fn parse_quota_from_json_str(raw: &str) -> QuotaInfo {
 pub(crate) fn parse_quota_bucket(obj: &Map<String, Value>) -> QuotaBucket {
     QuotaBucket {
         remaining_fraction: obj.get("remaining_fraction").and_then(Value::as_f64),
+        remaining_amount: obj.get("remaining_amount").and_then(Value::as_i64),
         reset_in_seconds: obj.get("reset_in_seconds").and_then(Value::as_i64),
         reset_epoch_secs: obj
             .get("reset_epoch_secs")
@@ -167,6 +168,7 @@ pub(crate) fn write_quota_cache_atomic(cache_path: &Path, quota: &QuotaInfo) -> 
                 k.to_string(),
                 json!({
                     "remaining_fraction": b.remaining_fraction,
+                    "remaining_amount": b.remaining_amount,
                     "reset_in_seconds": b.reset_in_seconds,
                     "reset_epoch_secs": b.reset_epoch_secs,
                 }),
@@ -342,11 +344,22 @@ fn extract_json_error_hint(raw: &str) -> Option<String> {
     None
 }
 
+#[cfg(not(test))]
+pub fn clear_quota_cache_file() {
+    if let Some(p) = quota_cache_path() {
+        let _ = fs::remove_file(p);
+    }
+    set_last_quota_refresh_error(None);
+}
+
 fn is_non_retryable_quota_auth_error(lower: &str) -> bool {
     [
         "not logged into",
         "unauthenticated",
         "permission denied",
+        "permission_denied",
+        "non_retryable_quota_exceeded",
+        "run /logout to sign in with another account",
         "429",
         "rate limit",
     ]
@@ -784,8 +797,85 @@ pub fn check_session_transcript_stamp(session_id: &str) -> Option<TranscriptStam
     path_stamp(&transcript_path_for_session(session_id)?)
 }
 
-pub fn load_session_transcript(session: &SessionItem, default_model: &str) -> SessionTranscript {
-    load_session_transcript_in_dir(antigravity_cli_dir().as_deref(), session, default_model)
+pub fn load_session_transcript_with_segments(
+    session: &SessionItem,
+    default_model: &str,
+    segment: Option<&SessionSegmentEntry>,
+) -> SessionTranscript {
+    load_session_transcript_with_segments_in_dir(
+        antigravity_cli_dir().as_deref(),
+        session,
+        default_model,
+        segment,
+    )
+}
+
+pub(crate) fn load_session_transcript_with_segments_in_dir(
+    base_dir: Option<&Path>,
+    session: &SessionItem,
+    default_model: &str,
+    segment: Option<&SessionSegmentEntry>,
+) -> SessionTranscript {
+    let Some(seg) = segment else {
+        return load_session_transcript_in_dir(base_dir, session, default_model);
+    };
+    let mut combined_messages = Vec::new();
+    let mut detected_model = default_model.to_string();
+    let mut last_stamp = None;
+    let total_priors = seg.prior_backend_ids.len();
+    for (idx, prior_id) in seg.prior_backend_ids.iter().enumerate() {
+        let has_file = base_dir
+            .map(|d| transcript_path_in_dir(d, prior_id).exists())
+            .unwrap_or(false);
+        if has_file {
+            let mut seg_sess = session.clone();
+            seg_sess.id = prior_id.clone();
+            let tr = load_session_transcript_in_dir(base_dir, &seg_sess, &detected_model);
+            detected_model = tr.model_name;
+            if tr.stamp.is_some() {
+                last_stamp = tr.stamp;
+            }
+            combined_messages.extend(tr.messages);
+        }
+        let divider_ts = if idx + 1 == total_priors {
+            seg.cleared_at.clone().unwrap_or_default()
+        } else {
+            String::new()
+        };
+        combined_messages.push(ChatMessage {
+            role: MessageRole::System,
+            timestamp: divider_ts,
+            thinking: None,
+            content: CLEAR_MEMORY_DIVIDER_TEXT.to_string(),
+        });
+    }
+    if let Some(active_id) = seg.active_backend_id.as_deref() {
+        let mut active_sess = session.clone();
+        active_sess.id = active_id.to_string();
+        let active_tr = load_session_transcript_in_dir(base_dir, &active_sess, &detected_model);
+        let active_has_file = base_dir
+            .map(|d| transcript_path_in_dir(d, active_id).exists())
+            .unwrap_or(false);
+        if active_has_file {
+            combined_messages.extend(active_tr.messages);
+        }
+        return SessionTranscript {
+            messages: combined_messages,
+            model_name: active_tr.model_name,
+            context_tokens: active_tr.context_tokens,
+            token_speed_tps: active_tr.token_speed_tps,
+            is_turn_pending: active_tr.is_turn_pending,
+            stamp: active_tr.stamp.or(last_stamp),
+        };
+    }
+    SessionTranscript {
+        messages: combined_messages,
+        model_name: detected_model,
+        context_tokens: 0,
+        token_speed_tps: None,
+        is_turn_pending: false,
+        stamp: last_stamp,
+    }
 }
 
 fn empty_transcript(
@@ -1175,6 +1265,9 @@ pub fn collect_token_usage_summary_in_dir(
         HashMap::<String, TokenBucketTotals>::new(),
     );
 
+    let segment_secondary_to_logical = crate::runtime::json_store::SESSION_SEGMENTS_STORE
+        .read_from_path(&crate::runtime::json_store::SESSION_SEGMENTS_STORE.path_in_dir(cli_dir))
+        .secondary_backend_to_logical();
     for sid in &seen_ids {
         if prev.hidden_companion_ids.contains(sid) {
             continue;
@@ -1191,7 +1284,11 @@ pub fn collect_token_usage_summary_in_dir(
         }
         let mut owner = sid.clone();
         for _ in 0..8 {
-            match prev.parent_map.get(&owner) {
+            match prev
+                .parent_map
+                .get(&owner)
+                .or_else(|| segment_secondary_to_logical.get(&owner))
+            {
                 Some(p) if !p.is_empty() && p != &owner => owner = p.clone(),
                 _ => break,
             }

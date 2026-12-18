@@ -40,6 +40,7 @@ pub struct AgyTurnOutcome {
 #[derive(Debug, Clone)]
 pub struct AgyTurnRequest {
     pub requested_session_id: String,
+    pub ui_session_id: Option<String>,
     pub workspace_dir: String,
     pub model_display: String,
     pub exec_mode: ExecutionMode,
@@ -762,7 +763,20 @@ pub fn run_agy_update() -> AgyUpdateOutcome {
 
 #[rustfmt::skip]
 pub(crate) fn is_transient_agy_network_error(raw: &str) -> bool {
-    const NON_RETRY: &[&str] = &["quota", "rate limit", "429", "unauthenticated", "not logged into", "permission denied", "invalid_argument", "invalid argument"];
+    const NON_RETRY: &[&str] = &[
+        "quota",
+        "non_retryable_quota_exceeded",
+        "rate limit",
+        "429",
+        "unauthenticated",
+        "not logged into",
+        "permission denied",
+        "permission_denied",
+        "run /logout to sign in with another account",
+        "not available in print mode",
+        "invalid_argument",
+        "invalid argument",
+    ];
     const TRANSIENT: &[&str] = &[
         ": eof", "unexpected eof", "connection reset by peer", "connection reset", "connection refused",
         "tls handshake timeout", "timeout awaiting response headers", "stream idle timeout", "i/o timeout",
@@ -1083,6 +1097,39 @@ pub(crate) fn spawn_child_with_parent_death_sig(cmd: Command) -> io::Result<Chil
             attach_linux_parent_death_signal(&mut fb);
             spawn_with_etxtbsy_retry(&mut fb)
         }
+    }
+}
+
+#[cfg(not(test))]
+pub fn run_agy_subcommand_cli(args: &[&str], timeout: Duration) -> Result<String, String> {
+    run_agy_subcommand_with_bin(&resolve_agy_binary(), args, timeout)
+}
+
+pub(crate) fn run_agy_subcommand_with_bin(
+    agy_bin: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, String> {
+    let mut cmd = Command::new(agy_bin);
+    cmd.args(args);
+    if Path::new("/tmp").is_dir() {
+        cmd.current_dir("/tmp");
+    }
+    let out = run_command_output_with_timeout(&mut cmd, timeout)
+        .map_err(|e| format!("无法执行 `agy {}`：{e}", args.join(" ")))?;
+    let stdout = clean_cli_terminal_output(&String::from_utf8_lossy(&out.stdout));
+    let stderr = clean_cli_terminal_output(&String::from_utf8_lossy(&out.stderr));
+    if out.status.success() {
+        Ok(if !stdout.is_empty() { stdout } else { stderr })
+    } else {
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("退出码 {:?}", out.status.code())
+        };
+        Err(detail)
     }
 }
 
@@ -1573,6 +1620,7 @@ fn execute_turn_on_worker(
 fn run_agy_turn_once(
     agy_bin: &Path,
     session_id: &str,
+    ui_session_id: &str,
     resume_existing: bool,
     workspace_dir: &str,
     extra_dirs: &[PathBuf],
@@ -1604,7 +1652,7 @@ fn run_agy_turn_once(
     let mut fresh = match PersistentAgyWorker::spawn(
         agy_bin,
         resume_existing.then_some(session_id),
-        Some(session_id),
+        Some(ui_session_id),
         workspace_dir,
         extra_dirs,
         model_slug,
@@ -1663,6 +1711,7 @@ pub(crate) fn run_agy_turn_cancellable_in_dir(
 ) -> AgyTurnOutcome {
     let AgyTurnRequest {
         requested_session_id,
+        ui_session_id,
         workspace_dir,
         model_display,
         exec_mode,
@@ -1670,6 +1719,11 @@ pub(crate) fn run_agy_turn_cancellable_in_dir(
         custom_title,
         orchestrator_settings_json,
     } = req;
+    let ask_ui_sid = ui_session_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&requested_session_id)
+        .to_string();
     let initial_resume = allow_db_lookup && has_real_conversation_db(&requested_session_id);
     let mut cur_sid = requested_session_id.clone();
     let extra_dirs = extract_extra_add_dirs_from_prompt(&prompt, &workspace_dir);
@@ -1692,6 +1746,7 @@ pub(crate) fn run_agy_turn_cancellable_in_dir(
         let (res, kept) = run_agy_turn_once(
             agy_bin,
             &cur_sid,
+            &ask_ui_sid,
             resume,
             &workspace_dir,
             &extra_dirs,

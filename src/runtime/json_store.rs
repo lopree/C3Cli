@@ -2,8 +2,9 @@
 
 use crate::domain::{
     ArchiveStore, DiscoveredAgyModel, FxRatesSnapshot, OrchestratorConfig, PinnedStore,
-    PrivateModeConfig, TodoItem, UiSettings, WindowDimensions, is_orchestrator_model,
-    orchestrator_variant_to_planner_family, prune_expired_todos, split_model_and_tier,
+    PrivateModeConfig, SessionSegmentsStore, TodoItem, UiSettings, WindowDimensions,
+    is_orchestrator_model, orchestrator_variant_to_planner_family, prune_expired_todos,
+    split_model_and_tier,
 };
 use crate::runtime::antigravity_cli_dir;
 use serde::{Serialize, de::DeserializeOwned};
@@ -259,6 +260,7 @@ json_stores! {
     ORCHESTRATOR_STORE: (OrchestratorConfig) = ("settings.json", read_orch, |p, c| update_settings_key(p, "orchestrator", json!({ "planner": c.planner, "executor": c.executor })));
     MODELS_CACHE_STORE: (Vec<DiscoveredAgyModel>) = ("ratatui_models_cache.json", load_json_or_default, save_json_atomic);
     QUOTA_CACHE_STORE: (Option<Value>, Value) = ("ratatui_quota_cache.json", load_json_opt, save_json_atomic);
+    SESSION_SEGMENTS_STORE: (SessionSegmentsStore) = ("ratatui_session_segments.json", |p| { let mut s = load_json_or_default::<SessionSegmentsStore>(p); s.normalize(); s }, |p, s| { let mut n = s.clone(); n.normalize(); save_json_atomic(p, &n) });
 }
 
 pub fn load_default_model() -> String {

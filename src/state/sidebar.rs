@@ -237,7 +237,13 @@ impl App {
         if !self.runtime.is_live() {
             return false;
         }
-        let mut latest = self.runtime.alive_workers();
+        let sec_map = self.session_segments.secondary_backend_to_logical();
+        let mut latest: HashSet<String> = self
+            .runtime
+            .alive_workers()
+            .into_iter()
+            .map(|id| sec_map.get(&id).cloned().unwrap_or(id))
+            .collect();
         for id in self.active_agy_turns.keys() {
             latest.remove(id);
         }
@@ -255,7 +261,9 @@ impl App {
     }
 
     pub(crate) fn evict_worker_and_sync(&mut self, sid: &str) {
-        self.runtime.evict_worker(sid);
+        for bid in self.session_segments.all_backend_ids_for(sid) {
+            self.runtime.evict_worker(&bid);
+        }
         self.resident_pool_session_ids.remove(sid);
         let _ = self.refresh_resident_pool_from_backend();
     }
@@ -1603,7 +1611,14 @@ impl App {
             .map(|s| s.workspace.clone());
         self.evict_worker_and_sync(session_id);
         self.pending_session_notices.remove(session_id);
+        let extra_backend_ids = self.session_segments.remove_logical(session_id);
+        if !extra_backend_ids.is_empty() {
+            self.runtime.save_session_segments(&self.session_segments);
+        }
         self.runtime.delete_session(session_id);
+        for eid in extra_backend_ids {
+            self.runtime.delete_session(&eid);
+        }
         let mut pin_dirty = self.pinned_ids.remove(session_id);
         if self.archived_ids.remove(session_id)
             | self.archived_session_folders.remove(session_id).is_some()
@@ -1741,10 +1756,15 @@ impl App {
             std::env::var("HOME").unwrap_or_else(|_| raw_ws.into())
         };
         let sid_opt = meta.as_ref().map(|(id, _, _)| id.as_str());
-        let has_real = sid_opt.is_some_and(has_real_conversation_db);
+        let eff_backend = sid_opt
+            .and_then(|id| self.session_segments.effective_backend_id(id))
+            .map(str::to_string);
+        let has_real = eff_backend.as_deref().is_some_and(has_real_conversation_db);
         if self.runtime.is_live() {
             if let Some(cid) = sid_opt {
-                self.runtime.evict_worker(cid);
+                for bid in self.session_segments.all_backend_ids_for(cid) {
+                    self.runtime.evict_worker(&bid);
+                }
                 if self.resident_pool_session_ids.remove(cid)
                     | self.refresh_resident_pool_from_backend()
                 {
@@ -1754,7 +1774,7 @@ impl App {
             self.runtime.launch_cli(
                 &target_ws,
                 resolve_agy_binary(),
-                build_session_cli_args(sid_opt, has_real),
+                build_session_cli_args(eff_backend.as_deref(), has_real),
             );
         }
         let toast = if has_real && let Some((_, title, _)) = meta {

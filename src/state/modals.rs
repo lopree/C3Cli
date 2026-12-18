@@ -185,6 +185,7 @@ impl App {
             ModalState::Confirm(ConfirmKind::DeleteSession { session_id, .. }) => {
                 self.delete_session_by_id(&session_id)
             }
+            ModalState::Confirm(ConfirmKind::Logout) => self.execute_logout(),
             other => self.modal = other,
         }
     }

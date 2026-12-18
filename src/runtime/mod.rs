@@ -211,6 +211,7 @@ mod tests {
     ) -> AgyTurnRequest {
         AgyTurnRequest {
             requested_session_id: sid.into(),
+            ui_session_id: None,
             workspace_dir: ws.into(),
             model_display: model.into(),
             exec_mode,
@@ -3145,5 +3146,213 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
         assert!(got_max);
 
         let _ = fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn session_segments_clear_stitches_history_hides_secondary_rows_and_rolls_up_tokens() {
+        let base = temp_test_dir("rt_seg");
+        let mut store = SessionSegmentsStore::default();
+        let (changed, prev) = store.clear_session("seg-root", "2026-12-18 12:00:00".into());
+        assert!(changed);
+        assert_eq!(prev.as_deref(), Some("seg-root"));
+        assert!(store.is_awaiting_fresh_context("seg-root"));
+        assert_eq!(store.effective_backend_id("seg-root"), None);
+
+        let (changed_again, _) = store.clear_session("seg-root", "2026-12-18 12:01:00".into());
+        assert!(!changed_again);
+
+        write_brain_transcript(
+            &base,
+            "seg-root",
+            concat!(
+                r#"{"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-18T03:00:00Z","content":"第一段旧问题"}"#,
+                "\n",
+                r#"{"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-18T03:00:05Z","content":"第一段旧回答","input_tokens":12000,"cache_read_tokens":4000,"output_tokens":500}"#,
+                "\n"
+            ),
+        );
+        let sess = rt_sess(
+            "seg-root",
+            "分段记忆会话",
+            "/tmp/ws_seg",
+            "2026-12-18 11:00:00",
+        );
+        let tr_awaiting = load_session_transcript_with_segments_in_dir(
+            Some(&base),
+            &sess,
+            "Gemini 4 Hydrogen (High)",
+            store.sessions.get("seg-root"),
+        );
+        assert_eq!(tr_awaiting.context_tokens, 0);
+        assert!(!tr_awaiting.is_turn_pending);
+        assert!(
+            tr_awaiting
+                .messages
+                .iter()
+                .any(|m| m.content == "第一段旧问题")
+        );
+        assert!(
+            tr_awaiting
+                .messages
+                .iter()
+                .any(|m| m.content == "第一段旧回答")
+        );
+        assert_eq!(
+            tr_awaiting.messages.last().map(|m| m.content.as_str()),
+            Some(CLEAR_MEMORY_DIVIDER_TEXT)
+        );
+
+        assert!(store.bind_active_backend("seg-root", "seg-fresh-2".into()));
+        assert!(!store.is_awaiting_fresh_context("seg-root"));
+        assert_eq!(store.effective_backend_id("seg-root"), Some("seg-fresh-2"));
+        assert_eq!(
+            store.all_backend_ids_for("seg-root"),
+            vec!["seg-root".to_string(), "seg-fresh-2".to_string()]
+        );
+
+        let seg_file = SESSION_SEGMENTS_STORE.path_in_dir(&base);
+        SESSION_SEGMENTS_STORE
+            .write_to_path(&seg_file, &store)
+            .unwrap();
+        let reloaded = SESSION_SEGMENTS_STORE.read_from_path(&seg_file);
+        assert_eq!(reloaded, store);
+
+        write_brain_transcript(
+            &base,
+            "seg-fresh-2",
+            concat!(
+                r#"{"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-18T04:00:00Z","content":"清空后的新问题"}"#,
+                "\n",
+                r#"{"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-18T04:00:05Z","content":"全新上下文回答","input_tokens":800,"cache_read_tokens":200,"output_tokens":150}"#,
+                "\n"
+            ),
+        );
+        let tr_stitched = load_session_transcript_with_segments_in_dir(
+            Some(&base),
+            &sess,
+            "Gemini 4 Hydrogen (High)",
+            reloaded.sessions.get("seg-root"),
+        );
+        assert_eq!(tr_stitched.context_tokens, 1000);
+        let contents: Vec<&str> = tr_stitched
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
+        let pos_old = contents.iter().position(|c| *c == "第一段旧回答").unwrap();
+        let pos_div = contents
+            .iter()
+            .position(|c| *c == CLEAR_MEMORY_DIVIDER_TEXT)
+            .unwrap();
+        let pos_new = contents
+            .iter()
+            .position(|c| *c == "全新上下文回答")
+            .unwrap();
+        assert!(pos_old < pos_div && pos_div < pos_new);
+
+        let db_path = base.join("conversation_summaries.db");
+        {
+            let conn = create_test_summaries_db(&db_path);
+            conn.execute(
+                "INSERT INTO conversation_summaries (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth) VALUES ('seg-root', '分段记忆会话', 'old', 2, '2026-12-18T03:00:05Z', '[\"file:///tmp/ws_seg\"]', 'DONE', '', '', '', '', 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth) VALUES ('seg-fresh-2', '新段标题', 'new', 2, '2026-12-18T04:05:00Z', '[\"file:///tmp/ws_seg\"]', 'DONE', '', '', '', '', 0)",
+                [],
+            )
+            .unwrap();
+        }
+        let db_sessions = load_sessions_from_db_with_repairs(&db_path, false).unwrap();
+        assert_eq!(db_sessions.len(), 1);
+        assert_eq!(db_sessions[0].id, "seg-root");
+        assert!(db_sessions[0].updated_at.contains("2026-12-18"));
+
+        let summary = collect_token_usage_summary_in_dir(
+            &base,
+            &db_sessions,
+            Some("seg-root"),
+            "2026-12-18",
+            "2026-12-12",
+        );
+        assert_eq!(summary.session_count, 1);
+        assert_eq!(summary.per_session[0].session_id, "seg-root");
+        assert_eq!(summary.per_session[0].totals.total(), 17_650);
+        assert_eq!(summary.current_session.total(), 17_650);
+    }
+
+    #[test]
+    fn agy_160_counted_quota_non_retryable_errors_carbon_rate_and_subcommand_cli() {
+        let json = r#"{
+            "groups": [
+                {
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {"id": "gemini-weekly", "window": "weekly", "remaining_amount": 42, "reset_time": "2026-12-25T00:00:00Z"},
+                        {"id": "gemini-5h", "window": "5h"}
+                    ]
+                },
+                {
+                    "name": "Claude and GPT models",
+                    "buckets": [
+                        {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.85},
+                        {"id": "3p-5h", "window": "5h", "remaining_amount": 10}
+                    ]
+                }
+            ]
+        }"#;
+        let q = parse_quota_from_json_str(json);
+        assert!(q.has_any_bucket());
+        assert_eq!(
+            q.gemini_weekly.as_ref().and_then(|b| b.remaining_amount),
+            Some(42)
+        );
+        assert_eq!(q.format_weekly("Gemini 4 Hydrogen (High)", false), "42次");
+        assert!(q.gemini_5h.as_ref().is_none_or(|b| !b.has_data()));
+        assert_eq!(q.format_5h("Gemini 4 Hydrogen (High)", false), "--");
+        assert_eq!(q.format_weekly("Claude Opus 4.6", false), "85.0%");
+        assert_eq!(q.format_5h("Claude Opus 4.6", false), "10次");
+
+        for msg in [
+            "NON_RETRYABLE_QUOTA_EXCEEDED: quota exhausted",
+            "Run /logout to sign in with another account.",
+            "error: /fork is not available in print mode",
+            "PERMISSION_DENIED: access denied",
+        ] {
+            assert!(
+                !is_transient_agy_network_error(msg),
+                "must fail fast without retry: {msg}"
+            );
+        }
+
+        let (carbon_in, carbon_cache, carbon_out) =
+            api_rates_nanodollars_per_token("Gemini 4 Carbon (High)");
+        assert_eq!((carbon_in, carbon_cache, carbon_out), (2_000, 100, 10_000));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let base = temp_test_dir("rt_subcmd");
+            let mock_bin = base.join("mock_agy.sh");
+            fs::write(
+                &mock_bin,
+                "#!/bin/sh\nif [ \"$1\" = \"remote-control\" ]; then\n  printf '\\033[32mstatus: stopped\\033[0m\\n'\n  exit 0\nelse\n  echo 'mock error detail' >&2\n  exit 2\nfi\n",
+            )
+            .unwrap();
+            fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let ok = run_agy_subcommand_with_bin(
+                &mock_bin,
+                &["remote-control", "status"],
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            assert_eq!(ok, "status: stopped");
+
+            let err = run_agy_subcommand_with_bin(&mock_bin, &["logout"], Duration::from_secs(5))
+                .unwrap_err();
+            assert!(err.contains("mock error detail"), "err={err}");
+        }
     }
 }

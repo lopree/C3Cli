@@ -33,7 +33,7 @@
 - `ui_settings.json`（主题/字号）、`ratatui_window_size.json`、`ratatui_last_session.json`
 - `ratatui_pinned_sessions.json`、`ratatui_archived_sessions.json`、`ratatui_private_mode.json`、`ratatui_collapsed_workspaces.json`
 - `ratatui_session_models.json`（按 `session_id` 独立绑定模型，切换会话或重启优先还原）
-- `ratatui_session_titles.json`、`ratatui_outline_labels.json`、`ratatui_created_sessions.json`、`ratatui_todos.json`、`ratatui_quota_cache.json`、`ratatui_fx_cache.json`、`ratatui_models_cache.json`
+- `ratatui_session_titles.json`、`ratatui_outline_labels.json`、`ratatui_created_sessions.json`、`ratatui_session_segments.json`（`/clear` 记忆分段映射，保持同会话历史可见但下文零上下文）、`ratatui_todos.json`、`ratatui_quota_cache.json`、`ratatui_fx_cache.json`、`ratatui_models_cache.json`
 - `settings.json`（由 `agy` 与客户端共享，Orchestrator 配置写入 `"orchestrator": {"planner", "executor"}`）
 
 ## 4. 关键技术约束与避坑铁律（4 项核心红线已由自动化 Lint 单测与 CI 强制门禁）

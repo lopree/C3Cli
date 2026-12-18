@@ -20,21 +20,22 @@ use crate::runtime::{AppRuntime, RuntimePort};
 use crate::sessions::{
     ARCHIVE_STORE_FILE, COLLAPSED_WORKSPACES_STORE, FX_CACHE_STORE, LAST_SESSION_STORE,
     ORCHESTRATOR_STORE, OUTLINE_LABELS_STORE, PINNED_SESSIONS_STORE, PRIVATE_MODE_STORE,
-    SESSION_MODELS_STORE, UI_SETTINGS_STORE, WINDOW_SIZE_STORE, alive_persistent_agy_worker_ids,
-    collect_token_usage_summary, load_default_model, load_sessions_from_default_db,
-    load_today_todos, resolve_initial_session_index,
+    SESSION_MODELS_STORE, SESSION_SEGMENTS_STORE, UI_SETTINGS_STORE, WINDOW_SIZE_STORE,
+    alive_persistent_agy_worker_ids, collect_token_usage_summary, load_default_model,
+    load_sessions_from_default_db, load_today_todos, resolve_initial_session_index,
 };
 use crate::sessions::{
     AgyTurnOutcome, AgyUpdateOutcome, BtwOutcome, CategorizedSkillEntry, CpuTickSample,
     DiscoveredAgyModel, ExecutionMode, FxRatesSnapshot, HostIpcClient, IncomingAgentQuestion,
     InstalledSkillInfo, LiveTurnActivity, MemUsageSnapshot, NativeFileDialogOutcome,
-    OrchestratorConfig, PrivacyPolicy, QuotaInfo, RightFileEntry, SessionItem, TodoItem,
-    TokenUsageSummary, TranscriptStamp, TurnChildSlot, UiSettings, WindowDimensions,
-    check_session_transcript_stamp, check_statusline_stamp, compute_cpu_usage_pct,
-    extract_live_turn_activity, fallback_sessions, group_sessions_by_workspace_with_pins,
-    is_quota_refresh_in_flight, is_session_locked_by_other_process, load_quota_info,
-    load_session_transcript, load_statusline_snapshot, now_local_datetime_str, prune_expired_todos,
-    read_proc_meminfo, read_proc_stat_cpu, store_discovered_models_cache, today_local_ymd_str,
+    OrchestratorConfig, PrivacyPolicy, QuotaInfo, RightFileEntry, SessionItem,
+    SessionSegmentsStore, TodoItem, TokenUsageSummary, TranscriptStamp, TurnChildSlot, UiSettings,
+    WindowDimensions, check_session_transcript_stamp, check_statusline_stamp,
+    compute_cpu_usage_pct, extract_live_turn_activity, fallback_sessions,
+    group_sessions_by_workspace_with_pins, is_quota_refresh_in_flight,
+    is_session_locked_by_other_process, load_quota_info, load_session_transcript_with_segments,
+    load_statusline_snapshot, now_local_datetime_str, prune_expired_todos, read_proc_meminfo,
+    read_proc_stat_cpu, store_discovered_models_cache, today_local_ymd_str,
 };
 #[cfg(test)]
 use crate::theme::FONT_OPTIONS;
@@ -95,6 +96,8 @@ pub enum BgEvent {
 
 pub(crate) struct ActiveAgyTurn {
     pub(crate) session_id: String,
+    pub(crate) backend_session_id: String,
+    pub(crate) is_segmented_turn: bool,
     pub(crate) user_prompt: String,
     pub(crate) user_timestamp: String,
     pub(crate) started_at: Instant,
@@ -116,7 +119,8 @@ pub(crate) struct ActiveBtwTurn {
 pub struct App {
     pub should_quit: bool, pub ui_settings: UiSettings, pub last_settings_tab: SettingsTab, pub theme: Theme,
     pub modal: ModalState, pub hits: HitZones, pub default_model: String, pub model_name: String,
-    pub session_models: HashMap<String, String>, pub orchestrator_config: OrchestratorConfig,
+    pub session_models: HashMap<String, String>, pub session_segments: SessionSegmentsStore,
+    pub orchestrator_config: OrchestratorConfig,
     pub exec_mode: ExecutionMode, pub workspace_path: String, pub quota: QuotaInfo,
     pub sessions: Vec<SessionItem>, pub pinned_ids: HashSet<String>, pub pinned_workspaces: HashSet<String>,
     pub expanded_pinned_workspaces: HashSet<String>, pub pinned_section_collapsed: bool,
@@ -236,6 +240,7 @@ impl App {
             should_quit: false, ui_settings, last_settings_tab: SettingsTab::default(), theme,
             modal: ModalState::None, hits: HitZones::default(),
             model_name: "Gemini".into(), default_model: "Gemini".into(), session_models: HashMap::new(),
+            session_segments: SessionSegmentsStore::default(),
             orchestrator_config: OrchestratorConfig::default(), exec_mode: ExecutionMode::Auto,
             workspace_path: "/mnt/mydata/Antigravity".into(), quota: QuotaInfo::default(),
             sessions: group_sessions_by_workspace_with_pins(fallback_sessions(), &HashSet::new()),
@@ -351,6 +356,7 @@ impl App {
         app.model_name = default_model.clone();
         app.default_model = default_model;
         app.session_models = SESSION_MODELS_STORE.load();
+        app.session_segments = SESSION_SEGMENTS_STORE.load();
         app.orchestrator_config = ORCHESTRATOR_STORE.load();
         app.quota = snap.quota;
         app.last_statusline_stamp = snap.stamp;
@@ -378,6 +384,7 @@ impl App {
             .load()
             .unwrap_or_else(FxRatesSnapshot::default_baseline);
         app.resident_pool_session_ids = alive_persistent_agy_worker_ids();
+        let _ = app.refresh_resident_pool_from_backend();
         app.window_dims = WINDOW_SIZE_STORE.load().unwrap_or_default();
         app.prev_cpu_sample = prev_cpu;
         app.sys_cpu_pct =
@@ -653,11 +660,19 @@ impl App {
             && self.local_pending_reply.is_none()
             && self.active_turn_for_current_session().is_none()
             && let Some(session) = self.active_session().cloned()
-            && check_session_transcript_stamp(&session.id) != self.last_transcript_stamp
+            && self
+                .session_segments
+                .effective_backend_id(&session.id)
+                .and_then(check_session_transcript_stamp)
+                != self.last_transcript_stamp
         {
             changed = true;
             let was_pending = self.transcript_pending;
-            let tr = load_session_transcript(&session, &self.default_model);
+            let tr = load_session_transcript_with_segments(
+                &session,
+                &self.default_model,
+                self.session_segments.sessions.get(&session.id),
+            );
             self.messages = tr.messages;
             self.invalidate_chat_cache();
             self.model_name = self.resolve_model_for_session(&session.id, tr.model_name);
@@ -793,8 +808,17 @@ impl App {
                             .map(|m| m.content.as_str())
                     })
                     .unwrap_or("当前对话任务");
+                let activity_backend_id = self
+                    .active_turn_for_current_session()
+                    .map(|t| t.backend_session_id.as_str())
+                    .or_else(|| {
+                        active_sid
+                            .as_deref()
+                            .and_then(|s| self.session_segments.effective_backend_id(s))
+                    })
+                    .unwrap_or("");
                 self.live_turn_activity = extract_live_turn_activity(
-                    active_sid.as_deref().unwrap_or(""),
+                    activity_backend_id,
                     prompt,
                     self.exec_mode,
                     self.waiting_elapsed_secs(),

@@ -657,6 +657,24 @@ fn render_confirm_modal(frame: &mut Frame, app: &mut App, full: Rect, kind: &Con
                 )),
             ],
         ),
+        ConfirmKind::Logout => (
+            58,
+            " 确认退出登录 ",
+            false,
+            " [Enter 确认登出] ",
+            vec![
+                Line::from(spb(
+                    "确认退出当前 AntiGravity 账号登录吗？",
+                    t.fg_primary,
+                    bg,
+                )),
+                Line::from(sp(
+                    "将停止在途任务、清除本地登录凭据与配额缓存，需重新执行 agy login 登录。",
+                    t.fg_muted,
+                    bg,
+                )),
+            ],
+        ),
         ConfirmKind::Quit => (
             52,
             " 确认退出 ",

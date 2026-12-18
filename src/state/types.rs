@@ -475,6 +475,7 @@ pub struct PromptModalState {
 #[derive(Debug, Clone)]
 pub enum ConfirmKind {
     DeleteSession { session_id: String, title: String },
+    Logout,
     Quit,
 }
 
@@ -600,7 +601,7 @@ slash_cmds! {
     ("/keybindings", [], "", "打开设置面板查看全部快捷键说明", Local, false),
     ("/theme", [], "[主题名]", "直达「主题配色」页或直接切换指定主题", Local, false),
     ("/font", [], "", "直达设置面板「字体设置」页", Local, false),
-    ("/clear", [], "", "清空当前屏幕对话显示", Local, false),
+    ("/clear", [], "", "清除当前会话记忆（保留历史记录，后续对话不附带此前上下文）", Local, false),
     ("/refresh", [], "", "刷新工作区会话、改动产物、技能、模型列表与配额（F5）", Local, false),
     ("/fold", [], "", "折叠或展开当前所属工作区（F4）", Local, false),
     ("/delete", [], "", "确认并删除当前选中会话（Ctrl+D）", Local, false),
@@ -630,25 +631,23 @@ slash_cmds! {
     ("/automation", [], "<定时需求>", "交互式创建周期性后台定时自动化任务", Agy, true),
     ("/swarm", [], "<协作任务|board>", "启动多智能体 Swarm 协作看板", Agy, true),
     ("/codesearch", ["/cs", "/search"], "<关键词>", "在当前工作区中快速检索代码（支持 -F 字面搜索）", Agy, true),
-    ("/fork", ["/branch"], "[项目ID或标题]", "从当前会话分叉出一个新分支继续探索", Agy, false),
-    ("/rewind", ["/undo"], "", "回退当前会话到之前的检查点", Agy, false),
-    ("/remote-control", [], "[on|off]", "开启或管理 CLI 远程控制连接", Agy, false),
+    ("/fork", ["/branch"], "[项目ID或标题]", "仅原生 CLI 交互模式支持：点击右上角 [ CLI ] 或运行 /cli 执行分叉", Local, false),
+    ("/rewind", ["/undo"], "", "仅原生 CLI 交互模式支持：点击右上角 [ CLI ] 或运行 /cli 回退检查点", Local, false),
+    ("/remote-control", [], "[start|status|stop]", "查看或管理 CLI 远程控制服务（调用 agy remote-control 子命令）", Local, false),
     ("/browser", [], "<网页任务>", "调用浏览器检索网页或交互测试 Web 应用", Agy, true),
     ("/skills", [], "[reload]", "列出可用 Skills 清单，或 /skills reload 重新扫描本地技能", Agy, false),
-    ("/projects", [], "", "查看与管理 Antigravity 项目", Agy, false),
-    ("/statusline", [], "", "查看或配置状态栏显示", Agy, false),
-    ("/title", [], "[on|off]", "查看或开关终端窗口标题自动更新", Agy, false),
-    ("/voice", [], "[live|dictate]", "语音对话或语音听写提示词", Agy, false),
-    ("/record", [], "", "直接启动语音听写录入提示词", Agy, false),
-    ("/credentials", ["/creds"], "[list|delete]", "管理云端凭据（适用于 --remote-agent 会话）", Agy, false),
-    ("/feedback", [], "[反馈内容]", "向 Antigravity 提交产品反馈", Agy, false),
+    ("/projects", [], "", "仅原生 CLI 交互模式支持：点击右上角 [ CLI ] 或运行 /cli 管理项目", Local, false),
+    ("/voice", [], "[live|dictate]", "仅原生 CLI 交互模式支持：点击右上角 [ CLI ] 或运行 /cli 使用语音", Local, false),
+    ("/record", [], "", "仅原生 CLI 交互模式支持：点击右上角 [ CLI ] 或运行 /cli 语音听写", Local, false),
+    ("/credentials", ["/creds"], "[list|delete]", "仅原生 CLI 交互模式支持：点击右上角 [ CLI ] 或运行 /cli 管理云端凭据", Local, false),
+    ("/feedback", [], "[反馈内容]", "仅原生 CLI 交互模式支持：点击右上角 [ CLI ] 或运行 /cli 提交反馈", Local, false),
     ("/credits", [], "", "查询账户剩余 G1 积分与升级链接", Agy, false),
     ("/changelog", [], "", "查看 Antigravity CLI 版本更新日志", Agy, false),
     ("/agents", [], "", "列出当前可用的自定义子智能体", Agy, false),
     ("/hooks", [], "", "查看或管理生命周期事件 Hooks 配置", Agy, false),
     ("/permissions", [], "", "查看当前工具执行权限策略", Agy, false),
     ("/plugin", ["/plugins"], "[子命令]", "查看与管理已安装的 Antigravity 插件", Agy, false),
-    ("/logout", [], "", "退出当前登录账号", Agy, false),
+    ("/logout", [], "", "确认后退出当前登录账号并清理在途任务与缓存配额", Local, false),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

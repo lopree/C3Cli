@@ -1,6 +1,6 @@
 use crate::domain::{
-    ArchiveStore, OrchestratorConfig, PinnedStore, SessionItem, TodoItem, UiSettings,
-    WindowDimensions,
+    ArchiveStore, OrchestratorConfig, PinnedStore, SessionItem, SessionSegmentsStore, TodoItem,
+    UiSettings, WindowDimensions,
 };
 use crate::runtime::sqlite_repo::generate_session_uuid;
 #[cfg(not(test))]
@@ -8,21 +8,25 @@ use crate::runtime::{
     agy_pool::{
         alive_persistent_agy_worker_ids, evict_persistent_agy_worker,
         launch_session_cli_in_default_terminal, reap_expired_persistent_agy_workers,
+        run_agy_subcommand_cli,
     },
     antigravity_config_dir,
     host_ipc::{enqueue_host_window_move, enqueue_host_window_resize},
     json_store::{
         ARCHIVE_STORE_FILE, COLLAPSED_WORKSPACES_STORE, LAST_SESSION_STORE, ORCHESTRATOR_STORE,
         OUTLINE_LABELS_STORE, PINNED_SESSIONS_STORE, PRIVATE_MODE_STORE, SESSION_MODELS_STORE,
-        TODOS_STORE, UI_SETTINGS_STORE, WINDOW_SIZE_STORE, save_default_model,
+        SESSION_SEGMENTS_STORE, TODOS_STORE, UI_SETTINGS_STORE, WINDOW_SIZE_STORE,
+        save_default_model,
     },
     sqlite_repo::{
         create_session_in_storage, delete_session_in_storage, rename_session_in_storage,
     },
+    transcript_tail::clear_quota_cache_file,
     workspace_scan::{cached_system_font_env, rename_artifact_on_disk},
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 fn make_hermetic_session(workspace: &str, title: &str) -> SessionItem {
     SessionItem {
@@ -59,6 +63,7 @@ define_runtime_port! {
     fn save_orchestrator_config(&self, _cfg: &OrchestratorConfig) {}
     fn save_todos(&self, _items: &[TodoItem]) {}
     fn save_outline_labels(&self, _labels: &HashMap<String, HashMap<usize, String>>) {}
+    fn save_session_segments(&self, _store: &SessionSegmentsStore) {}
     fn save_last_session(&self, _session_id: &str) {}
     fn rename_session(&self, _session_id: &str, _new_title: &str) {}
     fn delete_session(&self, _session_id: &str) {}
@@ -66,6 +71,8 @@ define_runtime_port! {
     fn evict_worker(&self, _session_id: &str) {}
     fn reap_idle_workers(&self) -> Vec<String> { Vec::new() }
     fn alive_workers(&self) -> HashSet<String> { HashSet::new() }
+    fn run_agy_subcommand(&self, _args: &[&str], _timeout: Duration) -> Result<String, String> { Ok(String::new()) }
+    fn clear_quota_cache(&self) {}
     fn enqueue_window_move(&self, _dx: i32, _dy: i32) {}
     fn enqueue_window_resize(&self, _dims: WindowDimensions) {}
     fn launch_cli(&self, _workspace: &str, _agy_bin: PathBuf, _agy_args: Vec<String>) {}
@@ -98,6 +105,7 @@ impl RuntimePort for LiveRuntime {
     fn save_orchestrator_config(&self, c: &OrchestratorConfig) { let _ = ORCHESTRATOR_STORE.save(c); }
     fn save_todos(&self, i: &[TodoItem]) { let _ = TODOS_STORE.save(i); }
     fn save_outline_labels(&self, l: &HashMap<String, HashMap<usize, String>>) { let _ = OUTLINE_LABELS_STORE.save(l); }
+    fn save_session_segments(&self, s: &SessionSegmentsStore) { let _ = SESSION_SEGMENTS_STORE.save(s); }
     fn save_last_session(&self, id: &str) { let _ = LAST_SESSION_STORE.save(id); }
     fn rename_session(&self, id: &str, t: &str) { let _ = rename_session_in_storage(id, t); }
     fn delete_session(&self, id: &str) { let _ = delete_session_in_storage(id); }
@@ -105,6 +113,8 @@ impl RuntimePort for LiveRuntime {
     fn evict_worker(&self, id: &str) { evict_persistent_agy_worker(id); }
     fn reap_idle_workers(&self) -> Vec<String> { reap_expired_persistent_agy_workers() }
     fn alive_workers(&self) -> HashSet<String> { alive_persistent_agy_worker_ids() }
+    fn run_agy_subcommand(&self, args: &[&str], timeout: Duration) -> Result<String, String> { run_agy_subcommand_cli(args, timeout) }
+    fn clear_quota_cache(&self) { clear_quota_cache_file(); }
     fn enqueue_window_move(&self, dx: i32, dy: i32) { enqueue_host_window_move(dx, dy); }
     fn enqueue_window_resize(&self, d: WindowDimensions) { enqueue_host_window_resize(d); }
     fn launch_cli(&self, ws: &str, bin: PathBuf, args: Vec<String>) { launch_session_cli_in_default_terminal(ws, bin, args); }

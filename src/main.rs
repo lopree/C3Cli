@@ -6111,4 +6111,142 @@ mod tests {
         assert!(rig.is_session_id_private("s-man"));
         assert!(!rig.is_workspace_private("/tmp/ws-alpha"));
     }
+
+    #[test]
+    fn clear_command_preserves_history_appends_divider_resets_context_and_is_idempotent() {
+        use crate::domain::CLEAR_MEMORY_DIVIDER_TEXT;
+        let mut rig = UiTestRig::new().with_raw_sessions(vec![sess_item(
+            "sess-clear-1",
+            "记忆清理测试",
+            "摘要",
+            "/tmp/ws-clear",
+            "2026-12-18 12:00:00",
+        )]);
+        rig.messages = vec![
+            crate::app::ChatMessage {
+                role: crate::app::MessageRole::User,
+                timestamp: "12:00".into(),
+                content: "历史用户消息".into(),
+                thinking: None,
+            },
+            crate::app::ChatMessage {
+                role: crate::app::MessageRole::Assistant,
+                timestamp: "12:00".into(),
+                content: "历史助手回复".into(),
+                thinking: None,
+            },
+        ];
+        rig.context_tokens = 18_500;
+        rig.input = InputBuffer::from_text("/btw 临时侧问");
+        rig.submit_input();
+        assert!(rig.btw_drawer.is_some());
+
+        rig.input = InputBuffer::from_text("/clear");
+        rig.submit_input();
+
+        assert_eq!(rig.context_tokens, 0);
+        assert!(rig.btw_drawer.is_none());
+        assert!(
+            rig.session_segments
+                .is_awaiting_fresh_context("sess-clear-1")
+        );
+        assert!(rig.messages.iter().any(|m| m.content == "历史用户消息"));
+        assert!(rig.messages.iter().any(|m| m.content == "历史助手回复"));
+        assert_eq!(
+            rig.messages
+                .iter()
+                .filter(|m| m.content == CLEAR_MEMORY_DIVIDER_TEXT)
+                .count(),
+            1
+        );
+
+        let count_after_first = rig.messages.len();
+        rig.input = InputBuffer::from_text("/clear");
+        rig.submit_input();
+        assert_eq!(rig.messages.len(), count_after_first);
+        assert_eq!(
+            rig.messages
+                .iter()
+                .filter(|m| m.content == CLEAR_MEMORY_DIVIDER_TEXT)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn agy_160_slash_interceptions_logout_confirm_and_btw_cancel_on_session_switch() {
+        let mut rig = UiTestRig::new().with_raw_sessions(vec![
+            sess_item(
+                "sess-160-a",
+                "主会话A",
+                "摘要A",
+                "/tmp/ws-160-a",
+                "2026-12-18 12:00:00",
+            ),
+            sess_item(
+                "sess-160-b",
+                "主会话B",
+                "摘要B",
+                "/tmp/ws-160-b",
+                "2026-12-18 11:00:00",
+            ),
+        ]);
+        rig.logged_in_account = Some("tester@example.com".into());
+
+        for cmd in [
+            "/fork",
+            "/rewind",
+            "/projects",
+            "/statusline",
+            "/title 新标题",
+            "/voice",
+            "/record",
+            "/credentials",
+            "/feedback",
+        ] {
+            let before = rig.messages.len();
+            rig.input = InputBuffer::from_text(cmd);
+            rig.submit_input();
+            assert!(!rig.is_waiting_response(), "{cmd} must not spawn agy turn");
+            assert!(
+                rig.messages.len() == before + 1,
+                "{cmd} should emit local guidance message"
+            );
+        }
+
+        let before_rc = rig.messages.len();
+        rig.input = InputBuffer::from_text("/remote-control status");
+        rig.submit_input();
+        assert!(!rig.is_waiting_response());
+        assert_eq!(rig.messages.len(), before_rc + 1);
+        assert!(
+            rig.messages
+                .last()
+                .is_some_and(|m| m.content.contains("remote-control status"))
+        );
+
+        // In-flight `/btw` is cancelled when switching sessions
+        rig.input = InputBuffer::from_text("/btw 切会话前侧问");
+        rig.submit_input();
+        assert!(rig.btw_drawer.is_some());
+        rig.select_session_index(1);
+        assert!(rig.btw_drawer.is_none());
+
+        // `/logout` opens confirmation modal, and confirming clears account + closes `/btw`
+        rig.input = InputBuffer::from_text("/btw 登出前侧问");
+        rig.submit_input();
+        assert!(rig.btw_drawer.is_some());
+        rig.input = InputBuffer::from_text("/logout");
+        rig.submit_input();
+        assert!(matches!(
+            rig.modal,
+            ModalState::Confirm(crate::app::ConfirmKind::Logout)
+        ));
+        rig.draw();
+        rig.press_key(KeyCode::Enter);
+        assert!(matches!(rig.modal, ModalState::None));
+        assert!(rig.logged_in_account.is_none());
+        assert!(rig.btw_drawer.is_none());
+        assert!(!rig.quota.has_any_bucket());
+    }
 }
