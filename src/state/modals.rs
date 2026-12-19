@@ -4,8 +4,9 @@ use crate::sessions::{
     AgentQuestionAnswer, AskBridgeResponse, CategorizedSkillEntry, GLOBAL_RULES_TEMPLATE,
     HUMAN_PROFILE_TEMPLATE, IncomingAgentQuestion, ModelFamilySpec, ORCHESTRATOR_EXECUTOR_FAMILIES,
     ORCHESTRATOR_PLANNER_FAMILIES, RightFileKind, SkillCategory, build_model_catalog,
-    init_picker_selection, is_orchestrator_model, orchestrator_variant_to_planner_family,
-    planner_family_to_orchestrator_variant, split_model_and_tier, validate_artifact_filename,
+    canonicalize_model_display, init_picker_selection, is_orchestrator_model, model_families_match,
+    orchestrator_variant_to_planner_family, planner_family_to_orchestrator_variant,
+    split_model_and_tier, validate_artifact_filename,
 };
 use crate::state::{
     App, ArchiveFolderMenuAction, ArchiveHeaderMenuAction, ArchiveMoveTarget, ConfirmKind,
@@ -53,8 +54,12 @@ impl App {
                 Some(ArchiveHeaderMenuAction::ToggleExpand(_)) => self.toggle_archive_collapse(),
                 None => {}
             },
-            PopupMenuKind::ArchiveFolder { folder_name, items } => match items.get(idx).copied() {
-                Some(ArchiveFolderMenuAction::Rename) => self.open_prompt(&folder_name.clone(), PromptKind::RenameArchiveFolder { old_name: folder_name }),
+            PopupMenuKind::ArchiveFolder { folder_name, items, .. } => match items.get(idx).copied() {
+                Some(ArchiveFolderMenuAction::UnarchiveAll) => { let _ = self.unarchive_archive_folder(&folder_name); }
+                Some(ArchiveFolderMenuAction::Rename) => {
+                    let pre = if self.is_archive_folder_private(&folder_name) { String::new() } else { folder_name.clone() };
+                    self.open_prompt(&pre, PromptKind::RenameArchiveFolder { old_name: folder_name });
+                }
                 Some(ArchiveFolderMenuAction::Delete) => self.delete_archive_folder(&folder_name),
                 None => {}
             },
@@ -722,6 +727,9 @@ impl App {
         }
         if let Some((v, cat)) = sync {
             self.sync_orchestrator_planner_from_variant(&v, &cat);
+            if is_orchestrator_model(&self.model_name) {
+                self.apply_model(format!("Orchestrator ({v})"));
+            }
         }
     }
 
@@ -732,22 +740,33 @@ impl App {
     ) {
         let fam = orchestrator_variant_to_planner_family(variant);
         let (_, cur_tier) = split_model_and_tier(&self.orchestrator_config.planner);
-        self.orchestrator_config.planner =
-            match catalog.iter().find(|s| s.family.eq_ignore_ascii_case(fam)) {
-                Some(spec) => {
-                    let ti = cur_tier
-                        .and_then(|t| spec.tiers.iter().position(|x| x.eq_ignore_ascii_case(t)))
-                        .unwrap_or(spec.default_tier_idx);
-                    spec.compose_name(ti)
-                }
-                None => format!("{fam} ({})", cur_tier.unwrap_or("High")),
-            };
+        self.orchestrator_config.planner = match catalog
+            .iter()
+            .find(|s| model_families_match(&s.family, fam))
+        {
+            Some(spec) => {
+                let ti = cur_tier
+                    .and_then(|t| spec.tiers.iter().position(|x| x.eq_ignore_ascii_case(t)))
+                    .unwrap_or(spec.default_tier_idx);
+                spec.compose_name(ti)
+            }
+            None => format!("{fam} ({})", cur_tier.unwrap_or("High")),
+        };
         self.runtime
             .save_orchestrator_config(&self.orchestrator_config);
     }
 
+    fn evict_idle_active_session_worker(&mut self) {
+        if let Some(sid) = self.active_session().map(|s| s.id.clone())
+            && !self.active_agy_turns.contains_key(&sid)
+        {
+            self.evict_worker_and_sync(&sid);
+            self.rebuild_sidebar_tree();
+        }
+    }
+
     fn set_orchestrator_role_model(&mut self, is_planner: bool, full_model: String) {
-        let trimmed = full_model.trim().to_string();
+        let trimmed = canonicalize_model_display(&full_model);
         if trimmed.is_empty() {
             return;
         }
@@ -792,6 +811,7 @@ impl App {
         }
         self.runtime
             .save_orchestrator_config(&self.orchestrator_config);
+        self.evict_idle_active_session_worker();
         self.set_toast(
             2400,
             format!(
@@ -821,13 +841,22 @@ impl App {
         };
         let mut cands: Vec<&ModelFamilySpec> = allowed
             .iter()
-            .filter_map(|fam| catalog.iter().find(|s| s.family.eq_ignore_ascii_case(fam)))
+            .filter_map(|fam| {
+                catalog
+                    .iter()
+                    .find(|s| model_families_match(&s.family, fam))
+            })
             .collect();
-        if cands.is_empty() {
-            cands = catalog
-                .iter()
-                .filter(|s| !s.family.eq_ignore_ascii_case("Orchestrator"))
-                .collect();
+        if cands.len() <= 1 {
+            for s in catalog {
+                if !s.family.eq_ignore_ascii_case("Orchestrator")
+                    && !cands
+                        .iter()
+                        .any(|c| model_families_match(&c.family, &s.family))
+                {
+                    cands.push(s);
+                }
+            }
         }
         if cands.is_empty() {
             return;
@@ -840,7 +869,7 @@ impl App {
         let (cur_fam, cur_tier) = split_model_and_tier(cur);
         let idx = cands
             .iter()
-            .position(|s| s.family.eq_ignore_ascii_case(cur_fam))
+            .position(|s| model_families_match(&s.family, cur_fam))
             .unwrap_or(0);
         let next = cands[(idx as isize + delta).rem_euclid(cands.len() as isize) as usize];
         let ti = cur_tier
@@ -872,10 +901,11 @@ impl App {
     }
 
     pub fn apply_model(&mut self, new_model: String) {
-        let t = new_model.trim().to_string();
+        let t = canonicalize_model_display(&new_model);
         if t.is_empty() {
             return;
         }
+        let changed = self.model_name != t;
         self.model_name = t.clone();
         self.default_model = t.clone();
         if let Some(sid) = self.active_session().map(|s| s.id.clone()) {
@@ -883,6 +913,9 @@ impl App {
             self.runtime.save_session_models(&self.session_models);
         }
         self.runtime.save_default_model(&t);
+        if changed {
+            self.evict_idle_active_session_worker();
+        }
     }
 
     pub fn close_modal(&mut self) {
@@ -1220,28 +1253,37 @@ impl App {
 
     pub(crate) fn click_model_family_row(&mut self, vis_row: usize) {
         let clicked = self.hits.model_family_scroll + vis_row;
-        let apply = match &mut self.modal {
+        let mut close = false;
+        let chosen = match &mut self.modal {
             ModalState::Settings {
                 tab: SettingsTab::Model,
                 catalog,
                 family_idx,
                 tier_indices,
                 ..
-            } => catalog.get(clicked).and_then(|spec| {
-                if (!spec.has_multi_tiers || clicked == *family_idx)
-                    && !spec.family.eq_ignore_ascii_case("Orchestrator")
-                {
-                    Some(spec.compose_name(tier_indices.get(clicked).copied().unwrap_or(0)))
-                } else {
-                    *family_idx = clicked;
-                    None
-                }
+            } => catalog.get(clicked).map(|spec| {
+                let prev = std::mem::replace(family_idx, clicked);
+                let is_orch = spec.family.eq_ignore_ascii_case("Orchestrator");
+                close = !is_orch && (!spec.has_multi_tiers || prev == clicked);
+                spec.compose_name(tier_indices.get(clicked).copied().unwrap_or(0))
             }),
             _ => None,
         };
-        if let Some(chosen) = apply {
-            self.apply_model(chosen);
-            self.close_modal();
+        if let Some(chosen) = chosen {
+            if is_orchestrator_model(&chosen)
+                && let Some(v) = split_model_and_tier(&chosen).1
+            {
+                let cat = match &self.modal {
+                    ModalState::Settings { catalog, .. } => catalog.clone(),
+                    _ => Vec::new(),
+                };
+                self.sync_orchestrator_planner_from_variant(v, &cat);
+            }
+            self.apply_model(chosen.clone());
+            self.set_toast(2400, format!(" ✓ 模型已切换：{chosen} "));
+            if close {
+                self.close_modal();
+            }
         }
     }
 

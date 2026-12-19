@@ -112,6 +112,7 @@ pub struct ChatMessage {
 pub enum WorkspaceMenuAction {
     NewSession,
     TogglePin(bool),
+    ArchiveWorkspace,
     OpenDirectory,
     OpenTerminal,
     TogglePrivate(bool),
@@ -123,6 +124,7 @@ impl WorkspaceMenuAction {
             Self::NewSession => "新增会话",
             Self::TogglePin(true) => "取消置顶文件夹",
             Self::TogglePin(false) => "置顶文件夹",
+            Self::ArchiveWorkspace => "归档文件夹",
             Self::OpenDirectory => "打开对应目录",
             Self::OpenTerminal => "在此打开终端",
             Self::TogglePrivate(true) => "关闭私密模式",
@@ -162,7 +164,7 @@ impl ArchiveHeaderMenuAction {
     }
 }
 
-flat_menu_enum!(ArchiveFolderMenuAction { Rename => "重命名文件夹", Delete => "删除文件夹" });
+flat_menu_enum!(ArchiveFolderMenuAction { UnarchiveAll => "取消归档文件夹", Rename => "重命名文件夹", Delete => "删除文件夹" });
 flat_menu_enum!(RightFileMenuAction { RenameArtifact => "重命名产物", OpenDirectory => "打开所在目录" });
 flat_menu_enum!(TodoMenuAction { Delete => "删除待办", Copy => "复制待办" });
 flat_menu_enum!(ComposerMenuAction { Copy => "复制", Cut => "剪切", Paste => "粘贴", SelectAll => "全选" });
@@ -343,7 +345,7 @@ pub enum PopupMenuKind {
     SidebarFilter,
     Session { session_id: String, session_title: String, items: Vec<SessionMenuAction> },
     ArchiveHeader { items: Vec<ArchiveHeaderMenuAction> },
-    ArchiveFolder { folder_name: String, items: Vec<ArchiveFolderMenuAction> },
+    ArchiveFolder { folder_name: String, folder_label: String, items: Vec<ArchiveFolderMenuAction> },
     MoveArchiveSession { session_id: String, items: Vec<ArchiveMoveTarget> },
     RightFile { file_idx: usize, title: String, items: Vec<RightFileMenuAction> },
     Todo { todo_id: u64, todo_title: String, items: Vec<TodoMenuAction> },
@@ -409,7 +411,7 @@ impl PopupMenuKind {
             }
             Self::Session { session_title, items, .. } => (tr(session_title, 20), 2, (20, 34), map_it(items, |x| x.label(), |x| matches!(x, SessionMenuAction::Delete))),
             Self::ArchiveHeader { items } => ("归档".into(), 2, (20, 32), map_it(items, |x| x.label(), |_| false)),
-            Self::ArchiveFolder { folder_name, items } => (tr(folder_name, 20), 1, (20, 32), map_it(items, |x| x.label(), |x| matches!(x, ArchiveFolderMenuAction::Delete))),
+            Self::ArchiveFolder { folder_label, items, .. } => (tr(folder_label, 20), 1, (20, 32), map_it(items, |x| x.label(), |x| matches!(x, ArchiveFolderMenuAction::Delete))),
             Self::MoveArchiveSession { session_id, items } => {
                 let cur = archived_folders.get(session_id).map(String::as_str);
                 let list = items.iter().map(|it| match it {
@@ -455,7 +457,7 @@ impl PromptKind {
     pub fn ui_meta(&self) -> (u16, &'static str, bool, &'static str, &'static str, bool) {
         match self {
             Self::RenameSession { .. } => (58, " 编辑会话名称 ", false, "输入新的会话标题，按 Enter 确认保存", " [Enter 保存] ", true),
-            Self::AddWorkspace => (64, " 添加工作区（挂载本地文件夹） ", true, "输入绝对路径或 ~/ 路径，确认后将自动新建首条会话", " [Enter 添加] ", true),
+            Self::AddWorkspace => (64, " 添加工作区（挂载本地文件夹） ", true, "输入路径或点击输入框右侧 [ + ] 选择文件夹，Enter 确认添加", " [Enter 添加] ", true),
             Self::CreateArchiveFolder { move_session_id: Some(_) } => (60, " 新建归档虚拟文件夹 ", true, "输入虚拟文件夹名称，创建后将立即移入当前会话", " [Enter 创建] ", true),
             Self::CreateArchiveFolder { move_session_id: None } => (60, " 新建归档虚拟文件夹 ", true, "输入新建归档虚拟文件夹名称，按 Enter 确认创建", " [Enter 创建] ", true),
             Self::RenameArchiveFolder { .. } => (60, " 重命名归档文件夹 ", false, "输入新的虚拟文件夹名称，按 Enter 确认保存", " [Enter 保存] ", false),

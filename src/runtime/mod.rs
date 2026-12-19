@@ -266,10 +266,10 @@ mod tests {
             Some("Gemini 3.8 Flash (High)")
         );
 
-        let raw_4 = "<USER_REQUEST>\n切换\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from Gemini 3.8 Flash (High) to Gemini 4 Hydrogen (High). No need\n</USER_SETTINGS_CHANGE>";
+        let raw_4 = "<USER_REQUEST>\n切换\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from Gemini 3.8 Flash (High) to Gemini Hydrogen (High). No need\n</USER_SETTINGS_CHANGE>";
         assert_eq!(
             extract_model_selection(raw_4).as_deref(),
-            Some("Gemini 4 Hydrogen (High)")
+            Some("Gemini Hydrogen (High)")
         );
 
         // Raw source code mentioning the marker outside <USER_SETTINGS_CHANGE> must NOT match
@@ -292,13 +292,13 @@ mod tests {
 
     #[test]
     fn model_catalog_groups_multi_tiers_and_resolves_selection() {
-        let catalog = build_model_catalog("Gemini 4 Carbon (High)", "Gemini 4 Carbon (Medium)");
-        let (fam_idx, tier_indices) = init_picker_selection(&catalog, "Gemini 4 Carbon (High)");
-        assert_eq!(catalog[fam_idx].family, "Gemini 4 Carbon");
+        let catalog = build_model_catalog("Gemini Carbon (High)", "Gemini Carbon (Medium)");
+        let (fam_idx, tier_indices) = init_picker_selection(&catalog, "Gemini Carbon (High)");
+        assert_eq!(catalog[fam_idx].family, "Gemini Carbon");
         assert!(catalog[fam_idx].has_multi_tiers);
         assert_eq!(
             catalog[fam_idx].compose_name(tier_indices[fam_idx]),
-            "Gemini 4 Carbon (High)"
+            "Gemini Carbon (High)"
         );
 
         let gpt_oss = catalog
@@ -308,13 +308,57 @@ mod tests {
         assert!(!gpt_oss.has_multi_tiers);
         assert_eq!(gpt_oss.compose_name(0), "GPT-OSS 120B (Medium)");
         assert_eq!(
-            model_display_to_agy_slug("Gemini 4 Hydrogen (XHigh)").as_deref(),
+            model_display_to_agy_slug("Gemini Hydrogen (XHigh)").as_deref(),
             Some("gemini-4-hydrogen-xhigh")
         );
         assert_eq!(
             model_display_to_agy_slug("GPT-OSS 120B (Medium)").as_deref(),
             Some("gpt-oss-120b-medium")
         );
+    }
+
+    #[test]
+    fn helium_and_legacy_gemini_4_names_canonicalize() {
+        assert_eq!(
+            model_display_to_agy_slug("Gemini Helium (XHigh)").as_deref(),
+            Some("gemini-helium-xhigh")
+        );
+        assert_eq!(
+            model_display_to_agy_slug("Gemini 4 Neon (High)").as_deref(),
+            Some("gemini-4-neon-high")
+        );
+        assert_eq!(
+            resolve_model_slug_to_display("gemini-helium-high").as_deref(),
+            Some("Gemini Helium (High)")
+        );
+        assert_eq!(
+            resolve_model_slug_to_display("gemini-4-carbon-high").as_deref(),
+            Some("Gemini Carbon (High)")
+        );
+        assert_eq!(
+            normalize_model_stat_name("gemini-helium-high"),
+            "Gemini Helium"
+        );
+        let cat = build_model_catalog("Gemini 4 Carbon (High)", "Gemini 4 Neon (High)");
+        assert_eq!(
+            cat.iter().filter(|c| c.family.contains("Carbon")).count(),
+            1
+        );
+        assert!(
+            cat.iter()
+                .any(|c| c.family == "Gemini Helium" && c.tiers.len() == 4)
+        );
+
+        let base = temp_test_dir("rt_canon");
+        let p = base.join("settings.json");
+        fs::write(
+            &p,
+            r#"{"orchestrator":{"planner":"Gemini 4 Carbon (High)","executor":"Gemini 4 Hydrogen (Medium)"}}"#,
+        )
+        .unwrap();
+        let cfg = ORCHESTRATOR_STORE.read_from_path(&p);
+        assert_eq!(cfg.planner, "Gemini Carbon (High)");
+        assert_eq!(cfg.executor, "Gemini Hydrogen (Medium)");
     }
 
     #[test]
@@ -832,7 +876,7 @@ for raw in sys.stdin:
         evict_persistent_agy_worker("conv-persist-1");
         let ws_str = ws.to_string_lossy().into_owned();
 
-        let model = "Gemini 4 Hydrogen (High)";
+        let model = "Gemini Hydrogen (High)";
         let run_p = |prompt: &str| {
             run_turn_test(
                 agy_req(
@@ -1178,7 +1222,7 @@ else:
             agy_req(
                 &conv_done,
                 &ws_str,
-                "Gemini 4 Hydrogen (High)",
+                "Gemini Hydrogen (High)",
                 ExecutionMode::Plan,
                 "done-then-eof",
             ),
@@ -1206,7 +1250,7 @@ else:
             agy_req(
                 &conv_incomplete,
                 &ws_str,
-                "Gemini 4 Hydrogen (High)",
+                "Gemini Hydrogen (High)",
                 ExecutionMode::Plan,
                 "incomplete-then-eof",
             ),
@@ -1575,7 +1619,7 @@ sys.exit(1)
         }
         assert_eq!(
             normalize_model_stat_name("gemini-4-hydrogen-tiered-high"),
-            "Gemini 4 Hydrogen"
+            "Gemini Hydrogen"
         );
         assert_eq!(
             normalize_model_stat_name("gemini-pro-orchestrator"),
@@ -1949,7 +1993,7 @@ else:
                 agy_req(
                     cid,
                     &ws_str,
-                    "Gemini 4 Hydrogen (High)",
+                    "Gemini Hydrogen (High)",
                     ExecutionMode::Plan,
                     prompt,
                 ),
@@ -1985,7 +2029,7 @@ else:
 
         // Scenario D: load_session_transcript_in_dir resolves `/compact` + CHECKPOINT DONE cleanly
         let sess = rt_sess(conv_ckpt, "Compact Test", &ws_str, "2026-11-17 17:08");
-        let tr = load_session_transcript_in_dir(Some(&base), &sess, "Gemini 4 Hydrogen (High)");
+        let tr = load_session_transcript_in_dir(Some(&base), &sess, "Gemini Hydrogen (High)");
         assert!(
             !tr.is_turn_pending,
             "/compact after CHECKPOINT DONE must not stay pending"
@@ -2188,7 +2232,7 @@ else:
 
     #[test]
     fn parse_agy_models_output_handles_spinner_json_and_dynamic_slugs() {
-        let raw = "\r⠋ Fetching available models...\r⠙ Fetching available models...\r{\"conversation_id\":\"\",\"status\":\"SUCCESS\",\"response\":\"gemini-4-neon-high\\tGemini 4 Neon (High)\\n\",\"command\":{\"name\":\"models\",\"data\":{\"models\":[{\"id\":\"gemini-4-neon-high\",\"label\":\"Gemini 4 Neon (High)\"},{\"id\":\"gemini-4-neon-xhigh\",\"label\":\"Gemini 4 Neon (XHigh)\"},{\"id\":\"gemini-4-neon-medium\",\"label\":\"Gemini 4 Neon (Medium)\"},{\"id\":\"gemini-4-neon-low\",\"label\":\"Gemini 4 Neon (Low)\"},{\"id\":\"gemini-pro-orchestrator-neon\",\"label\":\"Orchestrator (Neon)\"},{\"id\":\"gemini-pro-orchestrator\",\"label\":\"Orchestrator (Carbon)\"},{\"id\":\"gemini-5-ultra-max\",\"label\":\"Gemini 5 Ultra (Max)\"}]}}}\n";
+        let raw = "\r⠋ Fetching available models...\r⠙ Fetching available models...\r{\"conversation_id\":\"\",\"status\":\"SUCCESS\",\"response\":\"gemini-4-neon-high\\tGemini Neon (High)\\n\",\"command\":{\"name\":\"models\",\"data\":{\"models\":[{\"id\":\"gemini-4-neon-high\",\"label\":\"Gemini Neon (High)\"},{\"id\":\"gemini-4-neon-xhigh\",\"label\":\"Gemini Neon (XHigh)\"},{\"id\":\"gemini-4-neon-medium\",\"label\":\"Gemini Neon (Medium)\"},{\"id\":\"gemini-4-neon-low\",\"label\":\"Gemini Neon (Low)\"},{\"id\":\"gemini-pro-orchestrator-neon\",\"label\":\"Orchestrator (Neon)\"},{\"id\":\"gemini-pro-orchestrator\",\"label\":\"Orchestrator (Carbon)\"},{\"id\":\"gemini-5-ultra-max\",\"label\":\"Gemini 5 Ultra (Max)\"}]}}}\n";
         let discovered = parse_agy_models_output(raw);
         assert_eq!(discovered.len(), 7);
         assert_eq!(
@@ -2202,21 +2246,21 @@ else:
             Some("gemini-pro-orchestrator-neon")
         );
         assert!(uses_gemini_quota("Orchestrator (Neon)"));
-        assert!(uses_gemini_quota("Gemini 4 Neon (High)"));
+        assert!(uses_gemini_quota("Gemini Neon (High)"));
 
         let catalog = build_model_catalog_with_discovered(
             &discovered,
-            "Gemini 4 Neon (High)",
-            "Gemini 4 Neon (High)",
+            "Gemini Neon (High)",
+            "Gemini Neon (High)",
         );
         let neon = catalog
             .iter()
-            .find(|c| c.family == "Gemini 4 Neon")
-            .expect("Gemini 4 Neon family");
+            .find(|c| c.family == "Gemini Neon")
+            .expect("Gemini Neon family");
         assert_eq!(neon.tiers, vec!["Low", "Medium", "High", "XHigh"]);
         assert_eq!(
             neon.compose_name(neon.default_tier_idx),
-            "Gemini 4 Neon (High)"
+            "Gemini Neon (High)"
         );
 
         let ultra = catalog
@@ -2230,26 +2274,26 @@ else:
     #[test]
     fn model_discovery_supports_none_tier_space_columns_streaming_and_retry() {
         // Space-padded plain text output + `None` effort tier sorting before `Low`.
-        let spaced = "gemini-4-neon-high             Gemini 4 Neon (High)\n\
-                      gemini-4-neon-none             Gemini 4 Neon (None)\n\
-                      gemini-4-neon-low              Gemini 4 Neon (Low)\n\
+        let spaced = "gemini-4-neon-high             Gemini Neon (High)\n\
+                      gemini-4-neon-none             Gemini Neon (None)\n\
+                      gemini-4-neon-low              Gemini Neon (Low)\n\
                       claude-opus-5-5-high           Claude Opus 5.5 (High)\n";
         let discovered = parse_agy_models_output(spaced);
         assert_eq!(discovered.len(), 4);
         let catalog = build_model_catalog_with_discovered(
             &discovered,
-            "Gemini 4 Neon (High)",
-            "Gemini 4 Neon (High)",
+            "Gemini Neon (High)",
+            "Gemini Neon (High)",
         );
         let neon = catalog
             .iter()
-            .find(|c| c.family == "Gemini 4 Neon")
-            .expect("Gemini 4 Neon present");
+            .find(|c| c.family == "Gemini Neon")
+            .expect("Gemini Neon present");
         assert_eq!(neon.tiers, vec!["None", "Low", "High"]);
         assert_eq!(
             resolve_model_query_with_discovered("gemini-4-neon-none", &catalog, &discovered)
                 .as_deref(),
-            Some("Gemini 4 Neon (None)")
+            Some("Gemini Neon (None)")
         );
         assert_eq!(
             resolve_model_query_with_discovered("opus", &catalog, &discovered).as_deref(),
@@ -2257,7 +2301,7 @@ else:
         );
         assert_eq!(
             OrchestratorConfig::default().executor,
-            "Gemini 4 Hydrogen (High)"
+            "Gemini Hydrogen (High)"
         );
         // Orchestrator replaces retired Argon with Opus 5.5 even when `agy models` still returns Argon.
         let orch_raw = "gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n\
@@ -2265,8 +2309,8 @@ else:
                         gemini-pro-orchestrator-argon\tOrchestrator (Argon)\n";
         let orch_cat = build_model_catalog_with_discovered(
             &parse_agy_models_output(orch_raw),
-            "Gemini 4 Neon (High)",
-            "Gemini 4 Neon (High)",
+            "Gemini Neon (High)",
+            "Gemini Neon (High)",
         );
         let orch = orch_cat
             .iter()
@@ -2301,8 +2345,8 @@ if n == 1:
     print('Error: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels": EOF', file=sys.stderr, flush=True)
     sys.exit(1)
 print(json.dumps({{"command": {{"name": "models", "data": {{"models": [
-    {{"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"}},
-    {{"id": "gemini-4-neon-none", "label": "Gemini 4 Neon (None)"}}
+    {{"id": "gemini-4-neon-high", "label": "Gemini Neon (High)"}},
+    {{"id": "gemini-4-neon-none", "label": "Gemini Neon (None)"}}
 ]}}}}}}), flush=True)
 time.sleep(10)
 "#,
@@ -2342,7 +2386,7 @@ elif args == ["--output-format", "json", "models"]:
             "name": "models",
             "data": {
                 "models": [
-                    {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"},
+                    {"id": "gemini-4-neon-high", "label": "Gemini Neon (High)"},
                     {"id": "gemini-5-preview-high", "label": "Gemini 5 Preview (High)"}
                 ]
             }
@@ -2554,9 +2598,9 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
         )
         .unwrap();
         let initial_orch = ORCHESTRATOR_STORE.read_from_path(&settings_path);
-        assert_eq!(initial_orch.planner, "Gemini 4 Neon (High)");
+        assert_eq!(initial_orch.planner, "Gemini Neon (High)");
         let custom_orch = OrchestratorConfig {
-            planner: "Gemini 4 Neon (XHigh)".into(),
+            planner: "Gemini Neon (XHigh)".into(),
             executor: "Gemini 3.8 Flash (Medium)".into(),
         };
         ORCHESTRATOR_STORE
@@ -2566,11 +2610,11 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
         assert_eq!(loaded_orch, custom_orch);
         let raw_saved = fs::read_to_string(&settings_path).unwrap();
         assert!(raw_saved.contains("\"uiTheme\": \"light\""));
-        assert!(raw_saved.contains("\"planner\": \"Gemini 4 Neon (XHigh)\""));
+        assert!(raw_saved.contains("\"planner\": \"Gemini Neon (XHigh)\""));
         assert!(raw_saved.contains("\"executor\": \"Gemini 3.8 Flash (Medium)\""));
         let override_json = custom_orch.to_settings_override_json();
         assert!(override_json.contains("\"orchestrator\""));
-        assert!(override_json.contains("\"Gemini 4 Neon (XHigh)\""));
+        assert!(override_json.contains("\"Gemini Neon (XHigh)\""));
 
         // Top config helpers materialize GEMINI.md / skills / HUMAN.md cleanly without overwriting existing content
         let cfg_dir = base.join("config");
@@ -2665,13 +2709,13 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
         assert!(SESSION_MODELS_STORE.read_from_path(&sm_p).is_empty());
         let sm_map = HashMap::from([
             ("sess-orch".to_string(), "Orchestrator (Neon)".to_string()),
-            ("sess-neon".to_string(), "Gemini 4 Neon (High)".to_string()),
+            ("sess-neon".to_string(), "Gemini Neon (High)".to_string()),
         ]);
         SESSION_MODELS_STORE.write_to_path(&sm_p, &sm_map).unwrap();
         assert_eq!(SESSION_MODELS_STORE.read_from_path(&sm_p), sm_map);
         for (slug, disp) in [
             ("gemini-pro-orchestrator-neon", Some("Orchestrator (Neon)")),
-            ("gemini-4-neon-high", Some("Gemini 4 Neon (High)")),
+            ("gemini-4-neon-high", Some("Gemini Neon (High)")),
             ("gemini-flash-worker-agy", None),
         ] {
             assert_eq!(resolve_model_slug_to_display(slug).as_deref(), disp);
@@ -2697,7 +2741,7 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
         let ok_bin = write_exec_script(&base, "mock_btw_ok.py", &ok_script);
         let req = BtwRequest {
             workspace_dir: add_dir_ws.to_string_lossy().into_owned(),
-            model_display: "Gemini 4 Neon (High)".into(),
+            model_display: "Gemini Neon (High)".into(),
             orchestrator_settings_json: None,
             prompt: "当前逻辑安全吗？".into(),
         };
@@ -3180,7 +3224,7 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
         let tr_awaiting = load_session_transcript_with_segments_in_dir(
             Some(&base),
             &sess,
-            "Gemini 4 Hydrogen (High)",
+            "Gemini Hydrogen (High)",
             store.sessions.get("seg-root"),
         );
         assert_eq!(tr_awaiting.context_tokens, 0);
@@ -3230,7 +3274,7 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
         let tr_stitched = load_session_transcript_with_segments_in_dir(
             Some(&base),
             &sess,
-            "Gemini 4 Hydrogen (High)",
+            "Gemini Hydrogen (High)",
             reloaded.sessions.get("seg-root"),
         );
         assert_eq!(tr_stitched.context_tokens, 1000);
@@ -3308,9 +3352,9 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
             q.gemini_weekly.as_ref().and_then(|b| b.remaining_amount),
             Some(42)
         );
-        assert_eq!(q.format_weekly("Gemini 4 Hydrogen (High)", false), "42次");
+        assert_eq!(q.format_weekly("Gemini Hydrogen (High)", false), "42次");
         assert!(q.gemini_5h.as_ref().is_none_or(|b| !b.has_data()));
-        assert_eq!(q.format_5h("Gemini 4 Hydrogen (High)", false), "--");
+        assert_eq!(q.format_5h("Gemini Hydrogen (High)", false), "--");
         assert_eq!(q.format_weekly("Claude Opus 4.6", false), "85.0%");
         assert_eq!(q.format_5h("Claude Opus 4.6", false), "10次");
 
@@ -3327,7 +3371,7 @@ I1123 18:07:10.123456 1 server_oauth.go:226] OAuth: authenticated successfully a
         }
 
         let (carbon_in, carbon_cache, carbon_out) =
-            api_rates_nanodollars_per_token("Gemini 4 Carbon (High)");
+            api_rates_nanodollars_per_token("Gemini Carbon (High)");
         assert_eq!((carbon_in, carbon_cache, carbon_out), (2_000, 100, 10_000));
 
         #[cfg(unix)]

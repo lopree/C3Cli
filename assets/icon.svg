@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="256" y1="44" x2="256" y2="468" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22201E"/>
+      <stop offset="50%" stop-color="#181716"/>
+      <stop offset="100%" stop-color="#121110"/>
+    </linearGradient>
+    <radialGradient id="ambientGlow" cx="256" cy="274" r="192" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D97757" stop-opacity="0.18"/>
+      <stop offset="58%" stop-color="#D97757" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#D97757" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rimGrad" x1="256" y1="44" x2="256" y2="468" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF6E8" stop-opacity="0.26"/>
+      <stop offset="22%" stop-color="#FFF6E8" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#FFF6E8" stop-opacity="0.04"/>
+    </linearGradient>
+    <linearGradient id="crestGrad" x1="256" y1="126" x2="256" y2="338" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFBF5"/>
+      <stop offset="65%" stop-color="#F0E9DC"/>
+      <stop offset="100%" stop-color="#DCD2C2"/>
+    </linearGradient>
+    <radialGradient id="orbGlow" cx="256" cy="272" r="76" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D97757" stop-opacity="0.42"/>
+      <stop offset="100%" stop-color="#D97757" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="orbGrad" cx="242" cy="256" r="45" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFD494"/>
+      <stop offset="48%" stop-color="#D97757"/>
+      <stop offset="100%" stop-color="#9A3B1E"/>
+    </radialGradient>
+    <linearGradient id="barGrad" x1="210" y1="368" x2="302" y2="368" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D97757" stop-opacity="0.72"/>
+      <stop offset="50%" stop-color="#E8926E" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#D97757" stop-opacity="0.72"/>
+    </linearGradient>
+    <filter id="cardShadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="12"/>
+      <feOffset dx="0" dy="10" result="offsetblur"/>
+      <feComponentTransfer>
+        <feFuncA type="linear" slope="0.46"/>
+      </feComponentTransfer>
+      <feMerge>
+        <feMergeNode/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="elemShadow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="6"/>
+      <feOffset dx="0" dy="5" result="offsetblur"/>
+      <feComponentTransfer>
+        <feFuncA type="linear" slope="0.35"/>
+      </feComponentTransfer>
+      <feMerge>
+        <feMergeNode/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+  <g filter="url(#cardShadow)">
+    <path d="M 348.00 44.00 L 386.72 44.16 L 400.61 44.66 L 410.86 45.49 L 419.20 46.65 L 426.30 48.15 L 432.48 50.00 L 437.93 52.21 L 442.76 54.79 L 447.05 57.75 L 450.87 61.13 L 454.25 64.95 L 457.21 69.24 L 459.79 74.07 L 462.00 79.52 L 463.85 85.70 L 465.35 92.80 L 466.51 101.14 L 467.34 111.39 L 467.84 125.28 L 468.00 164.00 L 468.00 348.00 L 467.84 386.72 L 467.34 400.61 L 466.51 410.86 L 465.35 419.20 L 463.85 426.30 L 462.00 432.48 L 459.79 437.93 L 457.21 442.76 L 454.25 447.05 L 450.87 450.87 L 447.05 454.25 L 442.76 457.21 L 437.93 459.79 L 432.48 462.00 L 426.30 463.85 L 419.20 465.35 L 410.86 466.51 L 400.61 467.34 L 386.72 467.84 L 348.00 468.00 L 164.00 468.00 L 125.28 467.84 L 111.39 467.34 L 101.14 466.51 L 92.80 465.35 L 85.70 463.85 L 79.52 462.00 L 74.07 459.79 L 69.24 457.21 L 64.95 454.25 L 61.13 450.87 L 57.75 447.05 L 54.79 442.76 L 52.21 437.93 L 50.00 432.48 L 48.15 426.30 L 46.65 419.20 L 45.49 410.86 L 44.66 400.61 L 44.16 386.72 L 44.00 348.00 L 44.00 164.00 L 44.16 125.28 L 44.66 111.39 L 45.49 101.14 L 46.65 92.80 L 48.15 85.70 L 50.00 79.52 L 52.21 74.07 L 54.79 69.24 L 57.75 64.95 L 61.13 61.13 L 64.95 57.75 L 69.24 54.79 L 74.07 52.21 L 79.52 50.00 L 85.70 48.15 L 92.80 46.65 L 101.14 45.49 L 111.39 44.66 L 125.28 44.16 L 164.00 44.00 Z" fill="url(#bgGrad)"/>
+    <path d="M 348.00 44.00 L 386.72 44.16 L 400.61 44.66 L 410.86 45.49 L 419.20 46.65 L 426.30 48.15 L 432.48 50.00 L 437.93 52.21 L 442.76 54.79 L 447.05 57.75 L 450.87 61.13 L 454.25 64.95 L 457.21 69.24 L 459.79 74.07 L 462.00 79.52 L 463.85 85.70 L 465.35 92.80 L 466.51 101.14 L 467.34 111.39 L 467.84 125.28 L 468.00 164.00 L 468.00 348.00 L 467.84 386.72 L 467.34 400.61 L 466.51 410.86 L 465.35 419.20 L 463.85 426.30 L 462.00 432.48 L 459.79 437.93 L 457.21 442.76 L 454.25 447.05 L 450.87 450.87 L 447.05 454.25 L 442.76 457.21 L 437.93 459.79 L 432.48 462.00 L 426.30 463.85 L 419.20 465.35 L 410.86 466.51 L 400.61 467.34 L 386.72 467.84 L 348.00 468.00 L 164.00 468.00 L 125.28 467.84 L 111.39 467.34 L 101.14 466.51 L 92.80 465.35 L 85.70 463.85 L 79.52 462.00 L 74.07 459.79 L 69.24 457.21 L 64.95 454.25 L 61.13 450.87 L 57.75 447.05 L 54.79 442.76 L 52.21 437.93 L 50.00 432.48 L 48.15 426.30 L 46.65 419.20 L 45.49 410.86 L 44.66 400.61 L 44.16 386.72 L 44.00 348.00 L 44.00 164.00 L 44.16 125.28 L 44.66 111.39 L 45.49 101.14 L 46.65 92.80 L 48.15 85.70 L 50.00 79.52 L 52.21 74.07 L 54.79 69.24 L 57.75 64.95 L 61.13 61.13 L 64.95 57.75 L 69.24 54.79 L 74.07 52.21 L 79.52 50.00 L 85.70 48.15 L 92.80 46.65 L 101.14 45.49 L 111.39 44.66 L 125.28 44.16 L 164.00 44.00 Z" fill="url(#ambientGlow)"/>
+    <path d="M 347.70 45.50 L 386.03 45.66 L 399.79 46.15 L 409.93 46.97 L 418.19 48.12 L 425.22 49.61 L 431.34 51.44 L 436.73 53.63 L 441.51 56.18 L 445.76 59.12 L 449.54 62.46 L 452.88 66.24 L 455.82 70.49 L 458.37 75.27 L 460.56 80.66 L 462.39 86.78 L 463.88 93.81 L 465.03 102.07 L 465.85 112.21 L 466.34 125.97 L 466.50 164.30 L 466.50 347.70 L 466.34 386.03 L 465.85 399.79 L 465.03 409.93 L 463.88 418.19 L 462.39 425.22 L 460.56 431.34 L 458.37 436.73 L 455.82 441.51 L 452.88 445.76 L 449.54 449.54 L 445.76 452.88 L 441.51 455.82 L 436.73 458.37 L 431.34 460.56 L 425.22 462.39 L 418.19 463.88 L 409.93 465.03 L 399.79 465.85 L 386.03 466.34 L 347.70 466.50 L 164.30 466.50 L 125.97 466.34 L 112.21 465.85 L 102.07 465.03 L 93.81 463.88 L 86.78 462.39 L 80.66 460.56 L 75.27 458.37 L 70.49 455.82 L 66.24 452.88 L 62.46 449.54 L 59.12 445.76 L 56.18 441.51 L 53.63 436.73 L 51.44 431.34 L 49.61 425.22 L 48.12 418.19 L 46.97 409.93 L 46.15 399.79 L 45.66 386.03 L 45.50 347.70 L 45.50 164.30 L 45.66 125.97 L 46.15 112.21 L 46.97 102.07 L 48.12 93.81 L 49.61 86.78 L 51.44 80.66 L 53.63 75.27 L 56.18 70.49 L 59.12 66.24 L 62.46 62.46 L 66.24 59.12 L 70.49 56.18 L 75.27 53.63 L 80.66 51.44 L 86.78 49.61 L 93.81 48.12 L 102.07 46.97 L 112.21 46.15 L 125.97 45.66 L 164.30 45.50 Z" stroke="url(#rimGrad)" stroke-width="2" fill="none"/>
+  </g>
+  <circle cx="256" cy="272" r="76" fill="url(#orbGlow)"/>
+  <path d="M 154 334 L 256 132 L 358 334" stroke="url(#crestGrad)" stroke-width="42" stroke-linecap="round" stroke-linejoin="round" filter="url(#elemShadow)"/>
+  <circle cx="256" cy="272" r="32" fill="url(#orbGrad)" filter="url(#elemShadow)"/>
+  <rect x="210" y="366" width="92" height="12" rx="6" fill="url(#barGrad)"/>
+</svg>

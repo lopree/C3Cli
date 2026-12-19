@@ -606,16 +606,55 @@ fn render_prompt_modal(
     let fi = field.inner(r0);
     frame.render_widget(field, r0);
 
-    let mut spans = vec![Span::styled(p.input.text.clone(), sty(t.fg_primary))];
+    let has_browse = matches!(p.kind, crate::state::PromptKind::AddWorkspace)
+        && fi.width >= 12
+        && fi.height >= 1;
+    let text_r = if has_browse {
+        let btn_r = Rect::new(fi.right().saturating_sub(5), fi.y, 5, 1);
+        let btn_st = if app.is_workspace_dir_dialog_open() {
+            sty_bg_bold(t.bg_base, t.accent_amber)
+        } else {
+            sty_bg_bold(t.accent_green, t.bg_surface)
+        };
+        frame.render_widget(Paragraph::new(Span::styled("[ + ]", btn_st)), btn_r);
+        hit(app, btn_r, UiHitAction::BrowseWorkspaceDir);
+        Rect::new(fi.x, fi.y, fi.width.saturating_sub(6), fi.height)
+    } else {
+        fi
+    };
+
+    let avail = (text_r.width as usize).saturating_sub(1);
+    let cur_col = p.input.cursor_display_width();
+    let scroll_col = if avail == 0 {
+        0
+    } else {
+        cur_col.saturating_sub(avail)
+    };
+    let (mut col, mut vis_start_col, mut vis_started, mut vis_text) =
+        (0usize, scroll_col, false, String::new());
+    for ch in p.input.text.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if col >= scroll_col && col + cw <= scroll_col + avail.max(1) {
+            if !vis_started {
+                vis_start_col = col;
+                vis_started = true;
+            }
+            vis_text.push(ch);
+        }
+        col += cw;
+    }
+    let mut spans = vec![Span::styled(vis_text, sty(t.fg_primary))];
     if blink && p.input.char_cursor >= p.input.text.chars().count() {
         spans.push(Span::styled("▁", sty_bold(t.accent_brand)));
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), fi);
-    if fi.width > 1 && fi.height >= 1 {
-        let cx =
-            fi.x.saturating_add(p.input.cursor_display_width() as u16)
-                .min(fi.right() - 1);
-        frame.set_cursor_position((cx, fi.y));
+    frame.render_widget(Paragraph::new(Line::from(spans)), text_r);
+    if text_r.width > 0 && text_r.height >= 1 {
+        let rel = cur_col.saturating_sub(vis_start_col) as u16;
+        let cx = text_r
+            .x
+            .saturating_add(rel)
+            .min(text_r.right().saturating_sub(1));
+        frame.set_cursor_position((cx, text_r.y));
     }
     if inner.height >= 4 {
         let (msg, fg) = p
@@ -1685,9 +1724,9 @@ fn render_orch_role_line(
 ) -> Line<'static> {
     let (t, bg) = (app.theme, app.theme.bg_panel);
     let (fam, tier_opt) = crate::sessions::split_model_and_tier(active_full);
-    let tiers: Vec<String> = catalog
-        .iter()
-        .find(|s| s.family.eq_ignore_ascii_case(fam))
+    let spec = catalog.iter().find(|s| crate::sessions::model_families_match(&s.family, fam));
+    let fam = spec.map_or_else(|| crate::sessions::canonicalize_model_family(fam), |s| s.family.as_str());
+    let tiers: Vec<String> = spec
         .map(|s| s.tiers.clone())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| vec!["Low".into(), "Medium".into(), "High".into()]);
@@ -1758,7 +1797,7 @@ fn render_settings_model_tab(
     let mut rows = Vec::with_capacity(vis);
     for (vi, (fi, spec)) in catalog.iter().enumerate().skip(start).take(vis).enumerate() {
         let ry = list_r.y + vi as u16;
-        let (sel, act) = (fi == family_idx, spec.family == act_fam);
+        let (sel, act) = (fi == family_idx, crate::sessions::model_families_match(&spec.family, act_fam));
         let cti = tier_indices.get(fi).copied().unwrap_or(0);
         let (m, fst) = selector_mark_and_style(sel, act, t);
         let fam_s = pad_or_truncate(&spec.family, fcol.saturating_sub(2));
@@ -1767,7 +1806,7 @@ fn render_settings_model_tab(
         if spec.has_multi_tiers {
             for (ti, tier) in spec.tiers.iter().enumerate() {
                 if ti > 0 { spans.push(pad_sp(1, bg)); cx += 1; }
-                let live = act && act_tier == Some(tier.as_str());
+                let live = act && act_tier.is_some_and(|t| t.eq_ignore_ascii_case(tier));
                 let (pt, ps) = match (sel, ti == cti, live) {
                     (true, true, _) => (format!("[{tier}]"), sty_bg_bold(t.bg_base, t.accent_brand)),
                     (true, false, _) => (format!(" {tier} "), sty_bg(t.fg_secondary, t.bg_surface)),

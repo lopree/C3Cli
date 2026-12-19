@@ -131,6 +131,14 @@ pub fn extract_extra_add_dirs_from_prompt(prompt: &str, workspace_dir: &str) -> 
     extra
 }
 
+fn resolve_system_python3() -> &'static str {
+    if Path::new("/usr/bin/python3").is_file() {
+        "/usr/bin/python3"
+    } else {
+        "python3"
+    }
+}
+
 pub fn pick_local_files_via_os_dialog(start_dir: &Path) -> NativeFileDialogOutcome {
     let dir_buf = if start_dir.is_dir() {
         start_dir.to_path_buf()
@@ -142,13 +150,14 @@ pub fn pick_local_files_via_os_dialog(start_dir: &Path) -> NativeFileDialogOutco
     };
     let dir_str = dir_buf.to_string_lossy().into_owned();
     let zenity_dir = format!("{}/", dir_str.trim_end_matches('/'));
+    let py_bin = resolve_system_python3();
     const GTK_PY: &str = "import sys, gi\ngi.require_version('Gtk','3.0')\nfrom gi.repository import Gtk\nd=Gtk.FileChooserNative.new('选择要上传的本地文件',None,Gtk.FileChooserAction.OPEN,'上传','取消')\nd.set_select_multiple(True)\nif len(sys.argv)>1 and sys.argv[1]: d.set_current_folder(sys.argv[1])\nif d.run()==Gtk.ResponseType.ACCEPT:\n for f in d.get_filenames(): print(f)\n sys.exit(0)\nsys.exit(1)\n";
 
     #[rustfmt::skip]
     let cmds: [(&str, &[&str]); 3] = [
         ("kdialog", &["--title", "选择要上传的本地文件", "--multiple", "--separate-output", "--getopenfilename", &dir_str]),
         ("zenity", &["--file-selection", "--multiple", "--separator=\n", "--title=选择要上传的本地文件", "--filename", &zenity_dir]),
-        ("python3", &["-c", GTK_PY, &dir_str]),
+        (py_bin, &["-c", GTK_PY, &dir_str]),
     ];
     for (bin, args) in cmds {
         if let Ok(out) = Command::new(bin)
@@ -164,6 +173,224 @@ pub fn pick_local_files_via_os_dialog(start_dir: &Path) -> NativeFileDialogOutco
                 .lines()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect();
+            return if paths.is_empty() {
+                NativeFileDialogOutcome::Cancelled
+            } else {
+                NativeFileDialogOutcome::Selected(paths)
+            };
+        }
+    }
+    NativeFileDialogOutcome::Unavailable
+}
+
+pub(crate) const WORKSPACE_DIR_QT_PY: &str = r#"import json, os, sys, xml.etree.ElementTree as ET
+try:
+    from PyQt6.QtCore import QDir, QSortFilterProxyModel, QStorageInfo, QUrl
+    from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox
+except ImportError:
+    sys.exit(42)
+
+start = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1] else os.path.expanduser("~")
+if not os.path.isdir(start):
+    start = os.path.expanduser("~")
+raw_ex = json.loads(os.environ.get("RATATUI_EXCLUDED_WORKSPACES_JSON", "[]"))
+excluded = set()
+for p in raw_ex:
+    if p:
+        excluded.add(os.path.abspath(p))
+        excluded.add(os.path.realpath(p))
+
+SYS_PREFIXES = ("/boot/", "/var/", "/snap/", "/sys/", "/proc/", "/dev/", "/run/credentials/")
+SYS_EXACT = {"/boot", "/boot/efi", "/efi", "/home", "/root", "/srv", "/var", "/usr", "/opt"}
+
+def collect_sidebar_urls_and_roots(start_dir):
+    urls = [QUrl("file:")]
+    roots = ["/"]
+    seen = {"", "/"}
+    def add_path(p):
+        if not p or not os.path.isdir(p):
+            return
+        ab, rp = os.path.abspath(p), os.path.realpath(p)
+        if ab not in seen and rp not in seen:
+            seen.add(ab)
+            seen.add(rp)
+            urls.append(QUrl.fromLocalFile(ab))
+            roots.extend((ab, rp))
+
+    add_path(os.path.expanduser("~"))
+    for vol in QStorageInfo.mountedVolumes():
+        if not (vol.isValid() and vol.isReady()):
+            continue
+        dev = bytes(vol.device()).decode("utf-8", "ignore")
+        rp = vol.rootPath()
+        if not rp:
+            continue
+        if not (dev.startswith("/dev/") or rp.startswith(("/mnt/", "/media/", "/run/media/"))):
+            continue
+        if rp != "/" and (rp in SYS_EXACT or rp.startswith(SYS_PREFIXES)):
+            continue
+        add_path(rp)
+    user = os.environ.get("USER", "")
+    for base in ("/mnt", "/media", f"/run/media/{user}" if user else ""):
+        if base and os.path.isdir(base):
+            try:
+                for entry in sorted(os.listdir(base)):
+                    full = os.path.join(base, entry)
+                    if os.path.ismount(full):
+                        add_path(full)
+            except OSError:
+                pass
+    add_path(start_dir)
+    xbel = os.path.expanduser("~/.local/share/user-places.xbel")
+    if os.path.isfile(xbel):
+        try:
+            for bm in ET.parse(xbel).getroot().iter("bookmark"):
+                href = bm.attrib.get("href", "")
+                if href.startswith("file://"):
+                    add_path(QUrl(href).toLocalFile())
+        except Exception:
+            pass
+    gtk_bm = os.path.expanduser("~/.config/gtk-3.0/bookmarks")
+    if os.path.isfile(gtk_bm):
+        try:
+            with open(gtk_bm, encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    href = line.strip().split(" ", 1)[0]
+                    if href.startswith("file://"):
+                        add_path(QUrl(href).toLocalFile())
+        except OSError:
+            pass
+    return urls, roots
+
+class WorkspaceDirProxy(QSortFilterProxyModel):
+    def __init__(self, ex, seeds):
+        super().__init__()
+        self.ex = ex
+        self.keep = {"/"}
+        for seed in seeds:
+            cur = seed
+            while cur and cur != "/":
+                self.keep.add(cur)
+                cur = os.path.dirname(cur)
+
+    def filterAcceptsRow(self, row, parent):
+        sm = self.sourceModel()
+        idx = sm.index(row, 0, parent)
+        path = sm.filePath(idx) if hasattr(sm, "filePath") else ""
+        if path:
+            rp, ab = os.path.realpath(path), os.path.abspath(path)
+            if (rp in self.ex or ab in self.ex) and rp not in self.keep and ab not in self.keep:
+                return False
+        return super().filterAcceptsRow(row, parent)
+
+class FilteredDirDialog(QFileDialog):
+    def __init__(self, ex, init_dir):
+        super().__init__()
+        self.ex = ex
+        self.setWindowTitle("选择要添加的工作区文件夹")
+        self.setOption(QFileDialog.Option.DontUseNativeDialog, True)
+        self.setFileMode(QFileDialog.FileMode.Directory)
+        self.setOption(QFileDialog.Option.ShowDirsOnly, True)
+        self.setFilter(QDir.Filter.Dirs | QDir.Filter.NoDotAndDotDot | QDir.Filter.Drives)
+        self.setLabelText(QFileDialog.DialogLabel.Accept, "选择文件夹")
+        self.setLabelText(QFileDialog.DialogLabel.Reject, "取消")
+        self.resize(780, 520)
+        urls, roots = collect_sidebar_urls_and_roots(init_dir)
+        self._proxy = WorkspaceDirProxy(ex, roots)
+        self.setProxyModel(self._proxy)
+        self.setSidebarUrls(urls)
+        self.setDirectory(init_dir)
+
+    def accept(self):
+        files = self.selectedFiles()
+        if files:
+            sel = files[0]
+            if os.path.realpath(sel) in self.ex or os.path.abspath(sel) in self.ex:
+                QMessageBox.warning(self, "文件夹已存在", "该文件夹已在工作区或归档列表中，请选择尚未添加的文件夹。")
+                return
+        super().accept()
+
+app = QApplication(sys.argv[:1])
+dlg = FilteredDirDialog(excluded, start)
+if dlg.exec() == QFileDialog.DialogCode.Accepted:
+    sel = [f for f in dlg.selectedFiles() if f]
+    if sel:
+        print(sel[0])
+        sys.exit(0)
+sys.exit(1)
+"#;
+
+pub fn pick_workspace_dir_via_os_dialog(
+    start_dir: &Path,
+    excluded_dirs: &[PathBuf],
+) -> NativeFileDialogOutcome {
+    let dir_buf = if start_dir.is_dir() {
+        start_dir.to_path_buf()
+    } else {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
+    let dir_str = dir_buf.to_string_lossy().into_owned();
+    let zenity_dir = format!("{}/", dir_str.trim_end_matches('/'));
+    let py_bin = resolve_system_python3();
+    let ex_strs: Vec<String> = excluded_dirs
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let excluded_json = serde_json::to_string(&ex_strs).unwrap_or_else(|_| "[]".into());
+
+    if let Ok(out) = Command::new(py_bin)
+        .args(["-c", WORKSPACE_DIR_QT_PY, &dir_str])
+        .env("RATATUI_EXCLUDED_WORKSPACES_JSON", &excluded_json)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        if out.status.success() {
+            let paths: Vec<PathBuf> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .take(1)
+                .map(PathBuf::from)
+                .collect();
+            return if paths.is_empty() {
+                NativeFileDialogOutcome::Cancelled
+            } else {
+                NativeFileDialogOutcome::Selected(paths)
+            };
+        }
+        if out.status.code() != Some(42) {
+            return NativeFileDialogOutcome::Cancelled;
+        }
+    }
+
+    const GTK_DIR_PY: &str = "import sys, gi\ngi.require_version('Gtk','3.0')\nfrom gi.repository import Gtk\nd=Gtk.FileChooserNative.new('选择要添加的工作区文件夹',None,Gtk.FileChooserAction.SELECT_FOLDER,'选择','取消')\nif len(sys.argv)>1 and sys.argv[1]: d.set_current_folder(sys.argv[1])\nif d.run()==Gtk.ResponseType.ACCEPT:\n f=d.get_filename()\n if f: print(f)\n sys.exit(0)\nsys.exit(1)\n";
+    #[rustfmt::skip]
+    let cmds: [(&str, &[&str]); 3] = [
+        ("kdialog", &["--title", "选择要添加的工作区文件夹", "--getexistingdirectory", &dir_str]),
+        ("zenity", &["--file-selection", "--directory", "--title=选择要添加的工作区文件夹", "--filename", &zenity_dir]),
+        (py_bin, &["-c", GTK_DIR_PY, &dir_str]),
+    ];
+    for (bin, args) in cmds {
+        if let Ok(out) = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if !out.status.success() {
+                return NativeFileDialogOutcome::Cancelled;
+            }
+            let paths: Vec<PathBuf> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .take(1)
                 .map(PathBuf::from)
                 .collect();
             return if paths.is_empty() {

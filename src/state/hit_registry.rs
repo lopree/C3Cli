@@ -59,6 +59,7 @@ pub enum UiHitAction {
     OpenQuitConfirm,
     ToggleSidebarSearch,
     OpenAddWorkspace,
+    BrowseWorkspaceDir,
     OpenSidebarFilterMenu,
     ClearSidebarFilter,
     ToggleAllWorkspaces,
@@ -237,6 +238,7 @@ impl App {
                 self.sidebar_search_active = false;
                 self.open_add_workspace_modal();
             }
+            UiHitAction::BrowseWorkspaceDir => self.open_workspace_dir_browser(),
             UiHitAction::OpenSidebarFilterMenu => {
                 let (ax, ay) = self
                     .hits
@@ -353,7 +355,8 @@ impl App {
                     self.sync_orchestrator_planner_from_variant(&variant, &catalog);
                     self.apply_model(chosen);
                 } else if let Some(chosen) = catalog.get(f_idx).map(|s| s.compose_name(t_idx)) {
-                    self.apply_model(chosen);
+                    self.apply_model(chosen.clone());
+                    self.set_toast(2400, format!(" ✓ 模型已切换：{chosen} "));
                     self.close_modal();
                 }
             }

@@ -123,7 +123,7 @@ pub fn api_rates_nanodollars_per_token(model: &str) -> (u64, u64, u64) {
     const RATES: &[RateRule] = &[
         (&["sonnet"], (2_000, 100, 10_000)), (&["haiku"], (800, 80, 4_000)),
         (&["gpt-oss", "120b"], (150, 75, 600)), (&["neon"], (3_000, 150, 15_000)),
-        (&["carbon"], (2_000, 100, 10_000)), (&["hydrogen"], (1_500, 75, 7_500)),
+        (&["carbon"], (2_000, 100, 10_000)), (&["helium", "hydrogen"], (1_500, 75, 7_500)),
         (&["flash"], (750, 75, 3_750)),
     ];
     RATES

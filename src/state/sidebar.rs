@@ -2,25 +2,28 @@ use crate::runtime::RuntimePort;
 #[cfg(not(test))]
 use crate::sessions::{ARCHIVE_STORE_FILE, PRIVATE_MODE_STORE, SESSION_MODELS_STORE};
 use crate::sessions::{
-    ArchiveStore, PINNED_SESSIONS_STORE, PinnedStore, PrivacyTarget, RightFileKind, SessionItem,
-    TodoItem, build_session_cli_args, collect_right_panel_files, collect_token_usage_summary,
-    fetch_cny_fx_rates, group_sessions_by_workspace_with_pins, has_real_conversation_db,
-    load_default_model, load_quota_info, load_sessions_from_default_db, mask_title_asterisks,
-    prune_expired_todos, resolve_agy_binary, today_local_ymd_str,
+    ArchiveStore, NativeFileDialogOutcome, PINNED_SESSIONS_STORE, PinnedStore, PrivacyTarget,
+    RightFileKind, SessionItem, TodoItem, build_session_cli_args, collect_right_panel_files,
+    collect_token_usage_summary, fetch_cny_fx_rates, group_sessions_by_workspace_with_pins,
+    has_real_conversation_db, load_default_model, load_quota_info, load_sessions_from_default_db,
+    mask_title_asterisks, pick_workspace_dir_via_os_dialog, prune_expired_todos,
+    resolve_agy_binary, today_local_ymd_str,
 };
 use crate::state::{
     App, ArchiveFolderMenuAction, ArchiveHeaderMenuAction, ArchiveMoveTarget, ArchiveTreeRow,
     BgEvent, ConfirmKind, InputBuffer, LeftBottomTab, ModalState, OutlineMenuAction, PinnedTreeRow,
     PopupMenuKind, PopupMenuState, PromptKind, PromptModalState, RightFileMenuAction,
     RightSidebarTab, SessionMenuAction, SidebarSessionFilter, SidebarTreeRow, TodoMenuAction,
-    TokenStatsTab, WorkspaceMenuAction, launch_file_manager_detached, launch_terminal_detached,
-    scrollbar_ratio_offset, step_u, workspace_basename, workspace_parent_and_base,
+    TokenStatsTab, WorkspaceMenuAction, expand_home_tilde, launch_file_manager_detached,
+    launch_terminal_detached, scrollbar_ratio_offset, step_u, workspace_basename,
+    workspace_parent_and_base,
 };
 use ratatui::layout::Rect;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 fn count_ws_basenames<'a>(iter: impl Iterator<Item = &'a str>) -> HashMap<String, usize> {
@@ -1329,6 +1332,163 @@ impl App {
         self.open_prompt("", PromptKind::CreateArchiveFolder { move_session_id });
     }
 
+    pub fn is_archive_folder_private(&self, folder_name: &str) -> bool {
+        if self.is_privacy_target_masked(PrivacyTarget::WorkspaceName) {
+            return true;
+        }
+        self.sessions.iter().any(|s| {
+            self.archived_ids.contains(&s.id)
+                && self
+                    .archived_session_folders
+                    .get(&s.id)
+                    .is_some_and(|f| f == folder_name)
+                && self.is_workspace_private(&s.workspace)
+        })
+    }
+
+    pub fn display_archive_folder_name(&self, folder_name: &str) -> String {
+        if self.is_archive_folder_private(folder_name) {
+            mask_title_asterisks(folder_name)
+        } else {
+            folder_name.replace(['\r', '\n'], " ")
+        }
+    }
+
+    pub fn archive_workspace_folder(&mut self, workspace: &str) -> usize {
+        let ws_sids: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|s| s.workspace == workspace)
+            .map(|s| s.id.clone())
+            .collect();
+        if ws_sids.is_empty() {
+            return 0;
+        }
+        let raw_base = workspace_basename(workspace);
+        let base = if raw_base.trim().is_empty() {
+            "归档工作区".to_string()
+        } else {
+            raw_base
+        };
+        let disambig = workspace_parent_and_base(workspace);
+        let has_foreign = |cand: &str| {
+            self.archived_session_folders.iter().any(|(sid, f)| {
+                f == cand
+                    && self.archived_ids.contains(sid)
+                    && self
+                        .sessions
+                        .iter()
+                        .any(|s| &s.id == sid && s.workspace != workspace)
+            })
+        };
+        let other_ws_shares_base = self
+            .sessions
+            .iter()
+            .any(|s| s.workspace != workspace && workspace_basename(&s.workspace) == base);
+        let folder_name = if !has_foreign(&base)
+            && (self.archive_folders.iter().any(|f| f == &base) || !other_ws_shares_base)
+        {
+            base
+        } else if !disambig.trim().is_empty() && !has_foreign(&disambig) {
+            disambig
+        } else {
+            (2usize..)
+                .map(|i| format!("{base} ({i})"))
+                .find(|c| !has_foreign(c))
+                .unwrap()
+        };
+        if !self.archive_folders.iter().any(|f| f == &folder_name) {
+            self.archive_folders.push(folder_name.clone());
+        }
+        let (mut consolidated_existing, mut pin_dirty) = (0usize, false);
+        for sid in &ws_sids {
+            if self.archived_ids.contains(sid) {
+                consolidated_existing += 1;
+            } else {
+                self.archived_ids.insert(sid.clone());
+            }
+            self.archived_session_folders
+                .insert(sid.clone(), folder_name.clone());
+            if self.pinned_ids.remove(sid) {
+                pin_dirty = true;
+            }
+            if !self.is_session_running_turn(sid) {
+                self.evict_worker_and_sync(sid);
+            }
+        }
+        if self.pinned_workspaces.remove(workspace)
+            | self.expanded_pinned_workspaces.remove(workspace)
+        {
+            pin_dirty = true;
+        }
+        if pin_dirty {
+            self.persist_pinned_store();
+        }
+        if self.collapsed_workspaces.remove(workspace) {
+            self.runtime
+                .save_collapsed_workspaces(&self.collapsed_workspaces);
+        }
+        self.archive_collapsed = false;
+        self.collapsed_archive_folders.remove(&folder_name);
+        self.persist_archive_store();
+        self.rebuild_sidebar_tree();
+        let disp = self.display_archive_folder_name(&folder_name);
+        let total = ws_sids.len();
+        let toast = if consolidated_existing > 0 {
+            format!(
+                " ✓ 已归档文件夹「{disp}」（共 {total} 条，含原有归档 {consolidated_existing} 条） "
+            )
+        } else {
+            format!(" ✓ 已归档文件夹「{disp}」（{total} 条会话） ")
+        };
+        self.set_toast(2400, toast);
+        total
+    }
+
+    pub fn unarchive_archive_folder(&mut self, folder_name: &str) -> usize {
+        let disp = self.display_archive_folder_name(folder_name);
+        let sids: Vec<String> = self
+            .archived_session_folders
+            .iter()
+            .filter(|&(sid, f)| f == folder_name && self.archived_ids.contains(sid))
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        let mut ws_dirty = false;
+        for sid in &sids {
+            self.archived_ids.remove(sid);
+            self.archived_session_folders.remove(sid);
+            if let Some(ws) = self
+                .sessions
+                .iter()
+                .find(|s| &s.id == sid)
+                .map(|s| s.workspace.clone())
+                && self.collapsed_workspaces.remove(&ws)
+            {
+                ws_dirty = true;
+            }
+        }
+        if ws_dirty {
+            self.runtime
+                .save_collapsed_workspaces(&self.collapsed_workspaces);
+        }
+        self.archive_folders.retain(|f| f != folder_name);
+        self.collapsed_archive_folders.remove(folder_name);
+        self.archived_session_folders
+            .retain(|_, v| v != folder_name);
+        self.persist_archive_store();
+        self.rebuild_sidebar_tree();
+        let toast = if !sids.is_empty() {
+            format!(
+                " ✓ 已取消归档文件夹「{disp}」（恢复 {} 条会话） ",
+                sids.len()
+            )
+        } else {
+            format!(" ✓ 已移除空归档文件夹「{disp}」 ")
+        };
+        self.set_toast(2400, toast);
+        sids.len()
+    }
+
     pub fn delete_archive_folder(&mut self, folder_name: &str) {
         self.archive_folders.retain(|f| f != folder_name);
         self.collapsed_archive_folders.remove(folder_name);
@@ -1678,6 +1838,7 @@ impl App {
         let items = vec![
             WorkspaceMenuAction::NewSession,
             WorkspaceMenuAction::TogglePin(self.is_workspace_pinned(&workspace)),
+            WorkspaceMenuAction::ArchiveWorkspace,
             WorkspaceMenuAction::OpenDirectory,
             WorkspaceMenuAction::OpenTerminal,
             WorkspaceMenuAction::TogglePrivate(priv_on),
@@ -1700,6 +1861,7 @@ impl App {
         match action {
             WorkspaceMenuAction::NewSession => { let _ = self.create_session_in_workspace(workspace); }
             WorkspaceMenuAction::TogglePin(_) => { self.toggle_pin_workspace(workspace); }
+            WorkspaceMenuAction::ArchiveWorkspace => { let _ = self.archive_workspace_folder(workspace); }
             WorkspaceMenuAction::OpenDirectory => { let _ = self.open_workspace_directory(workspace); }
             WorkspaceMenuAction::OpenTerminal => { let _ = self.open_workspace_terminal(workspace); }
             WorkspaceMenuAction::TogglePrivate(_) => { self.toggle_workspace_private(workspace); }
@@ -1793,6 +1955,175 @@ impl App {
         self.open_prompt("", PromptKind::AddWorkspace);
     }
 
+    fn normalize_ws_dir_key(p: &Path) -> PathBuf {
+        if let Ok(c) = std::fs::canonicalize(p) {
+            return c;
+        }
+        let s = p.to_string_lossy();
+        let trimmed = s.trim_end_matches('/');
+        PathBuf::from(if trimmed.is_empty() && s.starts_with('/') {
+            "/"
+        } else {
+            trimmed
+        })
+    }
+
+    pub fn collect_known_workspace_dirs(&self) -> Vec<PathBuf> {
+        let (mut seen, mut out) = (HashSet::new(), Vec::new());
+        let iter = self
+            .sessions
+            .iter()
+            .map(|s| s.workspace.as_str())
+            .chain(self.pinned_workspaces.iter().map(String::as_str))
+            .chain(self.private_workspaces.iter().map(String::as_str));
+        for raw in iter {
+            let t = raw.trim();
+            if t.is_empty() || t == "-" {
+                continue;
+            }
+            let key = Self::normalize_ws_dir_key(Path::new(t));
+            if seen.insert(key.clone()) {
+                out.push(key);
+            }
+        }
+        out
+    }
+
+    pub fn is_known_workspace_dir(&self, candidate: &Path) -> bool {
+        let key = Self::normalize_ws_dir_key(candidate);
+        self.collect_known_workspace_dirs()
+            .iter()
+            .any(|k| k == &key)
+    }
+
+    pub fn default_workspace_picker_start_dir(&self) -> PathBuf {
+        if let ModalState::Prompt(PromptModalState {
+            kind: PromptKind::AddWorkspace,
+            input,
+            ..
+        }) = &self.modal
+        {
+            let raw = expand_home_tilde(input.text.trim());
+            if !raw.is_empty() {
+                let p = Path::new(&raw);
+                if p.is_dir() && !self.is_known_workspace_dir(p) {
+                    return p.to_path_buf();
+                }
+                if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
+                    return parent.to_path_buf();
+                }
+            }
+        }
+        let mut counts: HashMap<PathBuf, (usize, usize)> = HashMap::new();
+        for (idx, s) in self.sessions.iter().enumerate() {
+            let t = s.workspace.trim();
+            if t.is_empty() || t == "-" {
+                continue;
+            }
+            if let Some(parent) = Path::new(t).parent().filter(|d| d.is_dir()) {
+                let key = Self::normalize_ws_dir_key(parent);
+                let e = counts.entry(key).or_insert((0, idx));
+                e.0 += 1;
+            }
+        }
+        if let Some((best, _)) = counts
+            .into_iter()
+            .max_by(|(_, (ca, ia)), (_, (cb, ib))| ca.cmp(cb).then_with(|| ib.cmp(ia)))
+        {
+            return best;
+        }
+        if let Some(parent) = Path::new(&self.workspace_path)
+            .parent()
+            .filter(|d| d.is_dir())
+        {
+            return parent.to_path_buf();
+        }
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    pub fn is_workspace_dir_dialog_open(&self) -> bool {
+        self.workspace_dir_dialog_rx.is_some()
+    }
+
+    pub fn apply_workspace_dir_dialog_outcome(&mut self, outcome: NativeFileDialogOutcome) {
+        match outcome {
+            NativeFileDialogOutcome::Selected(paths) => {
+                let Some(dir) = paths.first() else {
+                    self.copy_toast = None;
+                    return;
+                };
+                if !matches!(
+                    self.modal,
+                    ModalState::Prompt(PromptModalState {
+                        kind: PromptKind::AddWorkspace,
+                        ..
+                    })
+                ) {
+                    self.open_add_workspace_modal();
+                }
+                if self.is_known_workspace_dir(dir) {
+                    if let ModalState::Prompt(p) = &mut self.modal {
+                        p.error =
+                            Some("该文件夹已在工作区或归档列表中，请选择未添加的文件夹".into());
+                    }
+                    return;
+                }
+                if let ModalState::Prompt(p) = &mut self.modal {
+                    p.input = InputBuffer::from_text(&dir.to_string_lossy());
+                    p.error = None;
+                }
+                self.note_user_input();
+                self.set_toast(2400, " ✓ 已填入所选文件夹，按 Enter 确认添加 ");
+            }
+            NativeFileDialogOutcome::Cancelled => self.copy_toast = None,
+            NativeFileDialogOutcome::Unavailable => {
+                if let ModalState::Prompt(p) = &mut self.modal
+                    && matches!(p.kind, PromptKind::AddWorkspace)
+                {
+                    p.error = Some("未检测到可用的系统文件夹弹窗，请直接输入路径".into());
+                }
+            }
+        }
+    }
+
+    pub fn open_workspace_dir_browser(&mut self) {
+        if !matches!(
+            self.modal,
+            ModalState::Prompt(PromptModalState {
+                kind: PromptKind::AddWorkspace,
+                ..
+            })
+        ) {
+            return;
+        }
+        if !self.runtime.is_live() {
+            #[cfg(test)]
+            if let Some(sim) = self.simulated_workspace_dir_dialog.take() {
+                self.apply_workspace_dir_dialog_outcome(sim);
+                return;
+            }
+            self.set_toast(2200, " 📂 离线测试模式未启用系统文件夹弹窗 ");
+            return;
+        }
+        if self.workspace_dir_dialog_rx.is_some() {
+            self.set_toast(2400, " ⏳ 文件夹选择窗口已打开，请在系统弹窗中选择 ");
+            return;
+        }
+        let start = self.default_workspace_picker_start_dir();
+        let excluded = self.collect_known_workspace_dirs();
+        let (tx, rx) = mpsc::channel();
+        let wake = Arc::clone(&self.bg_wakeup);
+        self.workspace_dir_dialog_rx = Some(rx);
+        self.set_toast(2600, " 📂 正在打开系统文件夹选择窗口… ");
+        std::thread::spawn(move || {
+            let _ = tx.send(pick_workspace_dir_via_os_dialog(&start, &excluded));
+            wake.store(true, Ordering::Release);
+        });
+    }
+
     pub fn toggle_exec_mode(&mut self) {
         self.exec_mode = self.exec_mode.toggle();
         self.set_toast(2200, format!(" ✓ 执行模式：{} ", self.exec_mode.label()));
@@ -1873,10 +2204,21 @@ impl App {
     #[rustfmt::skip]
     pub(crate) fn click_archive_row(&mut self, vis_row: usize, right: bool, x: u16, y: u16) {
         match self.archive_tree_rows.get(self.archive_scroll_offset + vis_row).cloned() {
-            Some(ArchiveTreeRow::FolderHeader { folder_name, .. }) if right => self.open_popup(
-                x, y, 0,
-                PopupMenuKind::ArchiveFolder { folder_name, items: vec![ArchiveFolderMenuAction::Rename, ArchiveFolderMenuAction::Delete] },
-            ),
+            Some(ArchiveTreeRow::FolderHeader { folder_name, .. }) if right => {
+                let folder_label = self.display_archive_folder_name(&folder_name);
+                self.open_popup(
+                    x, y, 0,
+                    PopupMenuKind::ArchiveFolder {
+                        folder_name,
+                        folder_label,
+                        items: vec![
+                            ArchiveFolderMenuAction::UnarchiveAll,
+                            ArchiveFolderMenuAction::Rename,
+                            ArchiveFolderMenuAction::Delete,
+                        ],
+                    },
+                );
+            }
             Some(ArchiveTreeRow::FolderHeader { folder_name, .. }) => {
                 if !self.collapsed_archive_folders.remove(&folder_name) { self.collapsed_archive_folders.insert(folder_name); }
                 self.rebuild_sidebar_tree();

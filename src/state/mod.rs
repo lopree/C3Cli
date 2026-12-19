@@ -172,6 +172,7 @@ pub struct App {
     pub btw_scrollbar_dragging: bool, pub last_btw_qa: Option<(String, String, String)>,
     pub(crate) pending_session_notices: HashMap<String, Vec<ChatMessage>>,
     pub(crate) file_dialog_rx: Option<Receiver<NativeFileDialogOutcome>>,
+    pub(crate) workspace_dir_dialog_rx: Option<Receiver<NativeFileDialogOutcome>>,
     pub demo_anim: bool, pub anim_started_at: Instant,
     pub window_dims: WindowDimensions, pub window_move_offset: (i32, i32),
     pub window_maximized: bool, pub window_action_seq: u64, pub last_window_action: Option<&'static str>,
@@ -191,6 +192,7 @@ pub struct App {
     #[cfg(test)] pub config_dir_override: Option<PathBuf>,
     #[cfg(test)] pub builtin_skills_dir_override: Option<PathBuf>,
     #[cfg(test)] pub font_env_override: Option<(String, bool)>,
+    #[cfg(test)] pub simulated_workspace_dir_dialog: Option<NativeFileDialogOutcome>,
 }
 
 #[inline]
@@ -286,7 +288,8 @@ impl App {
             active_agy_turns: HashMap::new(), resident_pool_session_ids: HashSet::new(),
             last_pool_reap_at: now, ask_question_rx: None, pending_agent_questions: HashMap::new(),
             active_btw_turn: None, btw_drawer: None, btw_scrollbar_dragging: false, last_btw_qa: None,
-            pending_session_notices: HashMap::new(), file_dialog_rx: None, demo_anim: false,
+            pending_session_notices: HashMap::new(), file_dialog_rx: None,
+            workspace_dir_dialog_rx: None, demo_anim: false,
             anim_started_at: now, window_dims: WindowDimensions::default(), window_move_offset: (0, 0),
             window_maximized: false, window_action_seq: 0, last_window_action: None,
             last_synced_window_state: String::new(), last_kb_resize_at: None,
@@ -301,6 +304,7 @@ impl App {
             #[cfg(test)] config_dir_override: None,
             #[cfg(test)] builtin_skills_dir_override: None,
             #[cfg(test)] font_env_override: None,
+            #[cfg(test)] simulated_workspace_dir_dialog: None,
         };
         app.rebuild_sidebar_tree();
         app.sync_active_session();
@@ -581,6 +585,17 @@ impl App {
                     }
                 }
                 Err(TryRecvError::Disconnected) => self.file_dialog_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.workspace_dir_dialog_rx {
+            match rx.try_recv() {
+                Ok(outcome) => {
+                    self.workspace_dir_dialog_rx = None;
+                    changed = true;
+                    self.apply_workspace_dir_dialog_outcome(outcome);
+                }
+                Err(TryRecvError::Disconnected) => self.workspace_dir_dialog_rx = None,
                 Err(TryRecvError::Empty) => {}
             }
         }
@@ -1250,8 +1265,8 @@ mod tests {
         app.submit_input();
         assert!(app.is_waiting_response());
 
-        app.apply_model("Gemini 4 Hydrogen (High)".into());
-        assert_eq!(app.model_name, "Gemini 4 Hydrogen (High)");
+        app.apply_model("Gemini Hydrogen (High)".into());
+        assert_eq!(app.model_name, "Gemini Hydrogen (High)");
 
         // Open multi-tier picker inside unified Settings -> Model tab, step right to XHigh, and confirm in memory
         app.open_model_picker();
@@ -1264,7 +1279,7 @@ mod tests {
         ));
         app.step_model_picker_tier(1, false);
         app.confirm_model_picker();
-        assert_eq!(app.model_name, "Gemini 4 Hydrogen (XHigh)");
+        assert_eq!(app.model_name, "Gemini Hydrogen (XHigh)");
 
         // Switch to Claude Parchment light theme and confirm theme + cache invalidation update live
         app.open_settings_modal();

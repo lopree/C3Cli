@@ -723,9 +723,10 @@ fn render_archive_dock(
                 collapsed,
                 contains_active,
             } => {
+                let disp = app.display_archive_folder_name(folder_name);
                 let line = collapsible_header_line(
                     "  ",
-                    folder_name,
+                    &disp,
                     t.accent_amber,
                     *count,
                     *collapsed,

@@ -1924,7 +1924,7 @@ pub fn resolve_model_slug_to_display(raw: &str) -> Option<String> {
         .into_iter()
         .find(|m| m.id.eq_ignore_ascii_case(trimmed) || m.label.eq_ignore_ascii_case(trimmed))
     {
-        return Some(f.label);
+        return Some(crate::domain::canonicalize_model_display(&f.label));
     }
     #[rustfmt::skip]
     const MAP: &[(&str, &str)] = &[
@@ -1933,13 +1933,15 @@ pub fn resolve_model_slug_to_display(raw: &str) -> Option<String> {
         ("gemini-pro-orchestrator-carbon", "Orchestrator (Carbon)"),
         ("gemini-pro-orchestrator-opus", "Orchestrator (Opus 5.5)"),
         ("gemini-pro-orchestrator-argon", "Orchestrator (Argon)"),
-        ("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"), ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
-        ("gemini-4-neon-medium", "Gemini 4 Neon (Medium)"), ("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
-        ("gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)"), ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
-        ("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"), ("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"),
-        ("gemini-4-carbon-high", "Gemini 4 Carbon (High)"), ("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"),
-        ("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"), ("gemini-4-argon-high", "Gemini 4 Argon (High)"),
-        ("gemini-4-argon-medium", "Gemini 4 Argon (Medium)"), ("gemini-4-argon-low", "Gemini 4 Argon (Low)"),
+        ("gemini-4-neon-xhigh", "Gemini Neon (XHigh)"), ("gemini-4-neon-high", "Gemini Neon (High)"),
+        ("gemini-4-neon-medium", "Gemini Neon (Medium)"), ("gemini-4-neon-low", "Gemini Neon (Low)"),
+        ("gemini-helium-xhigh", "Gemini Helium (XHigh)"), ("gemini-helium-high", "Gemini Helium (High)"),
+        ("gemini-helium-medium", "Gemini Helium (Medium)"), ("gemini-helium-low", "Gemini Helium (Low)"),
+        ("gemini-4-hydrogen-xhigh", "Gemini Hydrogen (XHigh)"), ("gemini-4-hydrogen-high", "Gemini Hydrogen (High)"),
+        ("gemini-4-hydrogen-medium", "Gemini Hydrogen (Medium)"), ("gemini-4-hydrogen-low", "Gemini Hydrogen (Low)"),
+        ("gemini-4-carbon-high", "Gemini Carbon (High)"), ("gemini-4-carbon-medium", "Gemini Carbon (Medium)"),
+        ("gemini-4-carbon-low", "Gemini Carbon (Low)"), ("gemini-4-argon-high", "Gemini Argon (High)"),
+        ("gemini-4-argon-medium", "Gemini Argon (Medium)"), ("gemini-4-argon-low", "Gemini Argon (Low)"),
         ("gemini-3.8-flash-high", "Gemini 3.8 Flash (High)"), ("gemini-3.8-flash-medium", "Gemini 3.8 Flash (Medium)"),
         ("gemini-3.8-flash-low", "Gemini 3.8 Flash (Low)"), ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
         ("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"), ("claude-opus-5-5-low", "Claude Opus 5.5 (Low)"),
@@ -1949,6 +1951,10 @@ pub fn resolve_model_slug_to_display(raw: &str) -> Option<String> {
     MAP.iter()
         .find(|&&(k, _)| k == lower)
         .map(|&(_, v)| v.into())
+        .or_else(|| {
+            let canon = crate::domain::canonicalize_model_display(trimmed);
+            (canon != trimmed).then_some(canon)
+        })
 }
 
 #[derive(Debug, Clone)]

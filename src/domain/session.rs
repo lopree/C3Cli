@@ -99,6 +99,7 @@ pub fn uses_gemini_quota(model_name: &str) -> bool {
         "neon",
         "carbon",
         "argon",
+        "helium",
         "hydrogen",
         "flash",
     ]

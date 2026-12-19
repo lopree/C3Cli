@@ -937,16 +937,19 @@ mod tests {
     fn model_picker_one_click_tier_pill_selects_model_and_tier() {
         let mut rig = UiTestRig::new();
 
-        rig.apply_model("Gemini 4 Carbon (Medium)".into());
+        rig.apply_model("Gemini Carbon (Medium)".into());
         rig.open_model_picker();
 
         rig.draw();
 
-        // Find the pill for family "Gemini 4 Hydrogen" (f_idx = 0) and tier "XHigh" (t_idx = 3)
+        // Find the pill for family "Gemini Neon" (f_idx = 0) and tier "XHigh" (t_idx = 3)
         rig.click_action(UiHitAction::ModelTierPill(0, 3));
 
         assert!(matches!(rig.modal, ModalState::None));
-        assert_eq!(rig.model_name, "Gemini 4 Hydrogen (XHigh)");
+        assert_eq!(rig.model_name, "Gemini Neon (XHigh)");
+
+        rig.apply_model("Gemini 4 Carbon (High)".into());
+        assert_eq!(rig.model_name, "Gemini Carbon (High)");
 
         // Selecting Orchestrator exposes Planner & Executor effort tiers (Low/Medium/High/XHigh)
         rig.apply_model("Orchestrator (Neon)".into());
@@ -955,10 +958,10 @@ mod tests {
 
         let xhigh_rect = rig
             .hits
-            .orch_tier_rect(true, |m| m == "Gemini 4 Neon (XHigh)")
+            .orch_tier_rect(true, |m| m == "Gemini Neon (XHigh)")
             .expect("expected XHigh planner tier pill");
         rig.click_at(xhigh_rect.x + 1, xhigh_rect.y);
-        assert_eq!(rig.orchestrator_config.planner, "Gemini 4 Neon (XHigh)");
+        assert_eq!(rig.orchestrator_config.planner, "Gemini Neon (XHigh)");
         assert_eq!(rig.model_name, "Orchestrator (Neon)");
         assert!(matches!(rig.modal, ModalState::Settings { .. }));
 
@@ -973,17 +976,13 @@ mod tests {
         rig.close_modal();
         rig.input = crate::app::InputBuffer::from_text("/effort medium");
         rig.submit_input();
-        assert_eq!(rig.orchestrator_config.planner, "Gemini 4 Neon (Medium)");
+        assert_eq!(rig.orchestrator_config.planner, "Gemini Neon (Medium)");
 
         // Stepping Planner cycles strictly through Neon -> Carbon -> Opus 5.5 (and syncs Orchestrator variant)
         rig.open_model_picker();
         let cat = crate::sessions::build_model_catalog(&rig.model_name, &rig.default_model);
         rig.step_orchestrator_role_family(true, 1, &cat);
-        assert!(
-            rig.orchestrator_config
-                .planner
-                .starts_with("Gemini 4 Carbon")
-        );
+        assert!(rig.orchestrator_config.planner.starts_with("Gemini Carbon"));
         assert_eq!(rig.model_name, "Orchestrator (Carbon)");
         rig.step_orchestrator_role_family(true, 1, &cat);
         assert!(
@@ -993,29 +992,23 @@ mod tests {
         );
         assert_eq!(rig.model_name, "Orchestrator (Opus 5.5)");
         rig.step_orchestrator_role_family(true, 1, &cat);
-        assert!(rig.orchestrator_config.planner.starts_with("Gemini 4 Neon"));
+        assert!(rig.orchestrator_config.planner.starts_with("Gemini Neon"));
         assert_eq!(rig.model_name, "Orchestrator (Neon)");
 
-        // Stepping Executor cycles strictly through Hydrogen -> Neon -> Sonnet 5.5
-        rig.set_orchestrator_executor_model("Gemini 4 Hydrogen (High)".into());
-        rig.step_orchestrator_role_family(false, 1, &cat);
-        assert!(
-            rig.orchestrator_config
-                .executor
-                .starts_with("Gemini 4 Neon")
-        );
-        rig.step_orchestrator_role_family(false, 1, &cat);
-        assert!(
-            rig.orchestrator_config
-                .executor
-                .starts_with("Claude Sonnet 5.5")
-        );
-        rig.step_orchestrator_role_family(false, 1, &cat);
-        assert!(
-            rig.orchestrator_config
-                .executor
-                .starts_with("Gemini 4 Hydrogen")
-        );
+        rig.set_orchestrator_executor_model("Gemini Hydrogen (High)".into());
+        for expect in [
+            "Gemini Neon",
+            "Claude Sonnet 5.5",
+            "Gemini Helium",
+            "Gemini Hydrogen",
+        ] {
+            rig.step_orchestrator_role_family(false, 1, &cat);
+            assert!(
+                rig.orchestrator_config.executor.starts_with(expect),
+                "{} !~ {expect}",
+                rig.orchestrator_config.executor
+            );
+        }
     }
 
     #[test]
@@ -1419,6 +1412,7 @@ mod tests {
         rig.close_modal();
 
         // L2 AddWorkspace modal using real CARGO_MANIFEST_DIR without persisting
+        rig.draw();
         rig.click_action(UiHitAction::OpenAddWorkspace);
         assert!(matches!(
             rig.modal,
@@ -1434,6 +1428,85 @@ mod tests {
         rig.press_key(KeyCode::Enter);
         assert!(matches!(rig.modal, ModalState::None));
         assert_eq!(rig.workspace_path, env!("CARGO_MANIFEST_DIR"));
+    }
+
+    #[test]
+    fn add_workspace_modal_inline_plus_fills_input_and_excludes_active_and_archived_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "ratatui_ws_browse_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let active_ws = base.join("active_ws");
+        let archived_ws = base.join("archived_ws");
+        let fresh_ws = base.join("fresh_ws");
+        let _ = std::fs::create_dir_all(&active_ws);
+        let _ = std::fs::create_dir_all(&archived_ws);
+        let _ = std::fs::create_dir_all(&fresh_ws);
+
+        let mut rig = UiTestRig::new().with_sessions(&[
+            ("s-active", "活跃会话", &active_ws.to_string_lossy()),
+            ("s-arch", "已归档会话", &archived_ws.to_string_lossy()),
+        ]);
+        rig.archived_ids.insert("s-arch".into());
+        rig.rebuild_sidebar_tree();
+
+        assert!(rig.is_known_workspace_dir(&active_ws));
+        assert!(rig.is_known_workspace_dir(&archived_ws));
+        assert!(!rig.is_known_workspace_dir(&fresh_ws));
+        assert_eq!(
+            rig.default_workspace_picker_start_dir(),
+            std::fs::canonicalize(&base).unwrap_or_else(|_| base.clone())
+        );
+
+        rig.draw();
+        rig.click_action(UiHitAction::OpenAddWorkspace);
+        rig.draw();
+        let plus_rect = rig.rect_for(UiHitAction::BrowseWorkspaceDir);
+        let plus_txt = rig.row_slice(plus_rect.x, plus_rect.right(), plus_rect.y);
+        assert_eq!(plus_txt, "[ + ]");
+
+        rig.simulated_workspace_dir_dialog =
+            Some(crate::sessions::NativeFileDialogOutcome::Selected(vec![
+                archived_ws.clone(),
+            ]));
+        rig.click_action(UiHitAction::BrowseWorkspaceDir);
+        match &rig.modal {
+            ModalState::Prompt(p) => {
+                assert!(matches!(p.kind, PromptKind::AddWorkspace));
+                assert!(p.input.text.is_empty());
+                assert!(p.error.as_deref().is_some_and(|e| e.contains("归档")));
+            }
+            other => panic!("expected AddWorkspace prompt with error, got {other:?}"),
+        }
+
+        rig.simulated_workspace_dir_dialog =
+            Some(crate::sessions::NativeFileDialogOutcome::Selected(vec![
+                fresh_ws.clone(),
+            ]));
+        rig.click_action(UiHitAction::BrowseWorkspaceDir);
+        match &rig.modal {
+            ModalState::Prompt(p) => {
+                assert!(matches!(p.kind, PromptKind::AddWorkspace));
+                assert_eq!(p.input.text, fresh_ws.to_string_lossy());
+                assert!(p.error.is_none());
+            }
+            other => panic!("expected AddWorkspace prompt filled, got {other:?}"),
+        }
+        rig.draw();
+        let after_plus = rig.rect_for(UiHitAction::BrowseWorkspaceDir);
+        assert_eq!(
+            rig.row_slice(after_plus.x, after_plus.right(), after_plus.y),
+            "[ + ]"
+        );
+
+        rig.press_key(KeyCode::Enter);
+        assert!(matches!(rig.modal, ModalState::None));
+        assert_eq!(rig.workspace_path, fresh_ws.to_string_lossy());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -2759,24 +2832,12 @@ mod tests {
                 "2026-11-26",
             )],
             all_time_by_model: vec![
-                mk_mod_tok("Gemini 4 Neon", 40_000_000, 360_000_000, 3_000_000, 3000),
-                mk_mod_tok(
-                    "Gemini 4 Hydrogen",
-                    16_500_000,
-                    129_200_000,
-                    1_450_000,
-                    1244,
-                ),
+                mk_mod_tok("Gemini Neon", 40_000_000, 360_000_000, 3_000_000, 3000),
+                mk_mod_tok("Gemini Hydrogen", 16_500_000, 129_200_000, 1_450_000, 1244),
             ],
-            today_by_model: vec![mk_mod_tok(
-                "Gemini 4 Neon",
-                1_200_000,
-                8_800_000,
-                300_000,
-                42,
-            )],
+            today_by_model: vec![mk_mod_tok("Gemini Neon", 1_200_000, 8_800_000, 300_000, 42)],
             current_session_by_model: vec![mk_mod_tok(
-                "Gemini 4 Neon",
+                "Gemini Neon",
                 30_000_000,
                 250_000_000,
                 2_500_000,
@@ -2879,7 +2940,7 @@ mod tests {
         assert!(
             cur_body.contains("2.83亿")
                 && cur_body.contains("模型消耗")
-                && cur_body.contains("Gemini 4 Neon")
+                && cur_body.contains("Gemini Neon")
         );
 
         rig.click_action(UiHitAction::TokenStatsTab(TokenStatsTab::Today));
@@ -2900,7 +2961,7 @@ mod tests {
             "¥1379",
             "缓90%",
             "模型消耗",
-            "Gemini 4 Neon",
+            "Gemini Neon",
         ] {
             assert!(body_joined.contains(k), "missing {k}: {body_joined}");
         }
@@ -3064,12 +3125,12 @@ mod tests {
         // 1. `/model <slug>` resolves to canonical display label
         rig.input = crate::app::InputBuffer::from_text("/model gemini-4-neon-xhigh");
         rig.submit_input();
-        assert_eq!(rig.model_name, "Gemini 4 Neon (XHigh)");
+        assert_eq!(rig.model_name, "Gemini Neon (XHigh)");
 
         // 2. `/model <slug> <prompt>` forwards one-shot cross-model prompt without altering default
         rig.input = crate::app::InputBuffer::from_text("/model gemini-4-carbon-low 总结一下");
         rig.submit_input();
-        assert_eq!(rig.model_name, "Gemini 4 Neon (XHigh)");
+        assert_eq!(rig.model_name, "Gemini Neon (XHigh)");
         assert!(rig.is_waiting_response());
         let oneshot_msg = rig.messages.last().unwrap();
         assert_eq!(oneshot_msg.role, crate::app::MessageRole::User);
@@ -3384,13 +3445,13 @@ mod tests {
         assert_eq!(rig.model_name, "Orchestrator (Neon)");
 
         rig.select_session_index(neon_idx);
-        rig.apply_model("Gemini 4 Neon (High)".into());
-        assert_eq!(rig.model_name, "Gemini 4 Neon (High)");
+        rig.apply_model("Gemini Neon (High)".into());
+        assert_eq!(rig.model_name, "Gemini Neon (High)");
 
         rig.select_session_index(orch_idx);
         assert_eq!(rig.model_name, "Orchestrator (Neon)");
         rig.select_session_index(neon_idx);
-        assert_eq!(rig.model_name, "Gemini 4 Neon (High)");
+        assert_eq!(rig.model_name, "Gemini Neon (High)");
     }
 
     #[test]
@@ -4356,6 +4417,93 @@ mod tests {
             !rig.is_session_archived("sess-c")
                 && !rig.archived_session_folders.contains_key("sess-c")
         );
+    }
+
+    #[test]
+    fn archive_workspace_folder_consolidates_existing_archived_sessions_and_unarchives_cleanly() {
+        use crate::app::{ArchiveFolderMenuAction, ArchiveTreeRow, WorkspaceMenuAction};
+
+        let mut rig = UiTestRig::new().with_raw_sessions(vec![
+            sess_item(
+                "s-1",
+                "Alpha活跃1",
+                "",
+                "/tmp/ws-alpha",
+                "2026-12-19 12:00:00",
+            ),
+            sess_item(
+                "s-2",
+                "Alpha活跃2",
+                "",
+                "/tmp/ws-alpha",
+                "2026-12-19 11:00:00",
+            ),
+            sess_item(
+                "s-old",
+                "Alpha旧归档",
+                "",
+                "/tmp/ws-alpha",
+                "2026-12-18 09:00:00",
+            ),
+            sess_item(
+                "s-beta",
+                "Beta活跃",
+                "",
+                "/tmp/ws-beta",
+                "2026-12-19 10:00:00",
+            ),
+        ]);
+        rig.archived_ids.insert("s-old".into());
+        rig.archive_collapsed = true;
+        rig.toggle_pin_workspace("/tmp/ws-alpha");
+        rig.rebuild_sidebar_tree();
+        rig.draw();
+
+        let pinned_r = rig.panel(PanelZone::PinnedInner);
+        rig.right_click_at(pinned_r.x + 3, pinned_r.y);
+        assert!(matches!(
+            &rig.modal,
+            ModalState::PopupMenu(PopupMenuState {
+                kind: PopupMenuKind::Workspace { workspace, items, .. },
+                ..
+            }) if workspace == "/tmp/ws-alpha" && items.contains(&WorkspaceMenuAction::ArchiveWorkspace)
+        ));
+        rig.click_workspace_menu(WorkspaceMenuAction::ArchiveWorkspace);
+
+        assert!(!rig.is_workspace_pinned("/tmp/ws-alpha"));
+        assert!(rig.pinned_tree_rows.is_empty());
+        assert!(!rig.archive_collapsed);
+        assert!(rig.archive_folders.contains(&"ws-alpha".to_string()));
+        for sid in ["s-1", "s-2", "s-old"] {
+            assert!(rig.is_session_archived(sid), "{sid} should be archived");
+            assert_eq!(
+                rig.archived_session_folders.get(sid).map(String::as_str),
+                Some("ws-alpha")
+            );
+        }
+        assert!(!rig.is_session_archived("s-beta"));
+        assert!(rig.archive_tree_rows.iter().any(|r| matches!(
+            r,
+            ArchiveTreeRow::FolderHeader { folder_name, count: 3, collapsed: false, .. }
+            if folder_name == "ws-alpha"
+        )));
+        assert!(!rig.archive_tree_rows.iter().any(|r| matches!(
+            r,
+            ArchiveTreeRow::SessionLeaf {
+                folder_name: None,
+                ..
+            }
+        )));
+
+        rig.draw();
+        let arch_list = rig.panel(PanelZone::SidebarArchiveList);
+        rig.right_click_at(arch_list.x + 3, rig.archive_folder_y("ws-alpha"));
+        rig.click_archive_folder_menu(ArchiveFolderMenuAction::UnarchiveAll);
+        assert!(!rig.archive_folders.contains(&"ws-alpha".to_string()));
+        for sid in ["s-1", "s-2", "s-old"] {
+            assert!(!rig.is_session_archived(sid));
+            assert!(!rig.archived_session_folders.contains_key(sid));
+        }
     }
 
     #[test]

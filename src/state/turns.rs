@@ -240,7 +240,9 @@ impl App {
         if matches!(self.modal, ModalState::AgentQuestion { .. }) {
             self.modal = ModalState::None;
         }
-        shutdown_all_persistent_agy_workers();
+        if self.runtime.is_live() {
+            shutdown_all_persistent_agy_workers();
+        }
         self.resident_pool_session_ids.clear();
         self.rebuild_sidebar_tree();
     }
@@ -545,7 +547,7 @@ impl App {
         self.session_models
             .get(sid)
             .filter(|s| !s.trim().is_empty())
-            .cloned()
+            .map(|s| crate::sessions::canonicalize_model_display(s))
             .unwrap_or(fallback)
     }
 
@@ -988,7 +990,9 @@ impl App {
                 let (fam, _) = split_model_and_tier(tgt);
                 let tiers = cat
                     .iter()
-                    .find(|s| s.family == fam && !s.tiers.is_empty())
+                    .find(|s| {
+                        crate::sessions::model_families_match(&s.family, fam) && !s.tiers.is_empty()
+                    })
                     .map(|s| s.tiers.clone())
                     .unwrap_or_else(|| vec!["Low".into(), "Medium".into(), "High".into()]);
                 if tiers.iter().any(|t| t.eq_ignore_ascii_case(arg_t)) {
@@ -1727,7 +1731,7 @@ impl App {
                     }
                 }
                 let mut msg = format!(
-                    "当前模型池剩余配额：\n- **Gemini**（Orchestrator / Gemini 4 / Flash）：5h 剩余 `{}` ｜ 周剩余 `{}`\n- **Claude / GPT**：5h 剩余 `{}` ｜ 周剩余 `{}`",
+                    "当前模型池剩余配额：\n- **Gemini**（Orchestrator / Gemini / Flash）：5h 剩余 `{}` ｜ 周剩余 `{}`\n- **Claude / GPT**：5h 剩余 `{}` ｜ 周剩余 `{}`",
                     self.quota.format_5h("Gemini", true), self.quota.format_weekly("Gemini", true),
                     self.quota.format_5h("Claude", true), self.quota.format_weekly("Claude", true),
                 );
@@ -1754,7 +1758,7 @@ impl App {
                 let in_orch = is_orchestrator_model(&self.model_name);
                 let (fam, _) = split_model_and_tier(if in_orch { &self.orchestrator_config.planner } else { &self.model_name });
                 let req = arg.trim().to_ascii_lowercase();
-                let spec_opt = cat.iter().find(|s| s.family == fam);
+                let spec_opt = cat.iter().find(|s| crate::sessions::model_families_match(&s.family, fam));
                 let matched = spec_opt.and_then(|s| {
                     let exact = s.tiers.iter().position(|t| t.eq_ignore_ascii_case(&req));
                     let ti = exact.or_else(|| {

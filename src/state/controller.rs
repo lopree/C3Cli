@@ -490,6 +490,12 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
             KeyCode::Enter => {
                 let _ = app.confirm_prompt_modal();
             }
+            KeyCode::Char('o' | 'O')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(p.kind, crate::state::PromptKind::AddWorkspace) =>
+            {
+                app.open_workspace_dir_browser();
+            }
             _ if edit_single_line_buffer(&mut p.input, key) => {
                 p.error = None;
                 app.note_user_input();

@@ -3,8 +3,8 @@
 use crate::domain::{
     ArchiveStore, DiscoveredAgyModel, FxRatesSnapshot, OrchestratorConfig, PinnedStore,
     PrivateModeConfig, SessionSegmentsStore, TodoItem, UiSettings, WindowDimensions,
-    is_orchestrator_model, orchestrator_variant_to_planner_family, prune_expired_todos,
-    split_model_and_tier,
+    canonicalize_model_display, is_orchestrator_model, orchestrator_variant_to_planner_family,
+    prune_expired_todos, split_model_and_tier,
 };
 use crate::runtime::antigravity_cli_dir;
 use serde::{Serialize, de::DeserializeOwned};
@@ -234,6 +234,8 @@ fn read_orch(p: &Path) -> OrchestratorConfig {
             cfg.executor = s.into();
         }
     }
+    cfg.planner = canonicalize_model_display(&cfg.planner);
+    cfg.executor = canonicalize_model_display(&cfg.executor);
     cfg
 }
 
@@ -267,7 +269,7 @@ pub fn load_default_model() -> String {
     let val = ORCHESTRATOR_STORE
         .path()
         .and_then(|p| load_json_opt::<Value>(&p));
-    val.and_then(|v| json_str(&v, "model").map(Into::into))
+    val.and_then(|v| json_str(&v, "model").map(canonicalize_model_display))
         .unwrap_or_else(|| "Gemini".into())
 }
 pub fn save_default_model(new_model: &str) -> io::Result<()> {

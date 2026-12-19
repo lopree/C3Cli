@@ -38,7 +38,7 @@ pub fn tier_description(tier: &str) -> &'static str {
         "High" => "深度推理 · 适合复杂代码与架构",
         "XHigh" | "Max" => "极限推演 · 最高推理算力预算",
         "Thinking" => "专项思维链 · 固定单挡模式",
-        "Neon" | "Carbon" | "Argon" | "Hydrogen" | "Opus 5.5" => "多智能体编排模型挡位",
+        "Neon" | "Carbon" | "Argon" | "Helium" | "Hydrogen" | "Opus 5.5" => "多智能体编排模型挡位",
         _ => "标准推理挡位",
     }
 }
@@ -179,13 +179,16 @@ pub fn parse_agy_models_output(raw: &str) -> Vec<DiscoveredAgyModel> {
 
 #[rustfmt::skip]
 const STATIC_SLUGS: &[(&str, &str)] = &[
-    ("Gemini 4 Hydrogen (Low)", "gemini-4-hydrogen-low"), ("Gemini 4 Hydrogen (Medium)", "gemini-4-hydrogen-medium"),
-    ("Gemini 4 Hydrogen (High)", "gemini-4-hydrogen-high"), ("Gemini 4 Hydrogen (XHigh)", "gemini-4-hydrogen-xhigh"),
-    ("Gemini 4 Neon (Low)", "gemini-4-neon-low"), ("Gemini 4 Neon (Medium)", "gemini-4-neon-medium"),
-    ("Gemini 4 Neon (High)", "gemini-4-neon-high"), ("Gemini 4 Neon (XHigh)", "gemini-4-neon-xhigh"),
-    ("Gemini 4 Carbon (Low)", "gemini-4-carbon-low"), ("Gemini 4 Carbon (Medium)", "gemini-4-carbon-medium"),
-    ("Gemini 4 Carbon (High)", "gemini-4-carbon-high"), ("Gemini 4 Argon (Low)", "gemini-4-argon-low"),
-    ("Gemini 4 Argon (Medium)", "gemini-4-argon-medium"), ("Gemini 4 Argon (High)", "gemini-4-argon-high"),
+    ("Gemini Neon (Low)", "gemini-4-neon-low"), ("Gemini Neon (Medium)", "gemini-4-neon-medium"),
+    ("Gemini Neon (High)", "gemini-4-neon-high"), ("Gemini Neon (XHigh)", "gemini-4-neon-xhigh"),
+    ("Gemini Carbon (Low)", "gemini-4-carbon-low"), ("Gemini Carbon (Medium)", "gemini-4-carbon-medium"),
+    ("Gemini Carbon (High)", "gemini-4-carbon-high"),
+    ("Gemini Helium (Low)", "gemini-helium-low"), ("Gemini Helium (Medium)", "gemini-helium-medium"),
+    ("Gemini Helium (High)", "gemini-helium-high"), ("Gemini Helium (XHigh)", "gemini-helium-xhigh"),
+    ("Gemini Hydrogen (Low)", "gemini-4-hydrogen-low"), ("Gemini Hydrogen (Medium)", "gemini-4-hydrogen-medium"),
+    ("Gemini Hydrogen (High)", "gemini-4-hydrogen-high"), ("Gemini Hydrogen (XHigh)", "gemini-4-hydrogen-xhigh"),
+    ("Gemini Argon (Low)", "gemini-4-argon-low"), ("Gemini Argon (Medium)", "gemini-4-argon-medium"),
+    ("Gemini Argon (High)", "gemini-4-argon-high"),
     ("Gemini 3.8 Flash (Low)", "gemini-3.8-flash-low"), ("Gemini 3.8 Flash (Medium)", "gemini-3.8-flash-medium"),
     ("Gemini 3.8 Flash (High)", "gemini-3.8-flash-high"), ("Claude Opus 5.5 (Low)", "claude-opus-5-5-low"),
     ("Claude Opus 5.5 (Medium)", "claude-opus-5-5-medium"), ("Claude Opus 5.5 (High)", "claude-opus-5-5-high"),
@@ -204,15 +207,19 @@ pub fn model_display_to_agy_slug_with_discovered(
     if t.is_empty() {
         return None;
     }
-    if let Some(found) = discovered
-        .iter()
-        .find(|m| m.label.eq_ignore_ascii_case(t) || m.id.eq_ignore_ascii_case(t))
-    {
+    let canon = canonicalize_model_display(t);
+    if let Some(found) = discovered.iter().find(|m| {
+        m.label.eq_ignore_ascii_case(t)
+            || m.id.eq_ignore_ascii_case(t)
+            || canonicalize_model_display(&m.label).eq_ignore_ascii_case(&canon)
+    }) {
         return Some(found.id.clone());
     }
     STATIC_SLUGS
         .iter()
-        .find_map(|(k, v)| k.eq_ignore_ascii_case(t).then(|| (*v).to_string()))
+        .find_map(|(k, v)| {
+            (k.eq_ignore_ascii_case(&canon) || k.eq_ignore_ascii_case(t)).then(|| (*v).to_string())
+        })
         .or_else(|| (!t.contains(' ')).then(|| t.to_string()))
 }
 
@@ -227,19 +234,22 @@ pub fn resolve_model_query_with_discovered(
     if q.is_empty() {
         return None;
     }
-    let ql = q.to_ascii_lowercase();
-    if let Some(m) = discovered
-        .iter()
-        .find(|m| m.label.eq_ignore_ascii_case(q) || m.id.eq_ignore_ascii_case(q))
-    {
-        return Some(m.label.clone());
+    let canon_q = canonicalize_model_display(q);
+    let ql = canon_q.to_ascii_lowercase();
+    if let Some(m) = discovered.iter().find(|m| {
+        m.label.eq_ignore_ascii_case(q)
+            || m.id.eq_ignore_ascii_case(q)
+            || canonicalize_model_display(&m.label).eq_ignore_ascii_case(&canon_q)
+    }) {
+        return Some(canonicalize_model_display(&m.label));
     }
     if let Some((label, _)) = STATIC_SLUGS
         .iter()
-        .find(|(label, slug)| label.eq_ignore_ascii_case(q) || slug.eq_ignore_ascii_case(q))
+        .find(|(label, slug)| label.eq_ignore_ascii_case(&canon_q) || slug.eq_ignore_ascii_case(q))
     {
-        return Some((*label).to_string());
+        return Some(canonicalize_model_display(label));
     }
+    let q = canon_q.as_str();
     for spec in catalog {
         if spec.family.eq_ignore_ascii_case(q) {
             return Some(spec.compose_name(spec.default_tier_idx));
@@ -295,6 +305,42 @@ pub fn split_model_and_tier(full_name: &str) -> (&str, Option<&str>) {
     (t, None)
 }
 
+pub fn canonicalize_model_family(fam: &str) -> &str {
+    let t = fam.trim();
+    for (legacy, canon) in [
+        ("Gemini 4 Neon", "Gemini Neon"),
+        ("Gemini 4 Carbon", "Gemini Carbon"),
+        ("Gemini 4 Helium", "Gemini Helium"),
+        ("Gemini 4 Hydrogen", "Gemini Hydrogen"),
+        ("Gemini 4 Argon", "Gemini Argon"),
+    ] {
+        if t.eq_ignore_ascii_case(legacy) || t.eq_ignore_ascii_case(canon) {
+            return canon;
+        }
+    }
+    t
+}
+
+pub fn model_families_match(a: &str, b: &str) -> bool {
+    canonicalize_model_family(a).eq_ignore_ascii_case(canonicalize_model_family(b))
+}
+
+pub fn canonicalize_model_display(name: &str) -> String {
+    let t = name.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    let (fam, tier) = split_model_and_tier(t);
+    let cf = canonicalize_model_family(fam);
+    if cf == fam {
+        return t.to_string();
+    }
+    match tier {
+        Some(tr) => format!("{cf} ({tr})"),
+        None => cf.to_string(),
+    }
+}
+
 pub(crate) fn standard_effort_rank(tier: &str) -> Option<u8> {
     match tier.to_ascii_lowercase().as_str() {
         "none" => Some(0),
@@ -310,14 +356,15 @@ pub(crate) fn standard_effort_rank(tier: &str) -> Option<u8> {
 pub(crate) fn static_baseline_model_catalog() -> Vec<ModelFamilySpec> {
     #[rustfmt::skip]
     const SPECS: &[(&str, &[&str], usize)] = &[
-        ("Gemini 4 Hydrogen", &["Low", "Medium", "High", "XHigh"], 2),
-        ("Gemini 4 Neon", &["Low", "Medium", "High", "XHigh"], 2),
-        ("Gemini 4 Carbon", &["Low", "Medium", "High"], 1),
-        ("Gemini 4 Argon", &["Low", "Medium", "High"], 1),
-        ("Gemini 3.8 Flash", &["Low", "Medium", "High"], 2),
+        ("Gemini Neon", &["Low", "Medium", "High", "XHigh"], 2),
+        ("Gemini Carbon", &["Low", "Medium", "High"], 1),
+        ("Gemini Helium", &["Low", "Medium", "High", "XHigh"], 2),
+        ("Gemini Hydrogen", &["Low", "Medium", "High", "XHigh"], 2),
+        ("Orchestrator", &["Neon", "Carbon", "Opus 5.5"], 0),
         ("Claude Opus 5.5", &["Low", "Medium", "High"], 2),
         ("Claude Sonnet 5.5", &["Low", "Medium", "High"], 2),
-        ("Orchestrator", &["Neon", "Carbon", "Opus 5.5"], 0),
+        ("Gemini Argon", &["Low", "Medium", "High"], 1),
+        ("Gemini 3.8 Flash", &["Low", "Medium", "High"], 2),
         ("GPT-OSS 120B", &["Medium"], 0),
     ];
     SPECS
@@ -341,13 +388,17 @@ pub fn build_model_catalog_with_discovered(
     } else {
         let mut accums: Vec<(String, Vec<String>, Option<String>)> = Vec::new();
         for item in discovered {
-            let (fam, tier_opt) = split_model_and_tier(item.label.trim());
+            let (raw_fam, tier_opt) = split_model_and_tier(item.label.trim());
+            let fam = canonicalize_model_family(raw_fam);
             if fam.is_empty() {
                 continue;
             }
-            if let Some((_, tiers, _)) = accums.iter_mut().find(|(f, _, _)| f == fam) {
+            if let Some((_, tiers, _)) = accums
+                .iter_mut()
+                .find(|(f, _, _)| model_families_match(f, fam))
+            {
                 if let Some(t) = tier_opt
-                    && !tiers.iter().any(|x| x == t)
+                    && !tiers.iter().any(|x| x.eq_ignore_ascii_case(t))
                 {
                     tiers.push(t.to_string());
                 }
@@ -407,10 +458,14 @@ pub fn build_model_catalog_with_discovered(
         if extra.is_empty() {
             continue;
         }
-        let (fam, tier_opt) = split_model_and_tier(extra);
-        if let Some(ex) = catalog.iter_mut().find(|c| c.family == fam) {
+        let (raw_fam, tier_opt) = split_model_and_tier(extra);
+        let fam = canonicalize_model_family(raw_fam);
+        if let Some(ex) = catalog
+            .iter_mut()
+            .find(|c| model_families_match(&c.family, fam))
+        {
             if let Some(t) = tier_opt
-                && !ex.tiers.iter().any(|x| x == t)
+                && !ex.tiers.iter().any(|x| x.eq_ignore_ascii_case(t))
             {
                 ex.tiers.push(t.to_string());
                 ex.has_multi_tiers = ex.tiers.len() > 1;
@@ -441,10 +496,16 @@ pub fn init_picker_selection(
     let mut tier_indices: Vec<usize> = catalog.iter().map(|c| c.default_tier_idx).collect();
     let (fam, tier_opt) = split_model_and_tier(active_model);
     let mut active_fam = 0;
-    if let Some(fi) = catalog.iter().position(|c| c.family == fam) {
+    if let Some(fi) = catalog
+        .iter()
+        .position(|c| model_families_match(&c.family, fam))
+    {
         active_fam = fi;
         if let Some(t) = tier_opt
-            && let Some(ti) = catalog[fi].tiers.iter().position(|x| x == t)
+            && let Some(ti) = catalog[fi]
+                .tiers
+                .iter()
+                .position(|x| x.eq_ignore_ascii_case(t))
         {
             tier_indices[fi] = ti;
         }
@@ -459,16 +520,20 @@ pub struct OrchestratorConfig {
 }
 
 pub const ORCHESTRATOR_PLANNER_FAMILIES: &[&str] =
-    &["Gemini 4 Neon", "Gemini 4 Carbon", "Claude Opus 5.5"];
+    &["Gemini Neon", "Gemini Carbon", "Claude Opus 5.5"];
 
-pub const ORCHESTRATOR_EXECUTOR_FAMILIES: &[&str] =
-    &["Gemini 4 Hydrogen", "Gemini 4 Neon", "Claude Sonnet 5.5"];
+pub const ORCHESTRATOR_EXECUTOR_FAMILIES: &[&str] = &[
+    "Gemini Helium",
+    "Gemini Hydrogen",
+    "Gemini Neon",
+    "Claude Sonnet 5.5",
+];
 
 impl Default for OrchestratorConfig {
     fn default() -> Self {
         Self {
-            planner: "Gemini 4 Neon (High)".into(),
-            executor: "Gemini 4 Hydrogen (High)".into(),
+            planner: "Gemini Neon (High)".into(),
+            executor: "Gemini Hydrogen (High)".into(),
         }
     }
 }
@@ -489,15 +554,17 @@ pub fn is_orchestrator_model(model_name: &str) -> bool {
 pub fn orchestrator_variant_to_planner_family(variant: &str) -> &'static str {
     let lc = variant.trim().to_ascii_lowercase();
     if lc.contains("neon") {
-        "Gemini 4 Neon"
+        "Gemini Neon"
     } else if lc.contains("opus") {
         "Claude Opus 5.5"
     } else if lc.contains("argon") {
-        "Gemini 4 Argon"
+        "Gemini Argon"
+    } else if lc.contains("helium") {
+        "Gemini Helium"
     } else if lc.contains("hydrogen") {
-        "Gemini 4 Hydrogen"
+        "Gemini Hydrogen"
     } else {
-        "Gemini 4 Carbon"
+        "Gemini Carbon"
     }
 }
 
@@ -522,7 +589,7 @@ pub fn normalize_model_stat_name(raw: &str) -> String {
         .iter()
         .find(|m| m.id.eq_ignore_ascii_case(t) || m.label.eq_ignore_ascii_case(t))
     {
-        let fam = split_model_and_tier(&found.label).0;
+        let fam = canonicalize_model_family(split_model_and_tier(&found.label).0);
         if !fam.is_empty() {
             return fam.to_string();
         }
@@ -530,8 +597,8 @@ pub fn normalize_model_stat_name(raw: &str) -> String {
     let lc = t.to_ascii_lowercase();
     #[rustfmt::skip]
     const RULES: &[(&[&str], &str)] = &[
-        (&["orchestrator"], "Orchestrator"), (&["hydrogen"], "Gemini 4 Hydrogen"), (&["neon"], "Gemini 4 Neon"),
-        (&["carbon"], "Gemini 4 Carbon"), (&["argon"], "Gemini 4 Argon"), (&["3.8-flash", "3.8 flash"], "Gemini 3.8 Flash"),
+        (&["orchestrator"], "Orchestrator"), (&["helium"], "Gemini Helium"), (&["hydrogen"], "Gemini Hydrogen"),
+        (&["neon"], "Gemini Neon"), (&["carbon"], "Gemini Carbon"), (&["argon"], "Gemini Argon"), (&["3.8-flash", "3.8 flash"], "Gemini 3.8 Flash"),
         (&["flash"], "Gemini Flash"), (&["opus"], "Claude Opus 5.5"), (&["sonnet"], "Claude Sonnet 5.5"),
         (&["haiku"], "Claude Haiku"), (&["gpt-oss", "120b"], "GPT-OSS 120B"),
     ];
@@ -542,5 +609,5 @@ pub fn normalize_model_stat_name(raw: &str) -> String {
                 .any(|p| lc.contains(p))
                 .then(|| (*name).to_string())
         })
-        .unwrap_or_else(|| split_model_and_tier(t).0.to_string())
+        .unwrap_or_else(|| canonicalize_model_family(split_model_and_tier(t).0).to_string())
 }

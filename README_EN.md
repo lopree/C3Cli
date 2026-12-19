@@ -76,8 +76,22 @@ Please install and set up https://github.com/lopree/C3Cli for me:
 2. **Interactive Choice Popups (`ask_question`)**: When the AI needs your input on multiple-choice questions, a clean modal pops right up—click or press Enter to pick an option (or type a custom answer). Background sessions show a `[?]` badge when waiting for you.
 3. **Non-Blocking Side Questions (`/btw`)**: While your main conversation is busy working, type `/btw your question` to pop open a small side card on the bottom-right without interrupting the main task.
 4. **Clickable Conversation Outline & Deliverables**: Jump straight to any earlier turn in long chats (and rename outline items as bookmarks), or click any generated/edited file on the right panel to open it immediately.
-5. **Dedicated Pinned Section & Archive Virtual Folders**: Pin either individual chats or entire project folders into a dedicated collapsible Pinned panel at the top (auto-hidden when empty). Right-click finished chats to archive them into custom virtual folders via `Move to...`.
+5. **Dedicated Pinned Section & Workspace Folder Archiving**: Pin either individual chats or entire project folders into a dedicated collapsible Pinned panel at the top (auto-hidden when empty). Right-click finished chats or an entire workspace folder to archive it into bottom virtual folders (automatically consolidating any previously archived chats from that workspace, with one-click folder restore).
 6. **8 Eye-Friendly Dark & Light Themes**: Click the bottom-right gear `` (`F1`) to switch between curated dark and warm-paper light themes and adjust font size on the fly.
+
+---
+
+## 📦 Prebuilt Release Package (Zero-Compile Linux `x86_64`)
+
+Prefer not to install the Rust toolchain? Download the latest `C3Cli-v*-linux-x86_64.tar.gz` from [**GitHub Releases**](https://github.com/lopree/C3Cli/releases/latest), extract it, and run the included installer:
+
+```bash
+tar -xzf C3Cli-*-linux-x86_64.tar.gz
+cd C3Cli-*-linux-x86_64
+./install.sh
+```
+
+*(Requires an existing logged-in `agy` CLI plus `sqlite3` and GTK3/VTE runtime bindings for the rounded desktop window.)*
 
 ---
 
@@ -134,7 +148,7 @@ cd C3Cli
      ~/.local/bin/antigravity --inline
      ```
 2. **Start a conversation in your project folder**:
-   - Click **`[+]`** on the left "Sessions" header, enter your folder path, and press Enter.
+   - Click **`[+]`** on the left "Sessions" header, then type a path or click the inline **`[ + ]`** button (or `Ctrl+O`) to open the system folder picker across all mounted drives (existing and archived workspaces are hidden automatically), and press Enter to mount it.
 3. **Handy shortcuts**:
    - Type `@` to attach/reference files from your project folder.
    - Type `/` to open slash-command autocomplete (`/btw`, `/compact`, `/update`, etc.).

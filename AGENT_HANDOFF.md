@@ -75,7 +75,7 @@ case ":$PATH:" in *":$HOME/.local/bin:"*) echo "OK: ~/.local/bin in PATH" ;; *) 
 ### 2.1 系统编译库与圆角窗口依赖 / System Libraries
 
 - **Ubuntu / Debian / Linux Mint**：
-  - 桌面完整版（含圆角独立窗口）：
+  - 桌面完整版（含圆角独立窗口；可选追加 `python3-pyqt6` 以支持多硬盘过滤式文件夹弹窗，未装时自动降级 `kdialog`/`zenity`/`GTK3`）：
     ```bash
     sudo apt-get update && sudo apt-get install -y build-essential pkg-config libsqlite3-dev python3 python3-gi python3-cairo gir1.2-gtk-3.0 gir1.2-vte-2.91 wl-clipboard xclip fontconfig curl
     ```
@@ -83,11 +83,11 @@ case ":$PATH:" in *":$HOME/.local/bin:"*) echo "OK: ~/.local/bin in PATH" ;; *) 
     ```bash
     sudo apt-get update && sudo apt-get install -y build-essential pkg-config libsqlite3-dev curl
     ```
-- **Arch Linux / Manjaro**：
+- **Arch Linux / Manjaro**（可选追加 `python-pyqt6`）：
   ```bash
   sudo pacman -S --needed base-devel sqlite python python-gobject python-cairo gtk3 vte3 wl-clipboard xclip fontconfig curl
   ```
-- **Fedora**：
+- **Fedora**（可选追加 `python3-pyqt6`）：
   ```bash
   sudo dnf install -y gcc pkgconf-pkg-config sqlite-devel python3 python3-gobject python3-cairo gtk3 vte291 wl-clipboard xclip fontconfig curl
   ```
@@ -122,6 +122,8 @@ fc-cache -fv ~/.local/share/fonts
 ---
 
 ## Step 3：第三步 —— 编译、安装与快捷入口配置（Build & Install）
+
+> 提示：若用户不想本机安装 Rust 工具链，也可直接从 [GitHub Releases](https://github.com/lopree/C3Cli/releases/latest) 下载 `C3Cli-*-linux-x86_64.tar.gz`，解压后执行包内 `./install.sh` 跳过编译步骤。
 
 1. **在仓库根目录执行官方发布脚本 / Run `publish.sh` from the repository root**：
    ```bash
